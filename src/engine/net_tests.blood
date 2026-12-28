@@ -1,0 +1,113 @@
+namespace svan.engine
+
+/// Loss of one made-up decision, for the gradient check.
+fn loss(net: Policy, x: [f32; 64], t: [f32; 12]) -> f32 {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let p = choose(net.run(x, mut h1, mut h2), t, true, true)
+    -std.f32.ln(p[3])
+}
+
+test "the policy's gradient matches measured slopes" {
+    let net = Policy.new(3)
+    let x: [f32; 64] = [0.0f32; 64]
+    for i in 0..64u64 { x[i] = (i % 7).to_f32() * 0.1 - 0.2 }
+    let t = traits(1, 0.63, 0.5, 48, 3)
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let p = choose(net.run(x, mut h1, mut h2), t, true, true)
+    let d: [f32; 128] = [0.0f32; 128]
+    for a in 0..ACTIONS {
+        for k in 0..TRAITS { d[cell(a, k)] = (p[a] - (if a == 3 { 1.0 } else { 0.0 })) * t[k] }
+    }
+    let g: Vec<f32> = Vec.filled(POLICY_WEIGHTS, 0.0f32)
+    net.learn(x, h1, h2, d, mut g)
+    for at in [70u64, 5000, 7240, 9000, 13430] {
+        let was = net.w[at]
+        net.w[at] = was + 0.05
+        let up = loss(net, x, t)
+        net.w[at] = was - 0.05
+        let down = loss(net, x, t)
+        net.w[at] = was
+        let slope = (up - down) * 10.0
+        assert std.f32.abs(slope - g[at]) < 0.01
+    }
+}
+
+test "chances add up and respect the rules" {
+    let curve: [f32; 128] = [0.0f32; 128]
+    for i in 0..120u64 { curve[i] = (i * 37 % 11).to_f32() * 0.3 - 1.5 }
+    let t = traits(0, 0.9, 0.9, 51, 50)
+    let p = choose(curve, t, false, true)
+    assert p[0] == 0.0
+    let q = choose(curve, t, true, false)
+    let sum: f32 = 0.0
+    for a in 0..ACTIONS {
+        sum += p[a]
+        if a > 1 { assert q[a] == 0.0 }
+    }
+    assert std.f32.abs(sum - 1.0) < 0.0001
+    assert std.f32.abs(q[0] + q[1] - 1.0) < 0.0001
+}
+
+test "reading a net in blocks gives the very same numbers as row by row" {
+    let net = Policy.new(5)
+    let r = svan.poker.Rng.new(6)
+    for _ in 0..20u64 {
+        let x: [f32; 64] = [0.0f32; 64]
+        for i in 0..IN { if r.below(3) > 0 { x[i] = r.unit() } }
+        let h1: [f32; 64] = [0.0f32; 64]
+        let h2: [f32; 48] = [0.0f32; 48]
+        let out = net.run(x, mut h1, mut h2)
+        let w = net.w.view_of()
+        let one: [f32; 64] = [0.0f32; 64]
+        for k in 0..P1 { one[k] = w[PB1 + k] }
+        for i in 0..IN { axpy(mut one, 0, x[i], w, i * P1, P1) }
+        for k in 0..P1 { one[k] = std.f32.max(one[k], 0.0) }
+        assert one == h1
+        let two: [f32; 48] = [0.0f32; 48]
+        for k in 0..P2 { two[k] = w[PB2 + k] }
+        for i in 0..P1 { axpy(mut two, 0, one[i], w, PW2 + i * P2, P2) }
+        for k in 0..P2 { two[k] = std.f32.max(two[k], 0.0) }
+        assert two == h2
+        let three: [f32; 128] = [0.0f32; 128]
+        for k in 0..PO { three[k] = w[PB3 + k] }
+        for i in 0..P2 { axpy(mut three, 0, two[i], w, PW3 + i * PO, PO) }
+        assert three == out
+    }
+}
+
+/// The chances worked out one by one, as a check on `choose`.
+fn slowly(curve: [f32; 128], t: [f32; 12], can_fold: bool, can_raise: bool) -> [f64; 10] {
+    let p: [f64; 10] = [0.0f64; 10]
+    let sum: f64 = 0.0
+    for a in 0..ACTIONS {
+        if a == 0 && !can_fold || a > 1 && !can_raise { continue }
+        let x: f64 = 0.0
+        for k in 0..TRAITS { x += curve[cell(a, k)].to_f64() * t[k].to_f64() }
+        p[a] = std.f64.exp(x)
+        sum += p[a]
+    }
+    for a in 0..ACTIONS { p[a] = p[a] / sum }
+    p
+}
+
+test "all actions at once gives the same chances as one by one" {
+    let r = svan.poker.Rng.new(8)
+    for n in 0..400u64 {
+        let curve: [f32; 128] = [0.0f32; 128]
+        // The last eight belong to nothing: they must not matter.
+        for i in 0..128u64 { curve[i] = if i < 120 { r.unit() * 6.0 - 3.0 } else { 50.0 } }
+        let t = traits(r.below(4), r.unit(), r.unit(), r.below(52).to_u8(), r.below(52).to_u8())
+        let p = choose(curve, t, n & 1 == 0, n & 2 == 0)
+        let q = slowly(curve, t, n & 1 == 0, n & 2 == 0)
+        for a in 0..ACTIONS { assert std.f64.abs(p[a].to_f64() - q[a]) < 0.004 }
+    }
+}
+
+test "a net comes back from its file unchanged" {
+    let net = Policy.new(11)
+    let same = Policy.load(net.save())
+    assert same.is_some()
+    if same is .Some(s) { for i in 0..POLICY_WEIGHTS { assert net.w[i] == s.w[i] } }
+}

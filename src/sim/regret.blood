@@ -1,0 +1,125 @@
+/// What a wrong idea of the opponents costs, turn by turn:
+/// `target/regret data/hands.jsonl 1500 1200 0 judge.net[,judge.net] models/a models/b,mode..`:
+/// hands, tables, samples, first table, judges, and the builds, the first of which the others are
+/// measured against. Modes are those of `svan.sim.compare`.
+///
+/// The hands are played by the first build against a judge's net. At each of our turns every build
+/// decides from its own idea of the ranges, and one long round of thinking by the judge, who knows
+/// how these opponents play, says what each choice is worth. Most turns all choose the same and
+/// that is exactly 0, so this sees much smaller differences than whole hands do. It takes our later
+/// play from `own.net`, so what wins here still has to win in `svan.sim.compare`.
+namespace svan.sim.regret
+
+/// Most builds at once.
+const MOST: u64 = 12
+
+/// What one table's turns came to, a number per build.
+@derive(Copy)
+struct Sum {
+    turns: f32
+    /// Chips given up against the judge's best.
+    lost: [f32; 12]
+    /// Turns with another choice than the first build.
+    other: [f32; 12]
+    /// The same chips by street, over the first build.
+    gain: [[f32; 12]; 4]
+    took: [f32; 12]
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn table(builds: [svan.engine.Brain], judge: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effort, seed: u64) -> Sum {
+    let out = Sum { turns: 0.0, lost: [0.0f32; 12], other: [0.0f32; 12], gain: [[0.0f32; 12]; 4], took: [0.0f32; 12] }
+    let rng = svan.poker.Rng.new(seed)
+    let deck: [u8; 52] = [0u8; 52]
+    for i in 0..52u64 { deck[i] = i.to_u8() }
+    for i in 0..17u64 {
+        let j = i + rng.below(52 - i)
+        let c = deck[i]
+        deck[i] = deck[j]
+        deck[j] = c
+    }
+    let hands: [u64; 6] = [0u64; 6]
+    for i in 0..s.t.n { hands[i] = judge.combos.of(deck[5 + i * 2], deck[6 + i * 2]) }
+    let deal = rng.next()
+    let truth = svan.engine.Track.new(judge, s.t, s.looks, deal)
+    let ks: Vec<svan.engine.Track> = []
+    for b in builds { ks.push(svan.engine.Track.new(b, s.t, s.looks, deal)) }
+    loop {
+        if truth.g.t.won_early() || !truth.g.t.live(s.hero) || !truth.g.t.can_act(s.hero) { break }
+        let i = truth.g.t.actor
+        let street = truth.g.t.street
+        if i == truth.g.t.n {
+            if street == 3 || truth.g.t.active_count() <= 1 { break }
+            truth.street(judge, deck[0..street + 3], 24)
+            for w in 0..builds.len { ks[w].street(builds[w], deck[0..street + 3], 24) }
+            continue
+        }
+        let did: (u64, i32) = (0, 0)
+        if i != s.hero {
+            did = svan.sim.arena.stand_in(judge, truth, hands[i], [], mut rng)
+        } else {
+            let real = judge.think(truth, hands[i], svan.engine.Effort { boards: 48, samples: 4000, runs: 4 }, rng.next())
+            if real.samples == 0 { break }
+            let turn = rng.next()
+            let first: u64 = 0
+            for w in 0..builds.len {
+                let t0 = std.perf.now_ns()
+                let t = builds[w].think(ks[w], hands[i], effort, turn)
+                out.took[w] += (std.perf.now_ns() - t0).to_f32()
+                if w == 0 {
+                    first = t.best
+                    did = (std.num.min(t.best, 2), t.to[t.best])
+                }
+                out.lost[w] += real.chips[real.best] - real.chips[t.best]
+                out.gain[street][w] += real.chips[t.best] - real.chips[first]
+                out.other[w] += if t.best == first { 0.0 } else { 1.0 }
+            }
+            out.turns += 1.0
+        }
+        truth.act(judge, did.0, did.1)
+        for w in 0..builds.len { ks[w].act(builds[w], did.0, did.1) }
+    }
+    out
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let count = std.num.parse_u64(args[1]) ?? 1000
+    let samples = std.num.parse_u64(args[2]) ?? 1200
+    let start = std.num.parse_u64(args[3]) ?? 0
+    let builds: Vec<svan.engine.Brain> = []
+    for a in 5..std.num.min(args.len(), 5 + MOST) { builds.push(svan.sim.compare.build(args[a])?) }
+    let effort = if samples >= 1200 { svan.engine.Effort { boards: 48, samples, runs: 8 } } else { svan.engine.Effort { boards: 24, samples, runs: 4 } }
+    let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    for path in args[4].split(",") {
+        let judge = svan.sim.arena.load_brain(path)?
+        if builds[0].own is .Some(o) { judge.own = .Some(svan.engine.Policy { w: o.w.clone() }) }
+        let jobs: Vec<u64> = []
+        for i in start..start + count { jobs.push(i) }
+        let got = std.tasks.par_map_dynamic(jobs, 4, { i => table(builds, judge, all[i * 7919 % all.len()], effort, i) })
+        std.sys.Stdio.write_out("judge $path, $count tables from $start\n")?
+        for w in 0..builds.len() {
+            let lost: Vec<f32> = []
+            let gain: Vec<f32> = []
+            let turns: f32 = 0.0
+            let other: f32 = 0.0
+            let took: f32 = 0.0
+            let by: [f32; 4] = [0.0f32; 4]
+            for q in got {
+                lost.push(q.lost[w])
+                gain.push(q.gain[0][w] + q.gain[1][w] + q.gain[2][w] + q.gain[3][w])
+                for k in 0..4u64 { by[k] += q.gain[k][w] / count.to_f32() }
+                turns += q.turns
+                other += q.other[w]
+                took += q.took[w]
+            }
+            let (l, le, _) = svan.sim.arena.sum_up(lost)
+            let (g, ge, _) = svan.sim.arena.sum_up(gain)
+            std.sys.Stdio.write_out("  ${args[5 + w]}: gives up $l ± $le a table, better than the first by $g ± $ge (streets ${by[0]} ${by[1]} ${by[2]} ${by[3]}), other choice ${other / turns}, ${took / turns / 1000.0} us a turn, $turns turns\n")?
+        }
+    }
+}

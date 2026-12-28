@@ -1,0 +1,62 @@
+/// Spots with a clear answer, asked of the engine's front door many times over:
+/// `blood run --release svan.sim.probes.main`. A sound engine answers each the same way nearly
+/// every time: raise or call aces, fold 72o to a shove of 100 big blinds. Three players,
+/// blinds 10 and 20, no memory of anyone.
+namespace svan.sim.probes
+
+const ASKS: u64 = 20
+
+/// How the answers to one spot came out.
+struct Tally {
+    fold: u64
+    passive: u64
+    raise: u64
+    shove: u64
+}
+
+/// The button to act first, or the big blind facing the button's shove.
+fn spot(cards: str, facing: bool) -> svan.api.Spot {
+    let players: Vec<svan.api.Player> = [
+        svan.api.Player { seat: 0, name: "a", stack: 2000, post: 0 },
+        svan.api.Player { seat: 1, name: "b", stack: 2000, post: 10 },
+        svan.api.Player { seat: 2, name: "c", stack: 2000, post: 20 },
+    ]
+    let acts: Vec<svan.api.Act> = []
+    if facing {
+        acts.push(svan.api.Act { seat: 0, street: 0, kind: .Raise, added: 2000 })
+        acts.push(svan.api.Act { seat: 1, street: 0, kind: .Fold, added: 0 })
+    }
+    svan.api.Spot {
+        hero: if facing { 2 } else { 0 }, button: 0, big_blind: 20, players,
+        hole: svan.poker.parse_cards(std.bytes.of_str(cards).view_of()) ?? [], board: [], acts,
+        call: if facing { 1980 } else { 20 },
+        min_raise_to: if facing { 0 } else { 40 }, max_raise_to: if facing { 0 } else { 2000 },
+    }
+}
+
+fn ask(mut e: svan.engine.Engine, cards: str, facing: bool) -> Tally {
+    let t = Tally { fold: 0, passive: 0, raise: 0, shove: 0 }
+    for _ in 0..ASKS {
+        match e.decide(spot(cards, facing)) {
+            .Fold => t.fold += 1
+            .Check => t.passive += 1
+            .Call => t.passive += 1
+            .RaiseTo(to) => if to >= 1900 { t.shove += 1 } else { t.raise += 1 }
+        }
+    }
+    t
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let e = svan.engine.Engine.new()
+    for facing in [false, true] {
+        std.sys.Stdio.write_out(if facing { "facing a shove of 100 big blinds:\n" } else { "first to act on the button:\n" })?
+        for cards in ["AhAd", "QdQc", "6s6c", "Ah2c", "Kh9d", "7h2c"] {
+            let t = ask(mut e, cards, facing)
+            std.sys.Stdio.write_out("  $cards: fold ${t.fold}, call ${t.passive}, raise ${t.raise}, all-in ${t.shove} of $ASKS\n   ")?
+            // What each option was worth the last time, in chips.
+            for o in e.options() { std.sys.Stdio.write_out(" ${o.label} ${o.chips.to_i64()}±${(o.error + 0.5).to_i64()},")? }
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+}

@@ -1,0 +1,89 @@
+namespace svan.book
+
+test "a stranger gets the field's average, and is not sure of anything" {
+    let m = Memory.new()
+    let r = m.read("nobody")
+    assert r.sure == 0.0
+    assert r.effective == 0.0
+    assert m.len() == 0
+    // Between the four groups' rates, never outside them.
+    for k in 0..12 {
+        let lo = std.f32.min(std.f32.min(FACE_FOLD[0][k], FACE_FOLD[1][k]), std.f32.min(FACE_FOLD[2][k], FACE_FOLD[3][k]))
+        let hi = std.f32.max(std.f32.max(FACE_FOLD[0][k], FACE_FOLD[1][k]), std.f32.max(FACE_FOLD[2][k], FACE_FOLD[3][k]))
+        assert r.face_fold[k] >= lo - 0.001 && r.face_fold[k] <= hi + 0.001
+    }
+}
+
+test "the group weights add up to one" {
+    let total: f32 = 0.0
+    for g in 0..4 { total += GROUP_WEIGHT[g] }
+    assert std.f32.abs(total - 1.0) < 0.001
+}
+
+test "counts move the reading toward what we saw, and sureness grows" {
+    let m = Memory.new()
+    for _n in 0..30 { m.face("maniac", 2, 3, 2) }
+    let r = m.read("maniac")
+    // Raised every time facing a big river bet: well above anything in the field.
+    assert r.face_raise[11] > 0.75
+    assert r.sure > 0.2
+    assert m.len() == 1
+}
+
+test "the groups: a player who folds to every big river bet looks like top40" {
+    let m = Memory.new()
+    for _n in 0..200 { m.face("folder", 2, 3, 0) }
+    let r = m.read("folder")
+    assert r.group[0] > 0.5
+    assert r.face_fold[11] > 0.9
+}
+
+test "old hands count less: half a count after about 138 hands" {
+    let m = Memory.new()
+    for _n in 0..100 { m.face("old", 0, 0, 0) }
+    let before = m.read("old").effective
+    for _n in 0..138 { m.tick() }
+    let after = m.read("old").effective
+    assert std.f32.abs(after / before - 0.5) < 0.02
+}
+
+test "an old player's reading is pulled back to the field when nothing new comes" {
+    let m = Memory.new()
+    for _n in 0..300 { m.face("once", 1, 1, 0) }
+    let now = m.read("once").face_fold[5]
+    for _n in 0..3000 { m.tick() }
+    let later = m.read("once").face_fold[5]
+    assert std.f32.abs(later - FACE_FOLD[0][5]) < std.f32.abs(now - FACE_FOLD[0][5]) + 0.2
+    assert m.read("once").sure < 0.05
+}
+
+test "enter and unbet cells count and read back" {
+    let m = Memory.new()
+    for _n in 0..50 { m.enter("loose", 2, true) }
+    for _n in 0..50 { m.unbet("loose", 1, true, true) }
+    let r = m.read("loose")
+    assert r.enter[2] > 0.9
+    assert r.unbet[3] > 0.8
+    assert r.unbet[0] < 0.5
+}
+
+test "the book survives a save and a load" {
+    let m = Memory.new()
+    for _n in 0..40 { m.face("ann", 0, 2, 1) }
+    m.enter("ann", 0, false)
+    for _n in 0..7 { m.tick() }
+    let text = m.save()
+    let back = Memory.load(text)
+    assert back.clock == 7
+    assert back.len() == 1
+    assert back.read("ann").face_fold[2] == m.read("ann").face_fold[2]
+    assert back.read("ann").enter[0] == m.read("ann").enter[0]
+    assert back.save() == text
+}
+
+test "a book that is not ours gives an empty book" {
+    let m = Memory.load("svan book 1\nsomeone\t3 1 2\n")
+    assert m.len() == 0
+    assert m.clock == 0
+    assert Memory.load("").len() == 0
+}

@@ -1,0 +1,23 @@
+/// Keeps the two logs that only help us look back from filling the disk. The hand log is never
+/// cut: it is what we learn from.
+namespace svan.client
+
+/// A log this large is set aside; the one set aside before it goes.
+const LOG_CAP: u64 = 200_000_000
+
+/// Renames `path` to `path.1` once it has passed `cap`. A look at the size and a rename: no
+/// bytes are copied.
+pub fn set_aside(path: str, cap: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path)?) { return }
+    if std.sys.Fs.stat(path)?.len <= cap { return }
+    std.sys.Fs.rename(path, "$path.1")?
+}
+
+/// Called between hands and before connecting, never during a turn: dropping an old 200 MB
+/// file takes the disk a moment.
+fn Player.trim_logs(p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let dir = p.cfg.data_dir.clone()
+    for path in ["$dir/decisions-${p.bot.name}.jsonl", "$dir/wire-${p.bot.name}.log"] {
+        try { set_aside(path, LOG_CAP)? } catch { e => say(p.bot.name, "trimming a log: $e") }
+    }
+}

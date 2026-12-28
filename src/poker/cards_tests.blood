@@ -1,0 +1,27 @@
+namespace svan.poker
+
+test "card_text round trips" {
+    for c in 0..52u64 {
+        let t = card_text(c.to_u8())
+        assert (parse_cards(t) ?? [])[0] == c.to_u8()
+    }
+    assert parse_cards("Ax").is_none() && parse_cards("A").is_none()
+}
+
+test "set_of and card_bit" {
+    let m = set_of([0u8, 1u8])
+    assert m == card_bit(0u8) | card_bit(1u8)
+}
+
+test "parse_cards empty" {
+    let r = parse_cards("")
+    assert r.is_some()
+    assert (r ?? []).len() == 0
+}
+
+test "Rng deterministic" {
+    let r1 = Rng.new(42)
+    let r2 = Rng.new(42)
+    assert r1.next() == r2.next()
+    assert r1.below(10) == r2.below(10)
+}

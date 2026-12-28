@@ -1,0 +1,29 @@
+namespace svan.sim.seat
+
+test "a seat at somebody else's table follows a hand and answers its turn" {
+    let s = Seat.new(0)
+    assert s.hear("new 2 5 20 51 50 0:2000:10:a 1:2000:20:b 2:2000:0:me 3:2000:0:c 4:2000:0:d 5:2000:0:e") is .None
+    let .Some(first) = s.hear("turn 20 40 2000") else { assert false; return }
+    // Two aces first to act: never a fold, and never blind.
+    assert first.starts_with("raise ") || first == "call"
+    assert !first.contains("blind")
+    assert s.hear("act 2 raise 60") is .None
+    for i in [3u64, 4, 5, 0] { assert s.hear("act $i fold 0") is .None }
+    assert s.hear("act 1 call 40") is .None
+    assert s.hear("board 0 5 10") is .None
+    assert s.hear("act 1 check 0") is .None
+    let .Some(second) = s.hear("turn 0 20 1940") else { assert false; return }
+    assert !second.contains("blind") && second != "fold"
+    assert s.hear("end 2") is .None
+}
+
+test "a seat says so when it does not know a line or can't follow the hand" {
+    let s = Seat.new(0)
+    assert s.hear("hello") == .Some("what")
+    assert s.hear("act 1 dance 0") == .Some("what")
+    s.hear("new 2 5 20 51 50 0:2000:10:a 1:2000:20:b 2:2000:0:me 3:2000:0:c 4:2000:0:d 5:2000:0:e")
+    // Seat 3 cannot act before seat 2.
+    s.hear("act 3 call 20")
+    let .Some(answer) = s.hear("turn 20 40 2000") else { assert false; return }
+    assert answer.ends_with("blind")
+}

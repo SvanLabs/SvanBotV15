@@ -1,0 +1,121 @@
+/// Finished hands as lines of JSON (format in docs/layout.md), and replaying a hand on a `Table`.
+namespace svan.engine
+
+priv fn street_of(cuts: [u64], i: u64) -> u8 {
+    let s: u8 = 0
+    for c in cuts { if i >= c { s += 1 } }
+    s
+}
+
+/// Reads one line. Fails on a line that isn't a complete hand.
+pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let deal = root.field("deal")?
+    let players: Vec<svan.api.Player> = []
+    let seats = deal.field("seats")?
+    while seats.next_elem()? is .Some(p) {
+        players.push(svan.api.Player {
+            seat: p.index(0)?.as_u64()?.to_u8(),
+            name: p.index(1)?.as_str()?,
+            // The file has the stack after the blind went in.
+            stack: p.index(2)?.as_i64()? + p.index(3)?.as_i64()?,
+            post: p.index(3)?.as_i64()?,
+        })
+    }
+    let cuts: Vec<u64> = []
+    let c = root.field("cuts")?
+    while c.next_elem()? is .Some(v) { cuts.push(v.as_u64()?) }
+    let forced: Vec<u64> = []
+    if root.get_field("forced")? is .Some(f) {
+        let list = f
+        while list.next_elem()? is .Some(v) { forced.push(v.as_u64()?) }
+    }
+    let acts: Vec<svan.api.Act> = []
+    let a = root.field("a")?
+    while a.next_elem()? is .Some(v) {
+        let i = acts.len()
+        let kind = v.index(1)?.as_str_raw()?
+        acts.push(svan.api.Act {
+            seat: v.index(0)?.as_u64()?.to_u8(),
+            street: street_of(cuts, i),
+            kind: if kind == b"f" { .Fold } else if kind == b"x" { .Check } else if kind == b"c" { .Call } else { .Raise },
+            added: v.index(2)?.as_i64()?,
+            forced: forced.contains(i),
+        })
+    }
+    let shown: Vec<svan.api.Shown> = []
+    let sd = root.field("sd")?
+    while sd.next_field()? is .Some(f) {
+        let cards = svan.poker.parse_cards(f.value.as_str_raw()?) ?? []
+        if cards.len() == 2 {
+            // One digit: seats are 0 to 5.
+            let digit: u8 = if f.key_raw.len() == 1 { f.key_raw[0] } else { '9' }
+            shown.push(svan.api.Shown { seat: digit - '0', cards })
+        }
+    }
+    let winners: Vec<u8> = []
+    // Missing in some hands. Nothing here depends on it.
+    if root.get_field("won")? is .Some(found) {
+        let w = found
+        while w.next_elem()? is .Some(v) { winners.push(v.as_u64()?.to_u8()) }
+    }
+    svan.api.Record {
+        button: deal.field("btn")?.as_u64()?.to_u8(),
+        big_blind: root.i64_or("bb", 20)?,
+        players,
+        board: svan.poker.parse_cards(root.field("b")?.as_str_raw()?) ?? [],
+        acts, shown, winners,
+    }
+}
+
+/// A hand being replayed: the table, and which player sits in which seat.
+@derive(Copy)
+pub struct Replay {
+    pub t: svan.poker.Table
+    /// Seat number to player number, 9 for nobody.
+    pub at: [u8; 16]
+}
+
+pub fn Replay.start(players: [svan.api.Player], button: u8, big_blind: i64) -> Option<Replay> {
+    let n = players.len()
+    if n < 2 || n > 6 { return .None }
+    let at: [u8; 16] = [9u8; 16]
+    let stacks: [i32; 6] = [0i32; 6]
+    let posts: [i32; 6] = [0i32; 6]
+    let btn: u64 = n
+    for i in 0..n {
+        let p = players[i]
+        if p.seat > 15 || p.stack <= 0 || p.stack > 1_000_000_000 { return .None }
+        at[p.seat.to_u64()] = i.to_u8()
+        stacks[i] = p.stack.to_i32()
+        posts[i] = p.post.to_i32()
+        // An empty button seat passes the button back to the player before it.
+        if p.seat <= button { btn = i }
+    }
+    if btn == n { btn = n - 1 }
+    // Heads-up the venue names the big blind as the button, but plays by the usual rules: the
+    // small blind acts first preflop and last after the flop.
+    if n == 2 { btn = if posts[0] < posts[1] { 0 } else { 1 } }
+    .Some(Replay { t: svan.poker.Table.deal(stacks[0..n], posts[0..n], btn, big_blind.to_i32()), at })
+}
+
+/// Moves on to the act's street. False if the hand can't have gone this way.
+pub fn Replay.reach(mut r: Replay, street: u8) -> bool {
+    while r.t.street < street.to_u64() {
+        if r.t.actor != r.t.n || r.t.won_early() || r.t.street == 3 { return false }
+        r.t.next_street()
+    }
+    r.t.street == street.to_u64()
+}
+
+/// Plays one act. False, and nothing changed, if it isn't this player's turn.
+pub fn Replay.act(mut r: Replay, a: svan.api.Act) -> bool {
+    if a.seat > 15 || !r.reach(a.street) { return false }
+    let i = r.at[a.seat.to_u64()].to_u64()
+    if i != r.t.actor { return false }
+    let to = r.t.street_in[i] + a.added.to_i32()
+    if a.kind is .Fold { r.t.fold() }
+    else if to > r.t.high && r.t.can_raise() { r.t.raise_to(to) }
+    else { r.t.call() }
+    true
+}

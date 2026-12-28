@@ -1,0 +1,306 @@
+/// The updater against a pretend computer: a folder that holds the process numbers, and "bots"
+/// that write their pictures of the table when the version they run is a good one.
+namespace svan.update
+
+/// A computer in a folder. `pids` holds the two process numbers.
+layer Pretend(home: str): Machine needs { std.sys.Fs } {
+    fn pid(unit: str) -> u64 { std.num.parse_u64(first_line("$home/pid-$unit")) ?? 0 }
+    fn stop(pid: u64, _hard: bool) {
+        for unit in [BOTS, SITE] {
+            if first_line("$home/pid-$unit") != "$pid" { continue }
+            // systemd starts whatever `current` is now.
+            try { std.sys.Fs.write_atomic("$home/pid-$unit", "${pid + 10}")? } catch { _ => {} }
+        }
+    }
+    fn site_answers() -> bool { !first_line("$home/current/page/index.html").contains("broken") }
+    fn self_test(dir: str) -> str { if first_line("$dir/svan").contains("rotten") { "svan crashed in its own test" } else { "" } }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+/// Offers a version with bots of its own. `how` is what they do: "plays", "deaf", "rotten".
+priv fn offer(next: str, line: str, how: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    offer_files(next, line, "$how since $line", "fine")?
+}
+
+/// Offers a version with the bots of aaaa and another page.
+priv fn offer_site(next: str, line: str, page: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    offer_files(next, line, "plays since aaaa First", page)?
+}
+
+priv fn offer_files(next: str, line: str, svan: str, page: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sums = ""
+    for f in [("svan", svan.clone()), ("svan-web", "w $page"), ("svan-update", "u $line"), ("page/index.html", page.clone()), ("version", line.clone()), ("models/a.net", "1")] {
+        put("$next/${f.0}", f.1)?
+        sums.push("${hex(std.crypto.sha256(std.bytes.of_str(f.1).view_of()))}  ./${f.0}\n")
+    }
+    put("$next/SUMS", sums)?
+}
+
+/// Lets the bots draw their tables, as the version that runs does.
+priv fn bots_draw(home: str, now: i64, state: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let good = first_line("$home/current/svan").starts_with("plays")
+    for name in ["a", "b"] {
+        put("$home/data/live/$name.json", "{\"at\":$now,\"state\":\"${if good || name == "a" { state.clone() } else { "offline" }}\",\"x\":1}")?
+    }
+}
+
+priv fn places(home: str) -> Places { Places { home: home.clone(), data: "$home/data", next: "$home/next", desk: "$home/desk" } }
+
+/// A computer that runs version aaaa.
+priv fn ready(home: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all("$home/desk")?
+    offer("$home/next", "aaaa First", "plays")?
+    let _ = fetch("$home/next", home, "aaaa")?
+    point_at(home, "aaaa")?
+    put("$home/pid-svan-bot", "101")?
+    put("$home/pid-svan-web", "202")?
+}
+
+/// Runs for `seconds` in steps of two, starting over from disk each time as if it had crashed.
+priv fn run_for(home: str, from: i64, seconds: i64, state: str) -> Status needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let t: i64 = 0
+    while t < seconds {
+        bots_draw(home, from + t * 1000, state)?
+        let u = Updater.open(places(home))?
+        u.step(from + t * 1000)?
+        t += 2
+    }
+    Updater.open(places(home))?.s
+}
+
+priv fn ask(home: str, act: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$home/desk/order.json", std.json.encode(Order { act: act.clone(), id: id.clone() }))?
+}
+
+test "a good version goes in between hands, passes, and can be left again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            // Nothing happens unasked.
+            assert run_for(home, 1_000_000, 10, "waiting")?.phase == "idle"
+            assert running(home) == "aaaa"
+            ask(home, "install", "bbbb")?
+            // Not in the middle of a hand.
+            assert run_for(home, 2_000_000, 60, "playing")?.phase == "waiting"
+            assert running(home) == "aaaa"
+            let s = run_for(home, 2_060_000, 10, "seated")?
+            assert s.phase == "trial" && s.before == 2
+            assert running(home) == "bbbb"
+            let s = run_for(home, 2_070_000, 120, "seated")?
+            assert s.phase == "idle" && s.live == "bbbb Second" && s.log[0].good
+            assert s.kept.len() == 2
+            assert s.installed == 1 && s.reached == 2 && s.updated == s.log[0].at
+            assert s.running_since >= 2_060_000 && s.running_since < s.updated
+            // And back, on request.
+            ask(home, "back", "aaaa")?
+            let s = run_for(home, 3_000_000, 200, "seated")?
+            assert s.phase == "idle" && s.live == "aaaa First"
+        }
+    }
+}
+
+test "a version whose bots do not come back is undone by itself, and not tried again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            ask(home, "auto", "")?
+            assert run_for(home, 1_000_000, 4, "seated")?.auto
+            offer("$home/next", "bbbb Deaf", "deaf")?
+            assert run_for(home, 1_100_000, 10, "seated")?.phase == "trial"
+            assert running(home) == "bbbb"
+            let s = run_for(home, 1_110_000, 500, "seated")?
+            assert s.phase == "idle" && s.live == "aaaa First"
+            assert running(home) == "aaaa"
+            assert (s.installed, s.undone, s.refused) == (0, 1, 0) && s.log[0].kind == "undone"
+            assert s.bad == ["bbbb"] && s.kept == ["aaaa First"]
+            assert s.log[0].text.contains("only 1 of 2 bots") && !s.log[0].good
+            // A better one is taken without asking.
+            offer("$home/next", "cccc Third", "plays")?
+            assert run_for(home, 2_000_000, 200, "seated")?.live == "cccc Third"
+        }
+    }
+}
+
+test "damaged, incomplete, swapped and failing versions never go live" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Damaged", "plays")?
+            put("$home/next/models/a.net", "2")?
+            ask(home, "install", "bbbb")?
+            assert run_for(home, 1_000_000, 4, "seated")?.log[0].text.contains("models/a.net is damaged")
+
+            offer("$home/next", "bbbb Rotten", "rotten")?
+            ask(home, "install", "bbbb")?
+            assert run_for(home, 1_100_000, 4, "seated")?.log[0].text.contains("crashed in its own test")
+
+            offer("$home/next", "cccc Other", "plays")?
+            ask(home, "install", "bbbb")?
+            assert run_for(home, 1_200_000, 4, "seated")?.log[0].text.contains("not offered any more")
+
+            let sums = std.sys.Fs.read_text("$home/next/SUMS")?
+            put("$home/next/SUMS", "$sums${sums[0..64]}  ./../../escape\n")?
+            ask(home, "install", "cccc")?
+            assert run_for(home, 1_300_000, 4, "seated")?.log[0].text.contains("outside its folder")
+            assert running(home) == "aaaa"
+            // An order for a version that is gone is not a version refused.
+            let s = Updater.open(places(home))?.s
+            assert s.refused == 3 && s.installed == 0 && s.updated == 0
+        }
+    }
+}
+
+/// The process numbers of the bots and the website.
+priv fn pids(home: str) -> (str, str) needs { std.sys.Fs } { (first_line("$home/pid-svan-bot"), first_line("$home/pid-svan-web")) }
+
+test "a version that only changes the website leaves the bots alone, and a full one after it does not" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            // In the middle of a hand and of a season change: the bots don't notice.
+            put("$home/data/web/known.json", r#"{"season":{"n":20,"ends":1000000},"chips":[]}"#)?
+            offer_site("$home/next", "bbbb Site", "new")?
+            ask(home, "install", "bbbb")?
+            let s = run_for(home, 1_000_000, 6, "playing")?
+            assert s.phase == "trial" && s.before == 0 && running(home) == "bbbb"
+            let s = run_for(home, 1_006_000, 70, "playing")?
+            assert s.phase == "idle" && s.live == "bbbb Site" && s.bots == "aaaa First"
+            assert pids(home) == ("101", "212")
+            // The bots change: wait for a gap, then restart both.
+            std.sys.Fs.remove("$home/data/web/known.json")?
+            offer("$home/next", "cccc Full", "plays")?
+            ask(home, "install", "cccc")?
+            assert run_for(home, 2_000_000, 60, "playing")?.phase == "waiting"
+            let s = run_for(home, 2_060_000, 100, "seated")?
+            assert s.phase == "idle" && s.live == "cccc Full" && s.bots == "cccc Full" && s.reached == 2
+            assert pids(home) == ("111", "222")
+            // Back over both at once, to other bots.
+            ask(home, "back", "aaaa")?
+            let s = run_for(home, 3_000_000, 200, "seated")?
+            assert s.live == "aaaa First" && s.bots == "aaaa First" && pids(home) == ("121", "232")
+        }
+    }
+}
+
+test "a website that does not answer is undone without the bots, and bad bots go back to the website before" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer_site("$home/next", "bbbb Broken", "broken")?
+            ask(home, "install", "bbbb")?
+            let s = run_for(home, 1_000_000, 500, "playing")?
+            assert s.phase == "idle" && s.live == "aaaa First" && s.bots == "aaaa First" && s.bad == ["bbbb"]
+            assert s.log[0].text.contains("the website did not answer")
+            assert pids(home) == ("101", "222")
+            offer_site("$home/next", "cccc Site", "new")?
+            ask(home, "install", "cccc")?
+            assert run_for(home, 2_000_000, 100, "playing")?.live == "cccc Site"
+            offer("$home/next", "dddd Deaf", "deaf")?
+            ask(home, "install", "dddd")?
+            let s = run_for(home, 3_000_000, 500, "seated")?
+            assert s.phase == "idle" && s.live == "cccc Site" && s.bots == "cccc Site" && s.bad == ["bbbb", "dddd"]
+            assert pids(home) == ("121", "252")
+        }
+    }
+}
+
+test "only what the bots do not use may differ, and what we can't read or don't know may not" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        let sum = hex(std.crypto.sha256([1u8]))
+        let other = hex(std.crypto.sha256([2u8]))
+        let base = "$sum  ./models/a.net\n$sum  ./svan\n"
+        put("$home/releases/aaaa/SUMS", "$base$sum  ./page/x.js\n$sum  ./svan-update\n$sum  ./svan-web\n$sum  ./version\n")?
+        put("$home/releases/bbbb/SUMS", "$base$other  ./page/y.js\n$other  ./svan-update\n$other  ./svan-web\n$other  ./version\n")?
+        assert same_bots(home, "aaaa", "bbbb")
+        for list in ["$other  ./models/a.net\n$sum  ./svan\n", "$sum  ./models/a.net\n$other  ./svan\n", "$base$sum  ./tables.bin\n", "", "damaged\n"] {
+            put("$home/releases/cccc/SUMS", list)?
+            assert !same_bots(home, "aaaa", "cccc") && !same_bots(home, "cccc", "aaaa")
+        }
+        assert !same_bots(home, "aaaa", "gone") && !same_bots(home, "gone", "gone")
+    }
+}
+
+test "a status file from before there were counters is counted from its log, once" {
+    let s = std.json.decode<Status>(r#"{"live":"bbbb Two","log":[{"at":9,"text":"cccc was not installed: x is damaged.","good":false},{"at":7,"text":"Installed bbbb Two","good":true},{"at":5,"text":"Went back, it kept crashing. The version that did not work: dddd","good":false},{"at":3,"text":"Installed aaaa One","good":true}]}"#)?
+    s.count_old()
+    s.count_old()
+    assert (s.installed, s.undone, s.refused) == (2, 1, 1)
+    assert s.updated == 7 && s.running_since == 7
+    assert s.log[0].kind == "refused" && s.log[2].kind == "undone"
+}
+
+test "no update around a season change, and a cut between journal and link is finished" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            put("$home/data/web/known.json", r#"{"season":{"n":20,"ends":9000000},"chips":[]}"#)?
+            offer("$home/next", "bbbb Second", "plays")?
+            ask(home, "install", "bbbb")?
+            assert run_for(home, 8_000_000, 60, "seated")?.phase == "waiting"
+            assert run_for(home, 11_000_000, 4, "seated")?.phase == "trial"
+            // The power went before the link moved.
+            point_at(home, "aaaa")?
+            assert run_for(home, 11_004_000, 4, "seated")?.phase == "trial"
+            assert running(home) == "bbbb"
+        }
+    }
+}
+
+test "names of versions cannot be paths" {
+    assert id_of("ab12cd3 Fold less") == .Some("ab12cd3")
+    for bad in ["", "ab", "../../etc x", "ab/cd", "ABCDEF"] { assert id_of(bad).is_none() }
+}
+
+test "an order with an empty or crooked name deletes nothing, now or later" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            put("$home/precious/book", "what the bots know")?
+            let at: i64 = 1_000_000
+            for id in ["", ".", "../precious", "aaaa/../../precious"] {
+                ask(home, "back", id)?
+                let s = run_for(home, at, 4, "waiting")?
+                assert s.phase == "idle" && s.bad.is_empty() && s.log[0].kind == "refused"
+                at += 10_000
+            }
+            // What is on the list of bad versions goes with the next update, also if it got there before.
+            let u = Updater.open(places(home))?
+            u.s.bad = ["", "../precious"]
+            u.save()?
+            offer("$home/next", "bbbb Second", "plays")?
+            ask(home, "install", "bbbb")?
+            let s = run_for(home, 2_000_000, 200, "seated")?
+            assert s.phase == "idle" && s.live == "bbbb Second" && s.kept.len() == 2
+            assert first_line("$home/precious/book") == "what the bots know"
+        }
+    }
+}

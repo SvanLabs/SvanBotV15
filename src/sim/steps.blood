@@ -1,0 +1,212 @@
+/// Where do our estimates go wrong? One line per decision of ours, to be laid side by side:
+/// `target/steps real data/hands.jsonl models 0 > steps.csv`: a real bot's hands from record 0 on;
+/// `target/steps sim data/hands.jsonl models models/rival.net 6000 0`: the engine at tables of
+/// stand-ins, that many from the given one.
+///
+/// `own` is what the spot is worth if we play on by `own.net`, the very thing every estimate
+/// assumes. So `took` at one decision must equal, on average, `own` at the next one (or the result,
+/// if none comes), whoever really played on and however well. What is left over is the opponents'
+/// doing: they, or their ranges, are not what the net says. In `sim` with the engine's own net as
+/// the field it is zero but for luck, which checks this tool.
+namespace svan.sim.steps
+
+/// A line without cards: what was thought and what came of it, chips over the whole hand.
+struct Line {
+    hand: u64
+    street: u64
+    /// 0 fold, 1 check or call, 2 raise.
+    did: u64
+    call: i32
+    pot: i32
+    /// What we had put in, and could still put in.
+    paid: i32
+    left: i32
+    rivals: u64
+    raises: u8
+    /// Place of our hand among all, and our chance to win at showdown.
+    place: f32
+    win: f32
+    /// Worth of the option taken when it was chosen, by a fresh look, and its standard error.
+    said: f32
+    took: f32
+    error: f32
+    own: f32
+    best: f32
+    /// Size of the raise, as in `size_kind`.
+    size: u64
+    /// What another look of its own would choose, as `did` and `size`, and what it would choose if no
+    /// raise could be more than twice the pot. Both priced by the look behind `took`, so that
+    /// choosing the luckiest estimate does not flatter them.
+    pick: u64
+    pick_size: u64
+    picked: f32
+    small: f32
+    /// Chips won in the hand.
+    net: f32
+}
+
+/// Whether a raise to `to` adds more than twice the pot.
+fn huge(t: svan.poker.Table, to: i32) -> bool { to - t.high > 2 * (t.pot + t.to_call()) }
+
+/// What a spot is worth when we go on by our own net, from the options as weighed.
+fn worth(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, t: svan.engine.Thought) -> f32 {
+    let .Some(own) = b.own else { return t.chips[t.best] }
+    let g = k.g
+    let i = g.t.actor
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let curve = own.run(svan.engine.inputs(g, k.view, svan.engine.company(g.t, k.looks, i)), mut h1, mut h2)
+    let hold = svan.engine.traits(g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
+    let p = svan.engine.choose(curve, hold, t.facing, g.t.can_raise())
+    let sum: f32 = p[1] * t.chips[1]
+    for a in 2..svan.engine.ACTIONS {
+        if p[a] == 0.0 { continue }
+        let to = svan.engine.size_to(g.t, a - 2)
+        let m: u64 = 1
+        for x in 2..t.count { if t.to[x] <= to { m = x } }
+        // An extra option at the end is no step of the ladder.
+        for x in 2..t.count { if t.to[x] == to { m = x } }
+        sum += p[a] * t.chips[m]
+    }
+    sum
+}
+
+/// One decision written down. `chosen` is what the choice was thought to bring, if we made it.
+fn note(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, did: u64, to: i32, chosen: Option<f32>, effort: svan.engine.Effort, seed: u64, id: u64) -> Option<Line> {
+    let e = effort
+    if did == 2 { e.also = to }
+    let t = b.think(k, hand, e, seed)
+    if t.samples == 0 { return .None }
+    let i = k.g.t.actor
+    let m: u64 = if did == 2 { t.count - 1 } else { did }
+    e.also = 0
+    let other = b.think(k, hand, e, seed + (1u64 << 45))
+    let small: u64 = if t.facing { 0 } else { 1 }
+    for x in 1..other.count { if other.chips[x] > other.chips[small] && (x == 1 || !huge(k.g.t, other.to[x])) { small = x } }
+    .Some(Line {
+        hand: id, street: k.g.t.street, did, call: k.g.t.to_call(), pot: k.g.t.pot, paid: k.g.t.total_in[i], left: k.g.t.stack[i],
+        rivals: k.g.t.live_count() - 1, raises: k.g.t.raises.to_u8(), place: k.best[hand], win: t.win,
+        said: chosen ?? t.chips[m], took: t.chips[m], error: t.spread[m], own: worth(b, k, hand, t), best: t.chips[t.best],
+        size: if did == 2 { svan.engine.size_kind(k.g.t, to) } else { 9 },
+        pick: std.num.min(other.best, 2), pick_size: if other.best > 1 { svan.engine.size_kind(k.g.t, other.to[other.best]) } else { 9 },
+        picked: t.chips[other.best], small: t.chips[small], net: 0.0,
+    })
+}
+
+struct Case {
+    id: u64
+    record: svan.api.Record
+    hole: Vec<u8>
+    net: i64
+    hero: u64
+    looks: [[f32; 19]; 6]
+}
+
+/// Hands with our cards and result, and what was known of everyone by then.
+fn load(data: [u8], from: u64) -> Vec<Case> {
+    let rows: Vec<(i64, u64, u64)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        rows.push((std.json.Cursor.new(data[at..end]).i64_or("t", 0) ?? 0, at, end))
+        at = end + 1
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<Case> = []
+    let book = svan.engine.Book.new()
+    let id: u64 = 0
+    for r in rows {
+        let line = data[r.1..r.2]
+        let parsed = try svan.engine.read_hand(line)
+        if move parsed is .Ok(h) {
+            let hole: Vec<u8> = []
+            let own = try std.json.Cursor.new(line).field("h")
+            if own is .Ok(f) { hole = svan.poker.parse_cards(f.as_str_raw() ?? b"") ?? [] }
+            let net = std.json.Cursor.new(line).i64_or("net", -999_999_999) ?? -999_999_999
+            let hero: u64 = 99
+            let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+            for i in 0..std.num.min(h.players.len(), 6) {
+                if svan.sim.train.ours(h.players[i].name) { hero = i }
+                looks[i] = book.get(h.players[i].name).look()
+            }
+            if id >= from && hole.len() == 2 && net != -999_999_999 && hero < 6 {
+                out.push(Case { id, record: h.clone(), hole: move hole, net, hero, looks })
+            }
+            book.learn(h)
+            id += 1
+        }
+    }
+    out
+}
+
+/// Follows a real hand and weighs what our bot did.
+fn real(b: svan.engine.Brain, c: Case, effort: svan.engine.Effort) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let .Some(r) = svan.engine.Replay.start(c.record.players, c.record.button, c.record.big_blind) else { return out }
+    let k = svan.engine.Track.new(b, r.t, c.looks, 5)
+    let hand = b.combos.of(c.hole[0], c.hole[1])
+    let whole = true
+    for x in 0..c.record.acts.len() {
+        let a = c.record.acts[x]
+        while k.g.t.street < a.street.to_u64() {
+            if k.g.t.actor != k.g.t.n || c.record.board.len() < k.g.t.street + 3 { return [] }
+            k.street(b, c.record.board.view_of()[0..k.g.t.street + 3], 48)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i { return [] }
+        let to = k.g.t.street_in[i] + a.added.to_i32()
+        let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
+        if i == c.hero {
+            if a.forced { whole = false }
+            if note(b, k, hand, did, to, .None, effort, c.id * 64 + x, c.id) is .Some(l) { out.push(l) } else { whole = false }
+        }
+        k.act(b, did, to)
+    }
+    if !whole { return [] }
+    for l in mut out { l.net = c.net.to_f32() }
+    out
+}
+
+/// Plays a table with the engine in our seat, as `svan.sim.arena.play` does.
+fn sim(b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effort, seed: u64) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let won = svan.sim.arena.play_watched(b, field, s, .Mind, .Real, effort, seed) { k, hand, t =>
+        let did = std.num.min(t.best, 2)
+        if note(b, k, hand, did, t.to[t.best], .Some(t.chips[t.best]), effort, seed * 64 + lines.len() + (1u64 << 50), seed) is .Some(l) { lines.push(l) }
+    }
+    for l in mut lines { l.net = won }
+    lines
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let data = std.sys.Fs.read(args[1])?
+    let b = svan.sim.compare.build(args[2])?
+    let effort = svan.engine.Effort { boards: 48, samples: 1200, runs: 8 }
+    let all: Vec<Vec<Line>> = []
+    if args[0] == "real" {
+        let cases = load(data, std.num.parse_u64(args[3]) ?? 0)
+        let jobs: Vec<u64> = []
+        for i in 0..cases.len() { jobs.push(i) }
+        all = std.tasks.par_map_dynamic(jobs, 8, { i => real(b, cases[i], effort) })
+    } else {
+        let field = svan.sim.arena.load_brain(args[3])?
+        let hands = svan.sim.train.load_hands(data)
+        let tables = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+        let count = std.num.parse_u64(args[4]) ?? 1000
+        let first = std.num.parse_u64(args[5]) ?? 0
+        let jobs: Vec<u64> = []
+        for i in first..first + count { jobs.push(i) }
+        all = std.tasks.par_map_dynamic(jobs, 8, { i => sim(b, field, tables[i * 7919 % tables.len()], effort, i) })
+    }
+    let out: str = "hand,street,did,call,pot,paid,left,rivals,raises,place,win,said,took,error,own,best,size,pick,pick_size,picked,small,net\n"
+    for v in all { for l in v {
+        out.push("${l.hand},${l.street},${l.did},${l.call},${l.pot},${l.paid},${l.left},${l.rivals},${l.raises},${l.place},${l.win},${l.said},${l.took},${l.error},${l.own},${l.best},${l.size},${l.pick},${l.pick_size},${l.picked},${l.small},${l.net}\n")
+    } }
+    std.sys.Stdio.write_out(out)?
+}

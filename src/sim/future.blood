@@ -1,0 +1,75 @@
+/// Prints what our tools know at each decision when they go over played hands, for `tools/leak_check.py`, which
+/// runs it twice: once as the hands were, once with everything after one decision changed. What comes before the
+/// change must read the same to the last digit, or something looked ahead.
+/// `blood run --release svan.sim.future.main -- <hands log> <decisions log> NAME models 60 [peek]`: the last 60 hands.
+/// Each line: which tool, the hand's line, the action's number, and what was known or thought there.
+/// `peek` lets the players' memory learn a hand before it is read, a planted leak the check has to find.
+namespace svan.sim.future
+
+fn looks(l: [[f32; 19]; 6]) -> str {
+    let out: str = ""
+    for row in l { for v in row { out.push(" $v") } }
+    out
+}
+
+/// Plays the hands through the engine's front door in the order they came, as the bots do.
+fn door(hands: [svan.api.Record], name: str, holes: [str], from: u64, peek: bool) -> Vec<str> {
+    let e = svan.engine.Engine.new()
+    e.patience_ms = 0
+    let out: Vec<str> = []
+    for n in 0..hands.len() {
+        let h = hands[n]
+        let hero: u8 = 255
+        for p in h.players { if p.name.lower() == name { hero = p.seat } }
+        let hole = svan.poker.parse_cards(holes[n]) ?? []
+        if peek { e.learn(h.clone()) }
+        if n >= from && hero != 255 && hole.len() == 2 {
+            if svan.engine.Replay.start(h.players, h.button, h.big_blind) is .Some(r) {
+                let t = r.t
+                let acts: Vec<svan.api.Act> = []
+                for x in 0..h.acts.len() {
+                    let a = h.acts[x]
+                    if a.street > 3 || a.seat > 15 || (a.street > 0 && h.board.len() < a.street.to_u64() + 2) { break }
+                    while t.street < a.street.to_u64() && t.actor == t.n { t.next_street() }
+                    if r.at[a.seat.to_u64()].to_u64() != t.actor || t.actor >= t.n { break }
+                    if a.seat == hero && !a.forced {
+                        let board = if a.street == 0 { h.board.view_of()[0..0] } else { h.board.view_of()[0..a.street.to_u64() + 2] }
+                        let did = e.decide(svan.api.Spot {
+                            hero, button: h.button, big_blind: h.big_blind, players: h.players.clone(), hole: hole.clone(), board: board.to_vec(),
+                            acts: acts.clone(), call: t.to_call().to_i64(), min_raise_to: if t.can_raise() { t.min_to().to_i64() } else { 0 },
+                            max_raise_to: if t.can_raise() { t.max_to().to_i64() } else { 0 },
+                        })
+                        let said: str = "door $n $x ${t.to_call()} $did"
+                        for w in e.options() { said.push(" ${w.label} ${w.chips} ${w.error}") }
+                        out.push(said)
+                    }
+                    if a.kind is .Fold { t.fold() } else if t.street_in[t.actor] + a.added.to_i32() > t.high && t.can_raise() { t.raise_to(t.street_in[t.actor] + a.added.to_i32()) } else { t.call() }
+                    acts.push(a)
+                }
+            }
+        }
+        if !peek { e.learn(h.clone()) }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let data = std.sys.Fs.read(args[0])?
+    let known = svan.sim.leaks.holes(std.sys.Fs.read_text(args[1])?)
+    let name = args[2].lower()
+    let last = std.num.parse_u64(args[4]) ?? 60
+    let peek = args.len() > 5 && args[5] == "peek"
+    let hands: Vec<svan.api.Record> = []
+    let holes: Vec<str> = []
+    for line in (std.sys.Fs.read_text(args[0])?).lines() {
+        let parsed = try svan.engine.read_hand(std.bytes.of_str(line))
+        let .Ok(h) = parsed else { fail std.sys.io(std.sys.IoKind.Invalid, "a hand that can't be read") }
+        hands.push(h)
+        holes.push(known.lookup(std.json.Cursor.new(std.bytes.of_str(line)).str_or("id", "") ?? "") ?? "")
+    }
+    let from = hands.len() - std.num.min(last, hands.len())
+    for s in svan.sim.arena.setups(hands, from) { std.sys.Stdio.write_out("setups ${s.record} 0${looks(s.looks)}\n")? }
+    for l in svan.sim.leaks.known_at(svan.sim.arena.load_brain("${args[3]}/policy.net")?, data, name, last, known) { std.sys.Stdio.write_out("$l\n")? }
+    for l in door(hands, name, holes, from, peek) { std.sys.Stdio.write_out("$l\n")? }
+}

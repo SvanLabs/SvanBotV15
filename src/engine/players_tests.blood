@@ -1,0 +1,97 @@
+/// Tests for the opponent book (`players.blood`).
+namespace svan.engine
+
+test "a stranger gets the field's average habits" {
+    let b = Book.new()
+    let s = b.get("nobody")
+    assert b.len() == 0
+    assert s.hands == 0.0
+    for h in 0..HABITS {
+        assert s.rate(h) == (USUAL[h] * PRIOR) / PRIOR
+    }
+}
+
+test "counts pull the rate toward what we saw" {
+    let s = Stats.new()
+    for _ in 0..10 { s.count(ENTER, 1.0) }
+    // ten enters out of ten: rate near 1, but pulled by the prior.
+    assert s.rate(ENTER) > USUAL[ENTER]
+    assert s.rate(ENTER) < 1.0
+    assert s.hands == 0.0
+}
+
+test "the look has one slot per habit plus sureness" {
+    let s = Stats.new()
+    let l = s.look()
+    assert l.len() == 19
+    for k in 0..HABITS { assert std.f32.abs(l[k]) < 1.0e-6 }
+    assert std.f32.abs(l[18]) < 1.0e-6
+}
+
+test "the book keeps and overwrites a player" {
+    let b = Book.new()
+    let s = Stats.new()
+    s.hands = 5.0
+    s.count(ENTER, 1.0)
+    b.put("alice", s)
+    assert b.len() == 1
+    assert b.get("alice").hands == 5.0
+    // overwriting keeps the same slot
+    let s2 = s
+    s2.hands = 9.0
+    b.put("alice", s2)
+    assert b.len() == 1
+    assert b.get("alice").hands == 9.0
+}
+
+test "the book survives a save and a load" {
+    let b = Book.new()
+    let s = Stats.new()
+    s.hands = 7.0
+    for _ in 0..4 { s.count(BET_FLOP, 1.0) }
+    b.put("bob", s)
+    b.know("bob", Lean.new())
+    let text = b.save()
+    let back = Book.load(text)
+    assert back.len() == 1
+    assert back.get("bob").hands == 7.0
+    assert back.get("bob").hit[BET_FLOP] == s.hit[BET_FLOP]
+    assert back.save() == text
+}
+
+test "a bad book gives an empty book" {
+    let b = Book.load("svan book 1\nsomeone\t3 1 2\n")
+    assert b.len() == 0
+    assert Book.load("").len() == 0
+}
+
+test "fill takes over the player with more hands" {
+    let a = Book.new()
+    let sa = Stats.new()
+    sa.hands = 3.0
+    a.put("carol", sa)
+    let other = Book.new()
+    let so = Stats.new()
+    so.hands = 10.0
+    other.put("carol", so)
+    a.fill(other)
+    assert a.get("carol").hands == 10.0
+}
+
+test "a damaged book is told from a whole one, and never yields a wrong number" {
+    let b = Book.new()
+    let s = Stats.new()
+    s.hands = 7.0
+    s.count(ENTER, 1.0)
+    b.put("alice", s)
+    let text = b.save()
+    assert Book.sound(text)
+    assert Book.sound(Book.new().save())
+    assert !Book.sound("")
+    assert !Book.sound("\n\n\n")
+    assert !Book.sound(text.replace("svan book 1", "svan book 2"))
+    assert !Book.sound(text[0..text.len() - 1])
+    for wrong in ["nan", "inf", "-1", "x"] {
+        assert Book.load(text.replace("alice\t7", "alice\t$wrong")).len() == 0
+    }
+}

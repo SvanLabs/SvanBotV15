@@ -1,0 +1,26 @@
+namespace svan.sim.league
+
+test "a paired gap is the deal-by-deal difference, with its standard error" {
+    let a: [f32] = [3.0f32, 5.0f32]
+    let b: [f32] = [1.0f32, 1.0f32]
+    let (mean, error, cut) = paired(a, b)
+    assert mean == 3.0f32
+    assert error > 0.7070f32 && error < 0.7072f32
+    assert cut == 3.0f32
+}
+
+test "a gap with no spread is judged as zero standard errors" {
+    assert z(3.0f32, 0.5f32) == 6.0f32
+    assert z(1.0f32, 0.0f32) == 0.0f32
+}
+
+test "a results line carries its build, opponent, crowd, measure and tables" {
+    let line = row("Svan15a", "-", "Real", "chips", 2000, 1.5f32, 0.5f32, 2.0f32)
+    assert line.starts_with("Svan15a,-,Real,chips,2000,1.5,0.5,")
+    assert line.ends_with("\n")
+}
+
+test "a gap to an earlier build is labelled as a difference" {
+    let line = row("Svan15b", "models/a.net", "Rules", "diff", 500, -0.25f32, 0.1f32, 0.0f32)
+    assert line.starts_with("Svan15b,models/a.net,Rules,diff,500,")
+}

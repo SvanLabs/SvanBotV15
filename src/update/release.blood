@@ -1,0 +1,181 @@
+/// Versions on disk. Each one is a folder of its own, `<home>/releases/<id>`, that is never
+/// changed once it is in place. `<home>/current` is a link to the one that runs, and moving that
+/// link is one rename: at every moment there is exactly one whole version to start.
+namespace svan.update
+
+/// Every version has these. Anything else it brings must be listed in its SUMS.
+const PROGRAMS: [str; 3] = ["svan", "svan-web", "svan-update"]
+/// What the bots do not use, besides the website's folder `page`. They read their version's name
+/// when they start, but play the same under any.
+const NOT_BOTS: [str; 3] = ["svan-web", "svan-update", "version"]
+/// A version is a few megabytes. More than this is a mistake.
+const MAX_FILE: u64 = 256 * 1024 * 1024
+/// Versions kept to go back to, the running one included.
+pub const KEEP: u64 = 6
+
+/// Why a version was not put in place, in a sentence for the owner.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+/// The first word of a version line such as "ab12cd3 Fold less", if it can name a folder.
+pub fn id_of(line: str) -> Option<str> {
+    let id = line.trim().split(" ")[0].clone()
+    if id.len() < 4 || id.len() > 40 { return .None }
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z') { return .None }
+    }
+    .Some(id)
+}
+
+/// The first line of a small file, or nothing.
+pub fn first_line(path: str) -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return "" }
+    let all = text.lines()
+    if all.is_empty() { "" } else { all[0].trim().clone() }
+}
+
+priv fn is_program(path: str) -> bool {
+    for p in PROGRAMS { if p == path { return true } }
+    false
+}
+
+/// The path in a line of SUMS: the sum, two spaces, ./path
+priv fn path_in(line: str) -> str { line[68..line.len()].clone() }
+
+/// A path that stays inside its folder.
+priv fn tame(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+pub fn hex(sum: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in sum { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// Copies one listed file and checks what was copied, so a version that is replaced while we
+/// read it cannot slip through.
+priv fn take_file(from: str, to: str, path: str, want: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let stat = std.sys.Fs.stat("$from/$path")?
+    if stat.kind != std.sys.FileKind.File || stat.len > MAX_FILE { fail Refused { why: "$path is not an ordinary file" } }
+    let bytes = std.sys.Fs.read("$from/$path")?
+    if hex(std.crypto.sha256(bytes.view_of())) != want { fail Refused { why: "$path is damaged" } }
+    let target = "$to/$path"
+    std.sys.Fs.make_dir_all(std.path.parent(target) ?? to.clone())?
+    // Programs run, the rest is only read. Both for this user alone.
+    let mode: u32 = if is_program(path) { 448 } else { 384 }
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(target), std.sys.OpenHow.Truncate, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+/// Copies the version in `next` to `releases/<id>`, checking every file. Returns its folder.
+pub fn fetch(next: str, home: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let done = "$home/releases/$id"
+    let part = "$home/releases/.part"
+    std.sys.Fs.remove_tree(part)?
+    std.sys.Fs.make_dir_all(part)?
+    let list = try { std.sys.Fs.read_text("$next/SUMS")? } catch { _ => fail Refused { why: "it has no list of files" } }
+    let had = Set.new<str>()
+    for line in list.lines() {
+        if line.len() < 69 || line[64..68] != "  ./" { fail Refused { why: "its list of files is damaged" } }
+        let path = path_in(line)
+        if !tame(path) { fail Refused { why: "it lists a file outside its folder" } }
+        take_file(next, part, path, line[0..64])?
+        had.insert(path)
+    }
+    for p in PROGRAMS { if !had.contains(p) { fail Refused { why: "$p is missing" } } }
+    if !had.contains("version") { fail Refused { why: "it does not say which version it is" } }
+    // The offer may have changed since the owner pressed the button.
+    if id_of(first_line("$part/version")) != .Some(id.clone()) { fail Refused { why: "another version was offered meanwhile" } }
+    std.sys.Fs.write("$part/SUMS", std.bytes.of_str(list))?
+    std.sys.Fs.remove_tree(done)?
+    std.sys.Fs.rename(part, done)?
+    done
+}
+
+/// Whether `releases/<id>` still is what was fetched. A version is only started if so.
+pub fn intact(home: str, id: str) -> bool needs { std.sys.Fs } {
+    let dir = "$home/releases/$id"
+    try {
+        let list = std.sys.Fs.read_text("$dir/SUMS")?
+        for line in list.lines() {
+            if line.len() < 69 || line[64..68] != "  ./" { return false }
+            let path = path_in(line)
+            let bytes = std.sys.Fs.read("$dir/$path")?
+            if hex(std.crypto.sha256(bytes.view_of())) != line[0..64] { return false }
+        }
+        !list.is_empty()
+    } catch { _ => false }
+}
+
+priv fn for_bots(path: str) -> bool {
+    for p in NOT_BOTS { if p == path { return false } }
+    !path.starts_with("page/")
+}
+
+/// The lines of a version's SUMS that matter to the bots, none when it can't be read. A file we
+/// don't know counts: a restart too many does no harm, one too few would.
+priv fn bot_files(home: str, id: str) -> Vec<str> needs { std.sys.Fs } {
+    let list = std.sys.Fs.read_text("$home/releases/$id/SUMS") ?? ""
+    let out: Vec<str> = []
+    for line in list.lines() {
+        if line.len() < 69 { return [] }
+        if for_bots(path_in(line)) { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Whether the bots are the same, to the byte, in two versions.
+pub fn same_bots(home: str, a: str, b: str) -> bool needs { std.sys.Fs } {
+    let files = bot_files(home, a)
+    !files.is_empty() && files == bot_files(home, b)
+}
+
+/// The version `current` points to, empty when there is none.
+pub fn running(home: str) -> str needs { std.sys.Fs } {
+    let to = try { std.sys.Fs.read_link("$home/current")? } catch { _ => return "" }
+    let parts = to.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Makes `id` the version that starts next. One rename: there is no moment without a version.
+pub fn point_at(home: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let link = "$home/current.new"
+    std.sys.Fs.remove_tree(link)?
+    std.sys.Fs.symlink("releases/$id", link)?
+    std.sys.Fs.rename(link, "$home/current")?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(home))?
+}
+
+/// The version lines of everything kept, newest first.
+pub fn kept(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    let entries = try { std.sys.Fs.list("$home/releases")? } catch { _ => return [] }
+    for e in entries {
+        if id_of(e.name).is_none() { continue }
+        let line = first_line("$home/releases/${e.name}/version")
+        if line.is_empty() { continue }
+        let at = try { std.sys.Fs.stat("$home/releases/${e.name}/SUMS")?.modified.ns } catch { _ => 0 }
+        found.push((at, line))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<str> = []
+    for f in found { out.push(f.1.clone()) }
+    out
+}
+
+/// Removes the oldest versions, never the two named.
+pub fn prune(home: str, live: str, before: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left: u64 = 0
+    for line in kept(home) {
+        let id = id_of(line) ?? ""
+        left += 1
+        if left <= KEEP || id == live || id == before || id.is_empty() { continue }
+        std.sys.Fs.remove_tree("$home/releases/$id")?
+    }
+}

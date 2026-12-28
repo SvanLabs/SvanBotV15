@@ -1,0 +1,21 @@
+namespace svan.web
+
+test "names_of skips bad json" {
+    let n = names_of(["not json"])
+    assert n.is_empty()
+}
+
+test "a damaged memory of the season is kept beside the new one, and a missing one is no trouble" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/web/known.json"
+        std.sys.Fs.make_dir_all("${dir.path()}/web")?
+        assert start_from(dir.path()).race.points.is_empty() && !(std.sys.Fs.exists("$path.damaged")?)
+        std.sys.write_text(path, r#"{"race":{"names":["me"],"points":[[1,2,3,4,5]]}}"#)?
+        assert start_from(dir.path()).race.points.len() == 1
+        std.sys.write_text(path, r#"{"race":{"names":["me"],"poi"#)?
+        assert start_from(dir.path()).race.points.is_empty()
+        assert std.sys.Fs.read_text("$path.damaged")?.ends_with("poi")
+    }
+}

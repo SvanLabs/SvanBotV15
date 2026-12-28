@@ -1,0 +1,7 @@
+# For whoever builds, as a user unit (systemctl --user): offers what is newest on main.
+[Unit]
+Description=Build SvanBot V15 from main and offer it on the website
+
+[Service]
+Type=oneshot
+ExecStart=%h/svan-offer/tools/offer_main.sh

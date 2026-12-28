@@ -1,0 +1,43 @@
+/// River spots: the last betting round of a hand, with the board known. Hands are exact two-card
+/// hands, and their showdown strengths come from `svan.poker`.
+namespace svan.solve
+
+/// Every two-card hand that the board does not use, in card order.
+pub fn hands_on(board: [u8]) -> Vec<Hand> {
+    let out: Vec<Hand> = []
+    for a in 0..52 {
+        for b in (a + 1)..52 {
+            let used = false
+            for c in 0..board.len() {
+                if board[c].to_u64() == a || board[c].to_u64() == b { used = true }
+            }
+            if !used { out.push(Hand { a: a.to_u8(), b: b.to_u8() }) }
+        }
+    }
+    out
+}
+
+/// The showdown strength of each hand on the board. Higher wins.
+pub fn strengths_on(board: [u8], hands: [Hand]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for h in 0..hands.len() {
+        let cards: Vec<u8> = []
+        for c in 0..board.len() { cards.push(board[c]) }
+        cards.push(hands[h].a)
+        cards.push(hands[h].b)
+        out.push(svan.poker.evaluate(svan.poker.set_of(cards)))
+    }
+    out
+}
+
+/// A river spot. `pot` is the pot before the river. Each player has put in half of it.
+/// `hands0` and `hands1` are the two players' ranges with their weights, all on the same board.
+pub fn river(board: [u8], pot: f64, sp: Spot, move hands0: Vec<Hand>, move weight0: Vec<f64>, move hands1: Vec<Hand>, move weight1: Vec<f64>) -> Game {
+    let rank0 = strengths_on(board, hands0)
+    let rank1 = strengths_on(board, hands1)
+    let n0 = hands0.len()
+    let n1 = hands1.len()
+    let b = builder(pot / 2.0, n0, n1)
+    let root = build(mut b, sp, [0.0, 0.0], 0, 0)
+    finish(move b, root, side(move hands0, move weight0, move rank0), side(move hands1, move weight1, move rank1))
+}

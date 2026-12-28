@@ -1,0 +1,48 @@
+/// Slow proofs and speed, outside `blood test`: `blood run --release svan.sim.selftest.main`.
+namespace svan.sim.selftest
+
+/// Every hand of `cards` (5 or 7) cards from the deck, by kind.
+pub fn count_kinds(cards: u64) -> [u64; 9] {
+    let out: [u64; 9] = [0u64; 9]
+    let bits: [u64; 52] = [0u64; 52]
+    for i in 0..52u64 { bits[i] = svan.poker.card_bit(i.to_u8()) }
+    for a in 0..52u64 {
+        for b in 0..a {
+            for c in 0..b {
+                for d in 0..c {
+                    let four = bits[a] | bits[b] | bits[c] | bits[d]
+                    for e in 0..d {
+                        let five = four | bits[e]
+                        if cards == 5 {
+                            out[(svan.poker.evaluate(five) >> 26).to_u64()] += 1
+                        } else {
+                            for f in 0..e {
+                                let six = five | bits[f]
+                                for g in 0..f {
+                                    out[(svan.poker.evaluate(six | bits[g]) >> 26).to_u64()] += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// All 133,784,560 seven-card hands. Slow without `--release`, so `svan.sim.selftest.main` runs it.
+pub fn seven_ok() -> bool {
+    let want: [u64; 9] = [23294460, 58627800, 31433400, 6461620, 6180020, 4047644, 3473184, 224848, 41584]
+    let got = count_kinds(7)
+    let ok = true
+    for i in 0..9u64 { if got[i] != want[i] { ok = false } }
+    ok
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let ok = seven_ok()
+    let ns = std.perf.now_ns() - t0
+    std.sys.Stdio.write_out("seven-card counts right: $ok, ${ns / 1000000} ms for 133,784,560 hands\n")?
+}

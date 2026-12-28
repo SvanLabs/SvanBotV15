@@ -1,0 +1,16 @@
+namespace svan.web
+
+test "Bot.show marks stale bot offline" {
+    let b = Bot { bot: "x", at: 0, state: "playing" }
+    let known = Known {}
+    b.show(known, 100_000, false)
+    assert b.state == "offline"
+    assert b.hole == ""
+}
+
+test "Read json round-trips" {
+    let r = Read { hands: 5, plays: 3 }
+    let s = std.json.encode(r)
+    let d = std.json.decode<Read>(s)?
+    assert d.hands == 5 && d.plays == 3
+}

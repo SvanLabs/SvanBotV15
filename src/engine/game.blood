@@ -1,0 +1,246 @@
+/// A hand in progress as the opponent model sees it: the table plus who did what.
+namespace svan.engine
+
+@derive(Copy)
+pub struct Game {
+    pub t: svan.poker.Table
+    /// Bets and raises by each player so far, and calls of a bet.
+    pub pressed: [u8; 6]
+    pub called: [u8; 6]
+    /// Players who checked on this street.
+    pub checked: u32
+    /// Whoever bet or raised last on any street, or `n`.
+    pub leader: u64
+}
+
+pub fn Game.new(t: svan.poker.Table) -> Game {
+    Game { t, pressed: [0u8; 6], called: [0u8; 6], checked: 0, leader: t.n }
+}
+
+@inline
+pub fn Game.fold(mut g: Game) { g.t.fold() }
+
+@inline
+pub fn Game.call(mut g: Game) {
+    let i = g.t.actor
+    if g.t.to_call() > 0 { g.called[i] = std.num.min(g.called[i] + 1, 9) } else { g.checked |= svan.poker.bit(i) }
+    g.t.call()
+}
+
+@inline
+pub fn Game.raise_to(mut g: Game, to: i32) {
+    if !g.t.can_raise() {
+        g.call()
+        return
+    }
+    let i = g.t.actor
+    g.pressed[i] = std.num.min(g.pressed[i] + 1, 9)
+    g.leader = i
+    g.t.raise_to(to)
+}
+
+@inline
+pub fn Game.next_street(mut g: Game) {
+    g.t.next_street()
+    g.checked = 0
+}
+
+/// Plays an act from a record. False if it doesn't fit.
+pub fn Game.act(mut g: Game, at: [u8; 16], a: svan.api.Act) -> bool {
+    if a.seat > 15 { return false }
+    while g.t.street < a.street.to_u64() {
+        if g.t.actor != g.t.n || g.t.won_early() || g.t.street == 3 { return false }
+        g.next_street()
+    }
+    let i = at[a.seat.to_u64()].to_u64()
+    if i != g.t.actor || g.t.street != a.street.to_u64() { return false }
+    let to = g.t.street_in[i] + a.added.to_i32()
+    if a.kind is .Fold { g.fold() }
+    else if to > g.t.high && g.t.can_raise() { g.raise_to(to) }
+    else { g.call() }
+    true
+}
+
+/// Bet sizes are sorted into eight kinds by how much they add to the pot after a call.
+pub const SIZES: u64 = 8
+pub const SIZE_MID: [f32; 8] = [0.24, 0.37, 0.50, 0.67, 0.95, 1.45, 2.6, 0.0]
+const SIZE_TOP: [f32; 6] = [0.31, 0.44, 0.58, 0.80, 1.15, 1.90]
+
+/// Which kind of size a raise to `to` is. The last kind is all-in.
+pub fn size_kind(t: svan.poker.Table, to: i32) -> u64 {
+    if to >= t.max_to() { return 7 }
+    let share = (to - t.high).to_f32() / (t.pot + t.to_call()).to_f32()
+    for k in 0..6u64 { if share < SIZE_TOP[k] { return k } }
+    6
+}
+
+/// A raise-to total of the given kind.
+@inline
+pub fn size_to(t: svan.poker.Table, kind: u64) -> i32 {
+    if kind == 7 { return t.max_to() }
+    let to = t.high + (SIZE_MID[kind] * (t.pot + t.to_call()).to_f32()).to_i32()
+    // Nobody leaves a crumb behind: a raise of nearly everything is all-in.
+    if to * 10 > t.max_to() * 9 { t.max_to() } else { std.num.max(to, t.min_to()) }
+}
+
+/// What the board offers, as eight numbers. Worked out once per street.
+pub fn board_view(board: [u8]) -> [f32; 8] {
+    let out: [f32; 8] = [0.0f32; 8]
+    if board.len() < 3 { return out }
+    let ranks: [u8; 13] = [0u8; 13]
+    let suits: [u8; 4] = [0u8; 4]
+    let mask: u32 = 0
+    let top: u8 = 0
+    for c in board {
+        ranks[(c >> 2).to_u64()] += 1
+        suits[(c & 3).to_u64()] += 1
+        mask |= 1u32 << (c >> 2).to_u32()
+        if c >> 2 > top { top = c >> 2 }
+    }
+    let twice: u8 = 0
+    for r in ranks { if r > twice { twice = r } }
+    let same: u8 = 0
+    for s in suits { if s > same { same = s } }
+    if twice == 2 { out[0] = 1.0 }
+    if twice >= 3 { out[1] = 1.0 }
+    if same == 3 { out[2] = 1.0 }
+    if same >= 4 { out[3] = 1.0 }
+    // The most ranks inside any window of five: 3 makes a straight possible, 4 easy.
+    let wide = (mask << 1) | (mask >> 12)
+    let run: u32 = 0
+    for k in 0..10u32 { run = std.num.max(run, ((wide >> k) & 31).popcount()) }
+    out[4] = if run >= 4 { 1.0 } else if run == 3 { 0.5 } else { 0.0 }
+    out[5] = top.to_f32() / 12.0
+    let last = board[board.len() - 1]
+    out[6] = if ranks[(last >> 2).to_u64()] > 1 { 1.0 } else { 0.0 }
+    out[7] = if last >> 2 == top { 1.0 } else { 0.0 }
+    out
+}
+
+@inline(always)
+priv fn log2p(x: f32) -> f32 { std.f32.log2(1.0 + x) }
+
+/// What the actor's choice depends on, as the net's 64 inputs. No cards of anyone's.
+pub fn inputs(g: Game, board: [f32; 8], look: [f32; 19]) -> [f32; 64] {
+    let x: [f32; 64] = [0.0f32; 64]
+    let t = g.t
+    let i = t.actor
+    let bb = t.big_blind.to_f32()
+    let pot = t.pot.to_f32()
+    let call = t.to_call().to_f32()
+    let stack = t.stack[i].to_f32()
+    x[t.street] = 1.0
+    if call > 0.0 {
+        x[4] = 1.0
+        x[5] = call / (pot + call)
+        x[6] = call / stack
+        x[7] = log2p(call / bb) * 0.12
+        // The bet as a share of the pot it went into, on a scale that spreads the usual sizes.
+        let into = std.f32.max(pot - call, 1.0)
+        x[8] = std.f32.min(call / into, 4.0) * 0.5
+        x[9] = if call / into < 0.4 { 1.0 } else { 0.0 }
+        x[10] = if call / into > 0.75 { 1.0 } else { 0.0 }
+        if call >= stack { x[11] = 1.0 }
+    }
+    x[12] = log2p(pot / bb) * 0.1
+    x[13] = log2p(stack / bb) * 0.1
+    let most: i32 = 0
+    let behind: f32 = 0.0
+    let rivals: f32 = 0.0
+    let shoved: f32 = 0.0
+    for j in 0..t.n {
+        if j == i || !t.live(j) { continue }
+        rivals += 1.0
+        if t.can_act(j) {
+            most = std.num.max(most, t.stack[j] + t.street_in[j])
+            if (t.acted >> j.to_u32()) & 1 == 0 { behind += 1.0 }
+        } else { shoved = 1.0 }
+    }
+    let effective = std.f32.min(stack, std.f32.max(most.to_f32() - t.street_in[i].to_f32(), 0.0))
+    x[14] = log2p(effective / std.f32.max(pot, 1.0)) * 0.2
+    x[15] = rivals * 0.2
+    x[16] = behind * 0.2
+    x[17] = shoved
+    if rivals == 1.0 { x[18] = 1.0 }
+    if g.leader == i { x[19] = 1.0 }
+    x[20] = std.num.min(t.raises, 4).to_f32() * 0.25
+    x[21] = std.num.min(t.pre_raises, 4).to_f32() * 0.25
+    x[22] = std.num.min(t.limpers, 4).to_f32() * 0.25
+    x[23] = std.num.min(t.callers, 4).to_f32() * 0.25
+    x[24] = std.num.min(g.pressed[i], 4).to_f32() * 0.25
+    x[25] = std.num.min(g.called[i], 4).to_f32() * 0.25
+    x[26] = ((g.checked >> i.to_u32()) & 1).to_f32()
+    if t.prev_aggressor < t.n && t.prev_aggressor != i { x[27] = 1.0 }
+    let from_button = (i + t.n - t.button) % t.n
+    if t.street == 0 {
+        // Button, small blind, big blind, then the seats before the button.
+        let place: u64 = if from_button <= 2 { from_button } else { 5 - std.num.min(t.n - from_button, 3) + 1 }
+        x[28 + std.num.min(place, 5)] = 1.0
+        if t.raises == 0 { x[34] = 1.0 }
+        if t.raises == 1 { x[35] = 1.0 }
+        if t.raises >= 2 { x[36] = 1.0 }
+    } else {
+        for k in 0..8u64 { x[37 + k] = board[k] }
+    }
+    for k in 0..19u64 { x[45 + k] = look[k] }
+    x
+}
+
+/// Counts what the actor is about to do. `to` is the raise-to total for a raise.
+pub fn observe(g: Game, mut s: Stats, kind: svan.api.Kind, to: i32) {
+    let t = g.t
+    let fold: f32 = if kind is .Fold { 1.0 } else { 0.0 }
+    let raise: f32 = if kind is .Raise { 1.0 } else { 0.0 }
+    let call: f32 = if kind is .Call { 1.0 } else { 0.0 }
+    let owes = t.to_call()
+    if t.street == 0 {
+        if t.raises == 0 {
+            s.count(OPEN, raise)
+            if owes > 0 { s.count(LIMP, call) }
+        } else if t.raises == 1 {
+            s.count(COLD_CALL, call)
+            s.count(RERAISE, raise)
+        } else { s.count(FOLD_TO_RERAISE, fold) }
+    } else if owes == 0 {
+        s.count(BET_FLOP + t.street - 1, raise)
+    } else {
+        s.count(FOLD_FLOP + t.street - 1, fold)
+        s.count(RAISE_POST, raise)
+        let into = owes.to_f32() / std.f32.max((t.pot - owes).to_f32(), 1.0)
+        if into > 0.75 { s.count(FOLD_BIG, fold) } else if into < 0.4 { s.count(FOLD_SMALL, fold) }
+    }
+    if raise > 0.0 {
+        if t.street > 0 {
+            let share = (to - t.high).to_f32() / (t.pot + owes).to_f32()
+            s.count(BET_SIZE, std.f32.min(share, 2.0) * 0.5)
+        }
+        s.count(SHOVE, if to >= t.max_to() { 1.0 } else { 0.0 })
+    }
+}
+
+/// Learns from a finished hand: every player's counts.
+pub fn Book.learn(mut b: Book, h: svan.api.Record) {
+    let .Some(r) = Replay.start(h.players, h.button, h.big_blind) else { return }
+    let g = Game.new(r.t)
+    let n = h.players.len()
+    let s: [Stats; 6] = [Stats.new(); 6]
+    let entered: u32 = 0
+    for i in 0..n { s[i] = b.get(h.players[i].name) }
+    for a in h.acts {
+        if a.seat > 15 { break }
+        let i = r.at[a.seat.to_u64()].to_u64()
+        while g.t.street < a.street.to_u64() && g.t.actor == g.t.n && g.t.street < 3 { g.next_street() }
+        if i != g.t.actor || i >= n { break }
+        if !a.forced { observe(g, mut s[i], a.kind, g.t.street_in[i] + a.added.to_i32()) }
+        if g.t.street == 0 && a.added > 0 { entered |= svan.poker.bit(i) }
+        if !g.act(r.at, a) { break }
+    }
+    for i in 0..n {
+        s[i].count(ENTER, ((entered >> i.to_u32()) & 1).to_f32())
+        if h.board.len() >= 3 && ((entered >> i.to_u32()) & 1) == 1 {
+            s[i].count(SHOWDOWN, if g.t.live(i) && !g.t.won_early() { 1.0 } else { 0.0 })
+        }
+        s[i].hands += 1.0
+        b.put(h.players[i].name, s[i])
+    }
+}

@@ -1,0 +1,440 @@
+/// Counterfactual regret minimisation (CFR+) for one betting round between two players whose
+/// hands are known exactly. Chance is the deal, which is folded into each player's range: every
+/// hand has a weight, and two hands that share a card cannot meet. The round is a tree of
+/// betting decisions. Each iteration walks the tree once for each player, updating that
+/// player's regrets for every hand at every decision.
+///
+/// Values are counterfactual: a hand's value is its expected chips with the opponent's range
+/// weighted by how often the opponent reaches the node, and its own reach left out.
+namespace svan.solve
+
+/// A card that is not there: the second card of a hand in a game that deals one card.
+pub const NONE: u8 = 255
+
+/// Two cards, numbered 0 to 51, or one card with `b` set to `NONE`.
+@derive(Copy)
+pub struct Hand {
+    pub a: u8
+    pub b: u8
+}
+
+/// Do the two hands share a card? Such hands cannot meet.
+pub fn clash(h: Hand, o: Hand) -> bool {
+    h.a == o.a || h.a == o.b || (h.b != NONE && (h.b == o.a || h.b == o.b))
+}
+
+/// One player's hands for the round.
+pub struct Side {
+    pub hands: Vec<Hand>
+    /// Chance weight of each hand. Sums to 1 over the side.
+    pub weight: Vec<f64>
+    /// Showdown strength of each hand: the higher wins, equal strengths split.
+    pub rank: Vec<u32>
+    /// The hands from weakest to strongest.
+    pub order: Vec<u64>
+    /// Where the other side holds the very same two cards, `NOWHERE` if it doesn't.
+    pub twin: Vec<u64>
+}
+
+const NOWHERE: u64 = 0xFFFF_FFFF
+
+/// Build a side, scaling its weights to sum to 1.
+pub fn side(move hands: Vec<Hand>, move weight: Vec<f64>, move rank: Vec<u32>) -> Side {
+    let total = 0.0
+    for i in 0..weight.len() { total += weight[i] }
+    let scaled: Vec<f64> = []
+    for i in 0..weight.len() { scaled.push(weight[i] / total) }
+    let order: Vec<u64> = []
+    for i in 0..rank.len() { order.push(i) }
+    order.sort_by { x, y => rank[x].cmp(rank[y]) }
+    Side { hands: hands, weight: scaled, rank: rank, order: order, twin: [] }
+}
+
+/// Finds each two-card hand of `s` among the hands of `o`.
+fn twins(s: Side, o: Side) -> Vec<u64> {
+    let at: Vec<u64> = Vec.filled<u64>(52 * 52, NOWHERE)
+    for j in 0..o.hands.len() {
+        let h = o.hands[j]
+        if h.b == NONE { continue }
+        at[h.a.to_u64() * 52 + h.b.to_u64()] = j
+        at[h.b.to_u64() * 52 + h.a.to_u64()] = j
+    }
+    let out: Vec<u64> = []
+    for i in 0..s.hands.len() {
+        let h = s.hands[i]
+        out.push(if h.b == NONE { NOWHERE } else { at[h.a.to_u64() * 52 + h.b.to_u64()] })
+    }
+    out
+}
+
+/// A node that ends the round with someone folding.
+pub const FOLD: u8 = 0
+/// A node that ends the round at showdown.
+pub const SHOW: u8 = 1
+/// A decision.
+pub const PLAY: u8 = 2
+
+@derive(Copy)
+pub struct Node {
+    pub kind: u8
+    /// Who acts at a decision, or who folded at FOLD. Unused at SHOW.
+    pub actor: u64
+    /// The first child's place in `Tree.kids`, and how many children there are.
+    pub first: u64
+    pub count: u64
+    /// Where this decision's regrets and strategy sums start in the solver's arrays. Hand `i`
+    /// and action `a` sit at `slot + i * count + a`.
+    pub slot: u64
+    /// Chips each player has put in this round.
+    pub put: [f64; 2]
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>
+    pub kids: Vec<u64>
+    pub root: u64
+    /// Length of the solver's regret and strategy arrays.
+    pub slots: u64
+    /// Each player's share of the pot before the round. The pot is twice this.
+    pub half: f64
+}
+
+pub struct Game {
+    pub tree: Tree
+    pub a: Side
+    pub b: Side
+}
+
+/// How much each player may put in this round, and what they may do with it.
+pub struct Spot {
+    /// Chips each player can still put in. With unequal stacks, the smaller one: what the other
+    /// has beyond it can never be won or lost.
+    pub stack: f64
+    /// Bet sizes, as fractions of the pot at that point.
+    pub sizes: Vec<f64>
+    /// Raise sizes, as fractions of the pot after the call.
+    pub raises: Vec<f64>
+    /// How many raises a round allows.
+    pub max_raises: u64
+}
+
+/// Builds a tree bottom up. Children are added before their parent, so each decision's
+/// children sit in one run of `kids`.
+pub struct Builder {
+    pub nodes: Vec<Node>
+    pub kids: Vec<u64>
+    pub slots: u64
+    pub half: f64
+    pub n0: u64
+    pub n1: u64
+}
+
+pub fn builder(half: f64, n0: u64, n1: u64) -> Builder {
+    Builder { nodes: [], kids: [], slots: 0, half: half, n0: n0, n1: n1 }
+}
+
+fn leaf(mut b: Builder, kind: u8, actor: u64, put: [f64; 2]) -> u64 {
+    b.nodes.push(Node { kind: kind, actor: actor, first: 0, count: 0, slot: 0, put: put })
+    b.nodes.len() - 1
+}
+
+fn play(mut b: Builder, actor: u64, kids: Vec<u64>, put: [f64; 2]) -> u64 {
+    let first = b.kids.len()
+    let count = kids.len()
+    for c in 0..kids.len() { b.kids.push(kids[c]) }
+    let np = if actor == 0 { b.n0 } else { b.n1 }
+    let slot = b.slots
+    b.slots += np * count
+    b.nodes.push(Node { kind: PLAY, actor: actor, first: first, count: count, slot: slot, put: put })
+    b.nodes.len() - 1
+}
+
+/// Adds the round from `put` on, with `actor` to act after `raised` raises. Returns its node.
+pub fn build(mut b: Builder, sp: Spot, put: [f64; 2], actor: u64, raised: u64) -> u64 {
+    if put[0] >= sp.stack && put[1] >= sp.stack { return leaf(mut b, SHOW, 0, put) }
+    let other = 1 - actor
+    let pot = 2.0 * b.half + put[0] + put[1]
+    let owe = put[other] - put[actor]
+    let kids: Vec<u64> = []
+    if owe > 0.0 {
+        // Facing a bet: fold, call, or raise.
+        kids.push(leaf(mut b, FOLD, actor, put))
+        let called = put
+        called[actor] = put[other]
+        kids.push(leaf(mut b, SHOW, 0, called))
+        if raised < sp.max_raises && sp.stack - put[actor] > owe {
+            for s in 0..sp.raises.len() {
+                let to = put[other] + sp.raises[s] * (pot + owe)
+                if to > sp.stack { to = sp.stack }
+                if to <= put[other] { continue }
+                let r = put
+                r[actor] = to
+                kids.push(build(mut b, sp, r, other, raised + 1))
+            }
+        }
+    } else {
+        // Nothing to call: check, or bet.
+        if actor == 0 {
+            kids.push(build(mut b, sp, put, other, raised))
+        } else {
+            kids.push(leaf(mut b, SHOW, 0, put))
+        }
+        for s in 0..sp.sizes.len() {
+            let room = sp.stack - put[actor]
+            let amount = sp.sizes[s] * pot
+            if amount > room { amount = room }
+            if amount <= 0.0 { continue }
+            let r = put
+            r[actor] = put[actor] + amount
+            kids.push(build(mut b, sp, r, other, raised))
+        }
+    }
+    play(mut b, actor, kids, put)
+}
+
+/// Finish a builder into a game. `root` is what `build` returned.
+pub fn finish(move b: Builder, root: u64, move a: Side, move bb: Side) -> Game {
+    a.twin = twins(a, bb)
+    bb.twin = twins(bb, a)
+    Game {
+        tree: Tree { nodes: b.nodes, kids: b.kids, root: root, slots: b.slots, half: b.half },
+        a: a,
+        b: bb,
+    }
+}
+
+fn Game.side(g: Game, who: u64) -> view Side from { g } { if who == 0 { g.a } else { g.b } }
+
+/// Reach of the other side's hands, in total and by card, so that the hands that clash with ours
+/// can be taken out of a sum in one step.
+struct Pile {
+    all: f64 = 0.0
+    card: [f64; 52] = [0.0f64; 52]
+}
+
+@inline
+fn Pile.add(mut p: Pile, h: Hand, r: f64) {
+    p.all += r
+    p.card[h.a.to_u64()] += r
+    if h.b != NONE { p.card[h.b.to_u64()] += r }
+}
+
+/// The pile without the hands that share a card with `h`. `same` is the reach of `h` itself if it
+/// is in the pile: it was counted under both its cards.
+@inline
+fn Pile.without(p: Pile, h: Hand, same: f64) -> f64 {
+    let out = p.all - p.card[h.a.to_u64()]
+    if h.b != NONE { out += same - p.card[h.b.to_u64()] }
+    out
+}
+
+/// Values of `who`'s hands at a round's end, against the reach `rq` of the other side. At a
+/// showdown both have put in the same, so equal hands win nothing. One sweep from the weakest hand
+/// up sees who is beaten, one from the strongest down sees who is ahead.
+fn terminal(g: Game, nd: Node, who: u64, rq: [f64]) -> Vec<f64> {
+    let me = g.side(who)
+    let foe = g.side(1 - who)
+    let n = me.hands.len()
+    let m = foe.hands.len()
+    let out: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    if nd.kind == FOLD {
+        let x = if nd.actor == who { -(g.tree.half + nd.put[who]) } else { g.tree.half + nd.put[1 - who] }
+        let pile = Pile {}
+        for j in 0..m { pile.add(foe.hands[j], rq[j]) }
+        for i in 0..n {
+            let same: f64 = if me.twin[i] == NOWHERE { 0.0 } else { rq[me.twin[i]] }
+            out[i] = pile.without(me.hands[i], same) * x
+        }
+        return out
+    }
+    let x = g.tree.half + nd.put[0]
+    let below = Pile {}
+    let j: u64 = 0
+    for k in 0..n {
+        let i = me.order[k]
+        while j < m && foe.rank[foe.order[j]] < me.rank[i] {
+            below.add(foe.hands[foe.order[j]], rq[foe.order[j]])
+            j += 1
+        }
+        out[i] = below.without(me.hands[i], 0.0) * x
+    }
+    let above = Pile {}
+    j = m
+    for k in 0..n {
+        let i = me.order[n - 1 - k]
+        while j > 0 && foe.rank[foe.order[j - 1]] > me.rank[i] {
+            j -= 1
+            above.add(foe.hands[foe.order[j]], rq[foe.order[j]])
+        }
+        out[i] -= above.without(me.hands[i], 0.0) * x
+    }
+    out
+}
+
+/// How a decision is played.
+/// Train: regret matching, with regrets and strategy sums updated for the player `who`.
+/// Average: the average strategy everywhere, nothing updated.
+/// Best: `who` takes the best action for each hand; everyone else plays the average strategy.
+pub const TRAIN: u64 = 0
+pub const AVERAGE: u64 = 1
+pub const BEST: u64 = 2
+
+/// What a solve keeps: regrets and strategy sums per decision and hand, and the average
+/// strategy made from the sums.
+pub struct Run {
+    pub regret: Vec<f64>
+    pub sum: Vec<f64>
+    pub avg: Vec<f64>
+    pub mode: u64
+    pub who: u64
+    /// Iteration number, used to weight the strategy sums.
+    pub t: f64
+}
+
+pub fn new_run(g: Game) -> Run {
+    let n = g.tree.slots
+    Run {
+        regret: Vec.filled<f64>(n, 0.0),
+        sum: Vec.filled<f64>(n, 0.0),
+        avg: Vec.filled<f64>(n, 0.0),
+        mode: TRAIN,
+        who: 0,
+        t: 1.0,
+    }
+}
+
+/// How hand `i` of the actor plays at a decision, written to `sig`.
+@inline
+fn Run.mix(run: Run, s: u64, k: u64, mut sig: [f64]) {
+    if run.mode != TRAIN {
+        for a in 0..k { sig[a] = run.avg[s + a] }
+        return
+    }
+    let total = 0.0
+    for a in 0..k { total += run.regret[s + a] }
+    for a in 0..k { sig[a] = if total > 0.0 { run.regret[s + a] / total } else { 1.0 / k.to_f64() } }
+}
+
+/// Values of every hand of `run.who` from node `n`. `rp` and `rq` are the reach of `run.who` and
+/// of the other side: the chance that a hand got this far under its player's strategy.
+fn walk(g: Game, n: u64, rp: [f64], rq: [f64], mut run: Run) -> Vec<f64> {
+    let nd = g.tree.nodes[n]
+    let who = run.who
+    if nd.kind != PLAY { return terminal(g, nd, who, rq) }
+    let k = nd.count
+    let mine = nd.actor == who
+    let np = if mine { rp.len } else { rq.len }
+    let best_here = mine && run.mode == BEST
+    // sig[i * k + a]: how often the actor's hand i does a.
+    let sig: Vec<f64> = Vec.filled<f64>(np * k, 0.0)
+    if !best_here { for i in 0..np { run.mix(nd.slot + i * k, k, mut sig[i * k..i * k + k]) } }
+
+    let out: Vec<f64> = Vec.filled<f64>(rp.len, 0.0)
+    if !mine {
+        let r: Vec<f64> = Vec.filled<f64>(np, 0.0)
+        for a in 0..k {
+            for i in 0..np { r[i] = rq[i] * sig[i * k + a] }
+            let v = walk(g, g.tree.kids[nd.first + a], rp, r, mut run)
+            for i in 0..rp.len { out[i] += v[i] }
+        }
+        return out
+    }
+    // vals[a * np + i]: the value of hand i after action a.
+    let vals: Vec<f64> = Vec.with_capacity<f64>(np * k)
+    let r: Vec<f64> = Vec.filled<f64>(np, 0.0)
+    for a in 0..k {
+        for i in 0..np { r[i] = if best_here { rp[i] } else { rp[i] * sig[i * k + a] } }
+        vals.append_copy(walk(g, g.tree.kids[nd.first + a], r, rq, mut run))
+    }
+    for i in 0..np {
+        let v = if best_here { vals[i] } else { 0.0 }
+        for a in 0..k {
+            let x = vals[a * np + i]
+            if best_here { v = if x > v { x } else { v } } else { v += sig[i * k + a] * x }
+        }
+        out[i] = v
+        if run.mode != TRAIN { continue }
+        let s = nd.slot + i * k
+        for a in 0..k {
+            let r = run.regret[s + a] + vals[a * np + i] - v
+            run.regret[s + a] = if r > 0.0 { r } else { 0.0 }
+            run.sum[s + a] += run.t * rp[i] * sig[i * k + a]
+        }
+    }
+    out
+}
+
+/// Walks the whole round for `run.who`.
+fn from_top(g: Game, mut run: Run) -> Vec<f64> {
+    walk(g, g.tree.root, g.side(run.who).weight, g.side(1 - run.who).weight, mut run)
+}
+
+/// Sum of the chance of the pairs of hands that can meet. Values are divided by it so they are
+/// the expectation over the deal.
+pub fn meet(g: Game) -> f64 {
+    let z = 0.0
+    for i in 0..g.a.hands.len() {
+        for j in 0..g.b.hands.len() {
+            if !clash(g.a.hands[i], g.b.hands[j]) { z += g.a.weight[i] * g.b.weight[j] }
+        }
+    }
+    z
+}
+
+/// Turns the strategy sums into the average strategy.
+pub fn average(g: Game, mut run: Run) {
+    for n in 0..g.tree.nodes.len() {
+        let nd = g.tree.nodes[n]
+        if nd.kind != PLAY { continue }
+        let np = if nd.actor == 0 { g.a.hands.len() } else { g.b.hands.len() }
+        for i in 0..np {
+            let s = nd.slot + i * nd.count
+            let total = 0.0
+            for a in 0..nd.count { total += run.sum[s + a] }
+            for a in 0..nd.count {
+                run.avg[s + a] = if total > 0.0 { run.sum[s + a] / total } else { 1.0 / nd.count.to_f64() }
+            }
+        }
+    }
+}
+
+/// Runs CFR+ for `iters` iterations, alternating the two players.
+pub fn solve(g: Game, iters: u64) -> Run {
+    let run = new_run(g)
+    for it in 1..=iters {
+        run.t = it.to_f64()
+        for who in 0..2 {
+            run.mode = TRAIN
+            run.who = who
+            let _ = from_top(g, mut run)
+        }
+    }
+    run
+}
+
+/// Player 0's expected chips from the start of the round under the average strategy.
+pub fn value(g: Game, mut run: Run) -> f64 {
+    average(g, mut run)
+    run.mode = AVERAGE
+    run.who = 0
+    let z = meet(g)
+    let v = from_top(g, mut run)
+    let total = 0.0
+    for i in 0..g.a.hands.len() { total += g.a.weight[i] * v[i] }
+    total / z
+}
+
+/// How much a best response gains against the average strategy, as the mean over both players.
+/// Zero at an equilibrium, in the same chips as the pot's halves.
+pub fn exploitability(g: Game, mut run: Run) -> f64 {
+    average(g, mut run)
+    let z = meet(g)
+    let total = 0.0
+    for who in 0..2 {
+        run.mode = BEST
+        run.who = who
+        let v = from_top(g, mut run)
+        for i in 0..v.len() { total += g.side(who).weight[i] * v[i] / z }
+    }
+    total / 2.0
+}

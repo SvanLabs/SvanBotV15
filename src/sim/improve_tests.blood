@@ -1,0 +1,9 @@
+namespace svan.sim.improve
+
+test "a mix is a share from 0 to 1" {
+    assert share("mix=0.25") is .Some(v) && v == 0.25
+    assert share("mix=0") is .Some(z) && z == 0.0
+    assert share("mix=1.5").is_none()
+    assert share("mix=x").is_none()
+    assert share("keep").is_none()
+}

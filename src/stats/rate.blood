@@ -1,0 +1,46 @@
+/// Win rate in big blinds per 100 hands, as it was and with the luck of all-in pots taken out. A
+/// hand that went all in is scored by what it was expected to win, not by the cards that happened
+/// to come, so a short run of coolers does not read as a skill change.
+namespace svan.stats
+
+/// One finished hand, from the bot's side, in big blinds.
+@derive(Copy)
+pub struct Hand {
+    /// Won or lost on the hand.
+    pub net_bb: f64
+    /// The same with all-in luck removed: equal to `net_bb` unless the hand went all in with
+    /// cards to come. Whoever replays the hand works it out, since only that knows the side pots.
+    pub fair_bb: f64
+}
+
+/// A win rate read from a set of hands.
+@derive(Copy)
+pub struct Rate {
+    pub hands: u64
+    /// Raw result, in big blinds per 100 hands, luck included.
+    pub raw_bb100: f64
+    /// Half-width of the 95% interval around `raw_bb100`.
+    pub raw_ci95_bb100: f64
+    /// Result with all-in luck removed, in big blinds per 100 hands.
+    pub bb100: f64
+    /// Half-width of the 95% interval around `bb100`, in big blinds per 100 hands.
+    pub ci95_bb100: f64
+}
+
+/// Reads the win rate from a list of hands. Empty lists give zeros.
+pub fn Rate.of(hands: [Hand]) -> Rate {
+    let raw = Running.new()
+    let fair = Running.new()
+    for h in hands {
+        Running.add(mut raw, h.net_bb)
+        Running.add(mut fair, h.fair_bb)
+    }
+    let per100: f64 = 100.0
+    Rate {
+        hands: raw.n,
+        raw_bb100: raw.mean * per100,
+        raw_ci95_bb100: Running.ci95(raw) * per100,
+        bb100: fair.mean * per100,
+        ci95_bb100: Running.ci95(fair) * per100,
+    }
+}

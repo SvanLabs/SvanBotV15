@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Free in the public repository only; the private one is tested on our own server.
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      # The same steps as tools/setup.sh: the Blood version comes from package.blood.
+      - name: Install Blood
+        run: |
+          blood_version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
+          test -n "$blood_version"
+          git clone --quiet --depth 1 https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
+          sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$blood_version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test --release --guard

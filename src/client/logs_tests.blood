@@ -1,0 +1,23 @@
+namespace svan.client
+
+test "a log past its size is set aside, and only one old one is kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/decisions-me.jsonl"
+        let old = "$path.1"
+        set_aside(path, 10)?
+        append_line(path, "short")?
+        set_aside(path, 10)?
+        assert std.sys.Fs.exists(path)? && !(std.sys.Fs.exists(old)?)
+        append_line(path, "first long one")?
+        set_aside(path, 10)?
+        assert !(std.sys.Fs.exists(path)?)
+        assert std.sys.Fs.read_text(old)? == "short\nfirst long one\n"
+        append_line(path, "second long one")?
+        set_aside(path, 10)?
+        assert std.sys.Fs.read_text(old)? == "second long one\n"
+        append_line(path, "new")?
+        assert std.sys.Fs.stat(old)?.mode & 511 == 384
+    }
+}

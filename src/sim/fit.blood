@@ -1,0 +1,102 @@
+/// Do the stand-ins in our simulator play like the real field? What the opponents' nets expect at every
+/// decision of hands they never learned from, against what the players did:
+/// `blood run --release svan.sim.fit.main -- hands.jsonl models 4591`: hands oldest first, nets, and how many of the
+/// last hands to look at. The nets must not have learned from those. Players who never sat in the hands
+/// before them are reported once more by themselves, so a fit can't come from having met them.
+namespace svan.sim.fit
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+/// A gap this small is no matter, whatever its interval.
+const SMALL: f64 = 0.03
+
+const NAMES: [str; 14] = [
+    "enters an unraised pot (VPIP)", "raises an unraised pot (PFR)", "raises a raise (3-bet)", "folds to a raise",
+    "folds to a 3-bet", "raises a 3-bet (4-bet)", "bets the flop after raising (c-bet)", "bets the flop otherwise",
+    "folds to a flop bet", "raises a flop bet", "bets turn or river", "folds to a turn bet", "folds to a river bet",
+    "raises a turn or river bet",
+]
+
+/// What a decision says about each habit: whether they did it, and how likely we thought it.
+pub fn told(c: svan.sim.people.Choice) -> Vec<(u64, f64, f64)> {
+    let raised: f64 = if c.did > 1 { 1.0 } else { 0.0 }
+    let folded: f64 = if c.did == 0 { 1.0 } else { 0.0 }
+    let raise = c.raise.to_f64()
+    let fold = c.fold.to_f64()
+    if c.street == 0 {
+        if c.raises == 0 { return if c.facing { [(0, 1.0 - folded, 1.0 - fold), (1, raised, raise)] } else { [(1, raised, raise)] } }
+        if c.raises == 1 { return [(2, raised, raise), (3, folded, fold)] }
+        if c.raises == 2 { return [(4, folded, fold), (5, raised, raise)] }
+        return []
+    }
+    if !c.facing { return [(if c.street > 1 { 10u64 } else if c.led { 6u64 } else { 7u64 }, raised, raise)] }
+    if c.raises != 1 { return [] }
+    if c.street == 1 { return [(8, folded, fold), (9, raised, raise)] }
+    [(if c.street == 2 { 11u64 } else { 12u64 }, folded, fold), (13, raised, raise)]
+}
+
+/// Sums of one habit over one player: times, did, expected.
+pub struct Tally { pub n: f64 = 0.0, pub did: f64 = 0.0, pub said: f64 = 0.0 }
+
+/// Seen, said, and the 95% margin of their gap. A player's decisions hang together, so a player is one sample.
+pub fn gap(all: [Tally]) -> (f64, f64, f64, f64) {
+    let n: f64 = 0.0
+    let did: f64 = 0.0
+    let said: f64 = 0.0
+    let players: f64 = 0.0
+    for t in all {
+        n += t.n
+        did += t.did
+        said += t.said
+        if t.n > 0.0 { players += 1.0 }
+    }
+    if players < 2.0 { return (n, did / std.f64.max(n, 1.0), said / std.f64.max(n, 1.0), 1.0) }
+    let mean = (did - said) / n
+    let square: f64 = 0.0
+    for t in all {
+        let off = t.did - t.said - mean * t.n
+        square += off * off
+    }
+    (n, did / n, said / n, 1.96 * std.f64.sqrt(square * players / (players - 1.0)) / n)
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let from = hands.len() - std.num.min(hands.len(), std.num.parse_u64(args[2]) ?? 0)
+    let met: Map<str, u64> = Map.new<str, u64>()
+    for x in 0..from { for p in hands[x].players { met.insert(p.name.clone(), x) } }
+    let got = svan.sim.people.meet(b, hands, svan.sim.people.sort_hands(b.combos, hands), from, false)
+    for strangers in [false, true] {
+        let index: Map<str, u64> = Map.new<str, u64>()
+        let all: Vec<Vec<Tally>> = []
+        for _ in 0..NAMES.len { all.push([]) }
+        for note in got.before {
+            let name = hands[note.who / 8].players[note.who % 8].name
+            if svan.sim.train.ours(name) || (strangers && met.get_view(name) is .Some(_)) { continue }
+            if index.get_view(name) is .None {
+                index.insert(name.clone(), index.len())
+                for k in 0..NAMES.len { all[k].push(Tally {}) }
+            }
+            let at = index.lookup(name) ?? 0
+            for c in note.choices { for t in told(c) {
+                all[t.0][at].n += 1.0
+                all[t.0][at].did += t.1
+                all[t.0][at].said += t.2
+            } }
+        }
+        std.sys.Stdio.write_out("${if strangers { "Players never met before" } else { "Everyone" }}: ${index.len()} players in ${hands.len() - from} hands\n")?
+        let far: f64 = 0.0
+        for k in 0..NAMES.len {
+            let (n, seen, said, error) = gap(all[k])
+            let off = std.f64.abs(seen - said)
+            far += off / NAMES.len.to_f64()
+            let verdict: str = if n < 100.0 { "too few" } else if off > error && off > SMALL { "OFF" } else if error > 0.05 { "unsure" } else { "fits" }
+            std.sys.Stdio.write_out("  ${NAMES[k]}: seen ${(seen * 100.0).to_f32()}%, simulated ${(said * 100.0).to_f32()}%, gap ${((seen - said) * 100.0).to_f32()} ± ${(error * 100.0).to_f32()}, $n times: $verdict\n")?
+        }
+        std.sys.Stdio.write_out("  mean distance ${(far * 100.0).to_f32()} points\n")?
+    }
+}

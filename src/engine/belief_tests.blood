@@ -1,0 +1,48 @@
+namespace svan.engine
+
+test "Combos has 1326 combos" {
+    let c = Combos.new()
+    assert c.a.len() == 1326 && c.b.len() == 1326 && c.mask.len() == 1326
+    assert COMBOS == 1326
+}
+
+test "Combos.of is symmetric and in range" {
+    let c = Combos.new()
+    for x in 0..52u8 {
+        for y in x + 1..52u8 {
+            let i = c.of(x, y)
+            let j = c.of(y, x)
+            assert i == j && i < COMBOS
+        }
+    }
+}
+
+test "made counts dead combos" {
+    let c = Combos.new()
+    let board: u64 = svan.poker.card_bit(0u8) | svan.poker.card_bit(1u8) | svan.poker.card_bit(2u8) | svan.poker.card_bit(3u8) | svan.poker.card_bit(4u8)
+    let o = c.made(board)
+    assert o.dead > 0 && o.at.len() == COMBOS && o.score.len() == COMBOS
+}
+
+test "size_class buckets" {
+    assert size_class(0) == 0 && size_class(1) == 0
+    assert size_class(2) == 1 && size_class(3) == 1
+    assert size_class(4) == 2 && size_class(6) == 2
+    assert size_class(7) == 3 && size_class(99) == 3
+}
+
+test "on a full board what a hand promises is what it makes" {
+    let c = Combos.new()
+    let board = svan.poker.set_of((svan.poker.parse_cards("7d5s2cKhJd") ?? []).view_of())
+    let r = svan.poker.Rng.new(1)
+    let a = c.promise(board, 48, mut r)
+    let b = c.made(board)
+    assert a.at == b.at && a.score == b.score && a.dead == b.dead
+}
+
+test "hands before the flop lie in the order the nets learned them in" {
+    // Another order, even one just as good, would give every hand another meaning than in training.
+    let sum: u64 = 0
+    for h in Combos.new().before.at { sum = (sum * 131 + h.to_u64()) % 1_000_000_007 }
+    assert sum == 884053283
+}

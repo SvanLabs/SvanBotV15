@@ -1,0 +1,101 @@
+namespace svan.poker
+
+priv fn mask_of(text: str) -> u64 {
+    set_of(parse_cards(text) ?? [])
+}
+
+priv fn hand(p: Pairs, text: str) -> Vec<f32> {
+    let c = parse_cards(text) ?? []
+    p.hand(c[0], c[1])
+}
+
+priv fn count(w: Vec<f32>) -> u64 {
+    let n: u64 = 0
+    for i in 0..HANDS { if w[i] > 0.0f32 { n += 1 } }
+    n
+}
+
+test "hands are numbered like the engine's combos" {
+    let p = Pairs.new()
+    assert p.a.len() == HANDS && p.b.len() == HANDS
+    assert p.a[0] == 0 && p.b[0] == 1
+    assert p.a[1325] == 50 && p.b[1325] == 51
+}
+
+test "card removal takes out the 51 hands that hold a card" {
+    let p = Pairs.new()
+    let live = p.live(p.any(), mask_of("As"))
+    assert count(live) == HANDS - 51
+    assert p.blocked(p.any(), mask_of("As")) > 0.038f32
+}
+
+test "river: a better hand wins outright, and a clash is dropped" {
+    let p = Pairs.new()
+    let board = mask_of("2c7d9hTs4c")
+    // A-K high against Q-J high: we win.
+    let e = p.equity(hand(p, "AsKs"), board, [hand(p, "QdJd")], 1, 1000)
+    assert e.exact && e.share == 1.0f32
+    // Two 2s on the board make them trips: we lose.
+    let f = p.equity(hand(p, "AsKs"), board, [hand(p, "2h2s")], 1, 1000)
+    assert f.share == 0.0f32
+    // They share our ace, so that hand cannot be dealt: nothing is left to count.
+    let g = p.equity(hand(p, "AsKs"), board, [hand(p, "AsQs")], 1, 1000)
+    assert g.runs == 0
+}
+
+test "turn: the exact answer is the average over the cards that can come" {
+    let p = Pairs.new()
+    let board = mask_of("2c7d9hTs")
+    let c = parse_cards("AsKs") ?? []
+    let e = p.exact_equity(p.index(c[0], c[1]), board, hand(p, "QdJd"))
+    assert e.exact && e.share > 0.5f32 && e.share <= 1.0f32
+}
+
+test "flop: the seeded estimate lands within 0.02 of full enumeration" {
+    let p = Pairs.new()
+    let board = mask_of("2c7d9h")
+    let hero = mask_of("AsKs")
+    let v = mask_of("QdJd")
+    // Full enumeration of both turn and river: every pair of cards that can come.
+    let wins: u64 = 0
+    let runs: u64 = 0
+    let dead = board | hero | v
+    for x in 0..52u64 {
+        let cx = card_bit(x.to_u8())
+        if cx & dead != 0 { continue }
+        for y in x + 1..52 {
+            let cy = card_bit(y.to_u8())
+            if cy & dead != 0 { continue }
+            let full = board | cx | cy
+            let a = evaluate(full | hero)
+            let b = evaluate(full | v)
+            if a > b { wins += 2 } else if a == b { wins += 1 }
+            runs += 1
+        }
+    }
+    let exact = wins.to_f32() / (2.0f32 * runs.to_f32())
+    let e = p.equity(hand(p, "AsKs"), board, [hand(p, "QdJd")], 7, 20000)
+    assert !e.exact
+    assert std.f32.abs(e.share - exact) < 0.02f32
+}
+
+test "outs: a flush draw on the flop has at least its nine spare spades" {
+    assert outs(mask_of("AsKs"), mask_of("Ts9s2c")) >= 9
+    assert outs(mask_of("AsKs"), mask_of("2c7d9hTs4c")) == 0
+}
+
+test "hands that clash do not skew what is left" {
+    let p = Pairs.new()
+    let board = mask_of("2c7d9hTs4c")
+    let hero: Vec<f32> = Vec.filled(HANDS, 0.0f32)
+    let first = hand(p, "AsKs")
+    let second = hand(p, "3h3d")
+    for i in 0..HANDS { hero[i] = first[i] + second[i] }
+    let blocked = hand(p, "AsQs")
+    let q: Vec<f32> = Vec.filled(HANDS, 0.0f32)
+    let fives = hand(p, "5s5d")
+    for i in 0..HANDS { q[i] = blocked[i] + fives[i] }
+    // Deals: AsKs-5s5d lose, 3h3d-AsQs win, 3h3d-5s5d lose. One in three.
+    let third = p.equity(hero, board, [q], 3, 20000)
+    assert std.f32.abs(third.share - 0.3333f32) < 0.015f32
+}

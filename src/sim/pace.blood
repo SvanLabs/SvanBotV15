@@ -1,0 +1,83 @@
+/// How fast the engine thinks: `blood run --release svan.sim.pace.main -- <times> <patience in ms> <workers>..`.
+/// Every line ends with a print of the answers, which must not depend on the number of workers.
+namespace svan.sim.pace
+
+priv fn act(seat: u8, street: u8, kind: svan.api.Kind, added: i64) -> svan.api.Act {
+    svan.api.Act { seat, street, kind, added, forced: false }
+}
+
+/// Six players with 100 big blinds, the button in seat 0, us in seat 0.
+priv fn spot(hole: str, board: str, acts: Vec<svan.api.Act>, call: i64) -> svan.api.Spot {
+    let players: Vec<svan.api.Player> = []
+    for i in 0..6u8 {
+        let post: i64 = if i == 1 { 10 } else if i == 2 { 20 } else { 0 }
+        players.push(svan.api.Player { seat: i, name: "p$i", stack: 2000, post })
+    }
+    svan.api.Spot {
+        hero: 0, button: 0, big_blind: 20, players,
+        hole: svan.poker.parse_cards(std.bytes.of_str(hole)) ?? [],
+        board: svan.poker.parse_cards(std.bytes.of_str(board)) ?? [],
+        acts: acts.clone(), call, min_raise_to: 40, max_raise_to: 2000,
+    }
+}
+
+/// One hand on each street, close enough that thinking takes its time.
+priv fn spots() -> Vec<svan.api.Spot> {
+    let acts: Vec<svan.api.Act> = [act(3, 0, .Raise, 50), act(4, 0, .Fold, 0), act(5, 0, .Call, 50)]
+    let out: Vec<svan.api.Spot> = [spot("Jh9h", "", acts.clone(), 50)]
+    for a in [act(0, 0, .Call, 50), act(1, 0, .Fold, 0), act(2, 0, .Call, 30), act(2, 1, .Check, 0), act(3, 1, .Raise, 90), act(5, 1, .Call, 90)] { acts.push(a) }
+    out.push(spot("Jh9h", "Th7c2h", acts.clone(), 90))
+    for a in [act(0, 1, .Call, 90), act(2, 1, .Fold, 0), act(3, 2, .Raise, 260), act(5, 2, .Fold, 0)] { acts.push(a) }
+    out.push(spot("Jh9h", "Th7c2hJc", acts.clone(), 260))
+    for a in [act(0, 2, .Call, 260), act(3, 3, .Raise, 500)] { acts.push(a) }
+    out.push(spot("Jh9h", "Th7c2hJc4s", acts.clone(), 500))
+    out
+}
+/// The chips and errors of every option added up: any difference in an answer shows here.
+priv fn print_of(e: svan.engine.Engine) -> f64 {
+    let sum: f64 = 0.0
+    for o in e.options() { sum += o.chips.to_f64() + o.error.to_f64() }
+    sum
+}
+
+/// Asks `s` `times` times over. 0 workers is the plain `decide` of the simulator.
+priv fn pace(mut e: svan.engine.Engine, s: svan.api.Spot, times: u64, workers: u64) -> str needs { std.tasks.Tasks } {
+    let took: Vec<u64> = []
+    let samples: u64 = 0
+    let all: u64 = 0
+    let print: f64 = 0.0
+    for _ in 0..times {
+        let t0 = std.perf.now_ns()
+        let _ = if workers == 0 { e.decide(s) } else { e.decide_wide(s, workers) }
+        let us = (std.perf.now_ns() - t0) / 1000
+        took.push(us)
+        all += us
+        samples += e.samples()
+        print += print_of(e)
+    }
+    took.sort_u64()
+    let half = took[times / 2] / 1000
+    let slow = took[times * 95 / 100] / 1000
+    "${samples * 1_000_000 / all} hands/s, ${samples / times} a decision, p50 $half ms, p95 $slow ms, print $print"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+priv fn work() needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.write_out("pace <times> <patience in ms> <workers>..\n")?
+        return
+    }
+    let times = std.num.max(std.num.parse_u64(args[0]) ?? 5, 1)
+    for a in 2..args.len() {
+        let workers = std.num.parse_u64(args[a]) ?? 0
+        let e = svan.engine.Engine.new()
+        e.patience_ms = std.num.parse_u64(args[1]) ?? 1500
+        for s in spots() {
+            std.sys.Stdio.write_out("$workers workers, ${s.board.len()} cards: ${pace(mut e, s, times, workers)}\n")?
+        }
+    }
+}

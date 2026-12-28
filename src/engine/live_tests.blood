@@ -1,0 +1,21 @@
+namespace svan.engine
+
+test "a hand from the venue is thought through on every street" {
+    let e = Engine.new()
+    let line = b"{\"deal\":{\"btn\":5,\"seats\":[[0,\"ann\",10170,10],[1,\"bo\",4980,20],[2,\"eli\",1644,0],[3,\"me\",5000,0],[4,\"dee\",1573,0],[5,\"cy\",1490,0]]},\"bb\":20,\"b\":\"JcAcKd\",\"a\":[[2,\"f\",0],[3,\"r\",53],[4,\"f\",0],[5,\"f\",0],[0,\"f\",0],[1,\"c\",33],[1,\"r\",20]],\"cuts\":[6],\"sd\":{},\"won\":[1]}"
+    let h = read_hand(line)?
+    let spot = svan.api.Spot {
+        hero: 3, button: 5, big_blind: 20, players: h.players.clone(), hole: [0u8, 5],
+        board: h.board.clone(), acts: h.acts.clone(), call: 20, min_raise_to: 40, max_raise_to: 4947,
+    }
+    let k = e.follow(spot)
+    assert k is .Some(_)
+    if k is .Some(x) {
+        let sum: f32 = 0.0
+        for i in 0..COMBOS { sum += x.weight[COMBOS + i] }
+        assert sum > 0.0
+        assert sum < 1.0e6
+    }
+    let _ = e.decide(spot)
+    assert e.samples() > 0
+}

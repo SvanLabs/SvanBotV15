@@ -1,0 +1,26 @@
+namespace svan.client
+
+test "source defaults empty" {
+    let s = Source {}
+    assert s.id == "" && s.at == 0 && s.version == ""
+}
+
+test "a line cut short by a power cut costs no other line" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hands-me.jsonl"
+        let r = svan.api.Record { button: 0, big_blind: 20, players: [], board: [], acts: [], shown: [], winners: [] }
+        history_append(path, r, Source { id: "h1" })?
+        let whole = std.sys.Fs.read_text(path)?
+        // Half a line, and what some disks leave: the length is there, the letters are not.
+        for piece in ["{\"deal\":{\"btn\":", "\0\0\0\0"] {
+            std.sys.write_text(path, "$whole$piece")?
+            history_append(path, r, Source { id: "h2" })?
+            history_append(path, r, Source { id: "h3" })?
+            let lines = std.sys.Fs.read_text(path)?.lines()
+            assert lines.len() == 4
+            assert lines[0].contains("h1") && lines[1] == piece && lines[2].starts_with("{\"deal\"") && lines[2].contains("h2") && lines[3].contains("h3")
+        }
+    }
+}

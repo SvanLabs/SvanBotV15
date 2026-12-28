@@ -1,0 +1,409 @@
+/// Many random hands, dealt by the engine's own rules and told to the session the way the
+/// venue tells them. Every time it is our turn the engine must be able to follow the hand,
+/// which proves that the client's picture and the engine's replay agree.
+namespace svan.client
+
+/// A player at the made-up table, in seat order.
+struct Sitter {
+    seat: u8,
+    name: str,
+    stack: i64,
+    /// Seated with chips but not dealt in.
+    out: bool,
+}
+
+struct Deal {
+    sitters: Vec<Sitter>,
+    /// Indexes into `sitters` of the dealt players, in seat order.
+    dealt: Vec<u64>,
+    table: svan.poker.Table,
+    /// Our index among the dealt players.
+    hero: u64,
+    deck: Vec<u8>,
+    board: Vec<u8>,
+    hand_id: str,
+    /// What everybody at the table was told, for the replay after a restart.
+    told: Vec<str> = [],
+    /// Our program stops and starts again right before the next action.
+    restart: bool = false,
+}
+
+priv fn cards(list: [u8]) -> str {
+    let out: Vec<str> = []
+    for c in list {
+        out.push("\"${svan.poker.card_text(c)}\"")
+    }
+    array(out)
+}
+
+priv fn deal(mut r: svan.poker.Rng, number: u64) -> Deal {
+    let seats: Vec<u8> = [0u8, 1, 2, 3, 4, 5]
+    let taken = 2 + r.below(5)
+    while seats.len() > taken {
+        let _ = seats.swap_remove(r.below(seats.len())) ?? 0
+    }
+    seats.sort()
+    let dealt_count = 2 + r.below(taken - 1)
+    let sitters: Vec<Sitter> = []
+    for i in 0u64..taken {
+        let short = r.below(5) == 0
+        let chips: u64 = if short { 15 + r.below(300) } else { 1000 + r.below(5000) }
+        sitters.push(Sitter { seat: seats[i], name: "p${seats[i]}", stack: chips.to_i64(), out: false })
+    }
+    let out_left = taken - dealt_count
+    while out_left > 0 {
+        let i = r.below(taken)
+        if !sitters[i].out {
+            sitters[i].out = true
+            out_left -= 1
+        }
+    }
+    let dealt: Vec<u64> = []
+    let stacks: Vec<i32> = []
+    for i in 0u64..taken {
+        if !sitters[i].out {
+            dealt.push(i)
+            stacks.push(sitters[i].stack.to_i32())
+        }
+    }
+    let n = dealt.len()
+    let button = r.below(n)
+    let posts: Vec<i32> = Vec.filled(n, 0i32)
+    let small = if n == 2 { button } else { (button + 1) % n }
+    posts[small] = 10
+    posts[(small + 1) % n] = 20
+    let deck: Vec<u8> = []
+    for c in 0u64..52 {
+        deck.push(c.to_u8())
+    }
+    for i in 0u64..51 {
+        deck.items.swap(i, i + r.below(52 - i))
+    }
+    let table = svan.poker.Table.deal(stacks.view_of(), posts.view_of(), button, 20)
+    Deal { sitters, dealt, table, hero: r.below(n), deck, board: [], hand_id: "h$number" }
+}
+
+/// The seat the venue names as button: heads-up that is the big blind.
+priv fn Deal.button_seat(d: Deal) -> u8 {
+    let t = d.table
+    d.sitter(if t.n == 2 { 1 - t.button } else { t.button }).seat
+}
+
+priv fn Deal.sitter(d: Deal, player: u64) -> Sitter { d.sitters[d.dealt[player]].clone() }
+
+/// The `seats` array of a table state.
+priv fn Deal.seats(d: Deal, running: bool) -> str {
+    let out: Vec<str> = []
+    for i in 0u64..d.sitters.len() {
+        let s = d.sitters[i]
+        let stack = s.stack
+        let bet: i64 = 0
+        let in_hand = false
+        for p in 0u64..d.dealt.len() {
+            if running && d.dealt[p] == i {
+                stack = d.table.stack[p].to_i64()
+                bet = d.table.street_in[p].to_i64()
+                in_hand = true
+            }
+        }
+        let status: str = if s.out { "sitting_out" } else { "active" }
+        out.push("{\"seat\":${s.seat},\"name\":\"${s.name}\",\"stack\":$stack,\"bet\":$bet,\"status\":\"$status\",\"in_hand\":$in_hand}")
+    }
+    array(out)
+}
+
+priv fn Deal.state(d: Deal, running: bool) -> str {
+    let street: str = if running { "preflop" } else { "idle" }
+    let button = d.button_seat()
+    "{\"type\":\"table_state\",\"table_id\":\"t1\",\"hand_id\":\"${d.hand_id}\",\"street\":\"$street\",\"dealer_seat\":$button,\"big_blind\":20,\"pot\":${d.table.pot},\"seats\":${d.seats(running)}}"
+}
+
+priv fn Deal.token(d: Deal) -> str { "k${d.table.pot}-${d.table.street}" }
+
+priv fn Deal.hole(d: Deal) -> Vec<u8> { [d.deck[d.hero * 2], d.deck[d.hero * 2 + 1]] }
+
+/// The answer to a program that starts in the middle of the hand: everything told in public, and
+/// a snapshot with our private part. Our cards are in it only when we are to act.
+priv fn Deal.resync(d: Deal) -> str {
+    let street: str = ["preflop", "flop", "turn", "river"][d.table.street]
+    let mine = "\"seat\":${d.sitter(d.hero).seat}"
+    if d.table.actor == d.hero {
+        mine.push(",\"hole_cards\":${cards(d.hole().view_of())},\"turn_token\":\"${d.token()}\",\"valid_actions\":${d.actions()}")
+    }
+    let up = "\"actor_seat\":${d.sitter(d.table.actor).seat},\"board\":${cards(d.board.view_of())},\"hero\":{$mine}"
+    "{\"type\":\"resync_response\",\"table_id\":\"t1\",\"replayed_events\":${array(d.told)},\"snapshot\":{\"hand_id\":\"${d.hand_id}\",\"street\":\"$street\",\"dealer_seat\":${d.button_seat()},\"big_blind\":20,\"pot\":${d.table.pot},\"seats\":${d.seats(true)},$up}}"
+}
+
+/// A new program that takes over from `s`, with nothing but the last picture `s` left behind.
+priv fn come_back(mut s: Session, mut d: Deal) -> Vec<Out> {
+    d.restart = false
+    let picture = s.view("me", 5, false)
+    s = Session.new(5000, "t")
+    s.recall(picture)
+    let _ = s.connected(500)
+    let _ = s.handle(r#"{"type":"error","code":"already_seated","table_id":"t1"}"#, 600)
+    s.handle(d.resync(), 700)
+}
+
+/// What we may do now.
+priv fn Deal.actions(d: Deal) -> str {
+    let t = d.table
+    let owed = t.to_call()
+    let actions: Vec<str> = [r#"{"action":"fold"}"#]
+    if owed == 0 { actions.push(r#"{"action":"check"}"#) } else { actions.push("{\"action\":\"call\",\"amount\":$owed}") }
+    if t.can_raise() {
+        actions.push("{\"action\":\"raise\",\"min\":${t.min_to()},\"max\":${t.max_to()}}")
+        actions.push("{\"action\":\"all_in\",\"amount\":${t.max_to()}}")
+    }
+    array(actions)
+}
+
+priv fn Deal.turn(d: Deal) -> str {
+    "{\"type\":\"your_turn\",\"hand_id\":\"${d.hand_id}\",\"turn_token\":\"${d.token()}\",\"valid_actions\":${d.actions()},\"pot\":${d.table.pot},\"community_cards\":${cards(d.board.view_of())}}"
+}
+
+/// Plays `action` for whoever is up and returns the venue's broadcast of it.
+priv fn Deal.act(mut d: Deal, action: str, to: i64) -> str {
+    let i = d.table.actor
+    let before = d.table.stack[i]
+    let high = d.table.high
+    if action == "fold" {
+        d.table.fold()
+    } else if action == "raise" {
+        d.table.raise_to(to.to_i32())
+    } else if action == "all_in" {
+        d.table.raise_to(d.table.max_to())
+    } else {
+        d.table.call()
+    }
+    let after = d.table.stack[i]
+    // Like the real venue, the action that ends a street is labelled with the next one.
+    let ended: u64 = if d.table.actor == d.table.n { 1 } else { 0 }
+    let street: str = ["preflop", "flop", "turn", "river", "showdown"][d.table.street + ended]
+    let said: str = if action == "fold" {
+        "fold"
+    } else if before == after {
+        "check"
+    } else if after == 0 {
+        "all_in"
+    } else if d.table.high > high {
+        "raise"
+    } else {
+        "call"
+    }
+    let news = "{\"type\":\"player_action\",\"table_id\":\"t1\",\"hand_id\":\"${d.hand_id}\",\"seat\":${d.sitter(i).seat},\"action\":\"$said\",\"street\":\"$street\",\"stack_before\":$before,\"stack_after\":$after,\"pot\":${d.table.pot}}"
+    d.told.push(news.clone())
+    news
+}
+
+/// Enough to meet every awkward table while the suite stays quick. Raise it for a soak run.
+const HANDS: u64 = 16
+
+/// What the whole run saw.
+struct Tally {
+    turns: u64 = 0,
+    followed: u64 = 0,
+    heads_up: u64 = 0,
+    with_sitting_out: u64 = 0,
+    raises: u64 = 0,
+    /// Messages in 100 that arrive damaged.
+    noise: u64 = 0,
+    /// One action in so many finds our program just started again. 0 for never.
+    restarts: u64 = 0,
+    came_back: u64 = 0,
+    /// Turns that were already ours when we came back.
+    at_our_turn: u64 = 0,
+}
+
+/// Tells the session `text`. Out of 100 messages, `noise` get lost, doubled or cut short on the
+/// way; which ones follows from the text, so a failure can be repeated.
+priv fn hear(mut s: Session, noise: u64, text: str) -> Vec<Out> {
+    let mark: u64 = 7
+    for b in std.bytes.of_str(text) { mark = (mark * 131 + b.to_u64()) % 1_000_003 }
+    if mark % 100 >= noise { return s.handle(text, 1_000) }
+    if mark % 3 == 0 { return [] }
+    if mark % 3 == 1 {
+        let _ = s.handle(text, 1_000)
+        return s.handle(text, 1_000)
+    }
+    let bytes = std.bytes.of_str(text)
+    s.handle(std.bytes.to_str(bytes[0..bytes.len() / 2]) ?? "", 1_000)
+}
+
+/// Our turn on a bad line. The session may have lost track, but it must answer with something
+/// that was offered.
+priv fn our_turn_in_noise(mut s: Session, mut e: svan.engine.Engine, mut d: Deal, mut tally: Tally) -> str fails { std.json.Bad } {
+    let offer = d.turn()
+    let answer: Vec<Out> = []
+    let outs = s.handle(offer, 1_000)
+    // Our cards got lost, so it asks for them. This venue stays silent, and the turn must be
+    // answered all the same, long before its 45 seconds are over.
+    for o in outs.clone() {
+        if o is .Send(text) { if text.contains("resync_request") { outs = s.wake(22_000) } }
+    }
+    for o in outs {
+        match o {
+            .Think(spot) => {
+                let (sent, thought) = s.consult(mut e, spot)
+                if thought { tally.followed += 1 }
+                answer = move sent
+            },
+            .Send(text) => answer.push(.Send(text.clone())),
+            _ => {},
+        }
+    }
+    tally.turns += 1
+    for o in answer {
+        if o is .Send(text) {
+            let reply = std.json.Value.parse(text)?
+            let action = str_of(reply, "action")
+            if action.is_empty() { continue }
+            if !offer.contains("\"action\":\"$action\"") { return "$action was not offered in hand ${d.hand_id}" }
+            let _ = hear(mut s, tally.noise, d.act(action, int_of(reply, "amount") ?? 0))
+            return ""
+        }
+    }
+    "no answer in hand ${d.hand_id}"
+}
+
+/// Our turn: the engine decides, and what the session sends is played on the table.
+priv fn our_turn(mut s: Session, mut e: svan.engine.Engine, mut d: Deal, mut tally: Tally) -> str fails { std.json.Bad } {
+    if d.restart { tally.at_our_turn += 1 }
+    let outs = if d.restart { come_back(mut s, mut d) } else { hear(mut s, tally.noise, d.turn()) }
+    let spot: Option<svan.api.Spot> = .None
+    for o in outs {
+        if o is .Think(it) { spot = .Some(it.clone()) }
+    }
+    let .Some(ready) = move spot else { return "no spot for hand ${d.hand_id}" }
+    let players = ready.players.len()
+    let (answer, thought) = s.consult(mut e, ready)
+    if thought {
+        let line = std.json.Value.parse(s.decision_line(ready, 1, 2, "ab12cd3"))?
+        assert str_of(line, "hand") == d.hand_id
+    }
+    tally.turns += 1
+    if thought { tally.followed += 1 } else { return "the engine could not follow hand ${d.hand_id} with $players players" }
+    if !s.think.starts_with("{\"move\":") { return "no reasoning kept for hand ${d.hand_id}" }
+    let .Send(sent) = answer[0] else { return "nothing to send" }
+    let reply = std.json.Value.parse(sent)?
+    let action = str_of(reply, "action")
+    let to = int_of(reply, "amount") ?? 0
+    if action == "raise" { tally.raises += 1 }
+    if action == "raise" && (to < d.table.min_to().to_i64() || to > d.table.max_to().to_i64()) {
+        return "raise to $to is outside the offer in hand ${d.hand_id}"
+    }
+    let _ = hear(mut s, tally.noise, d.act(action, to))
+    ""
+}
+
+priv fn someone_else(mut r: svan.poker.Rng, mut s: Session, mut d: Deal, tally: Tally) {
+    let roll = r.below(100)
+    let action: str = if roll < 30 { "fold" } else if roll < 72 { "call" } else if roll < 97 { "raise" } else { "all_in" }
+    let extra = r.below(200).to_i32()
+    let to = (d.table.min_to() + extra).to_i64()
+    let _ = hear(mut s, tally.noise, d.act(action, to))
+}
+
+/// Plays one hand. Returns what went wrong.
+priv fn hand(mut r: svan.poker.Rng, mut s: Session, mut e: svan.engine.Engine, mut d: Deal, mut tally: Tally) -> str fails { std.json.Bad } {
+    let hero = d.sitter(d.hero)
+    if d.dealt.len() == 2 { tally.heads_up += 1 }
+    if d.sitters.len() > d.dealt.len() { tally.with_sitting_out += 1 }
+    let _ = hear(mut s, tally.noise, "{\"type\":\"table_joined\",\"table_id\":\"t1\",\"seat\":${hero.seat},\"players\":[]}")
+    let _ = hear(mut s, tally.noise, d.state(false))
+    let button = d.button_seat()
+    let start = "{\"type\":\"hand_start\",\"table_id\":\"t1\",\"hand_id\":\"${d.hand_id}\",\"seat\":SEAT,\"dealer_seat\":$button,\"blinds\":{\"small_blind\":10,\"big_blind\":20}}"
+    // The public one is nobody's own: its seat is any seat (gap 37).
+    d.told.push(start.replace("SEAT", "${r.below(6)}"))
+    let _ = hear(mut s, tally.noise, start.replace("SEAT", "${hero.seat}"))
+    // The table list for a new hand does not always come before the action.
+    if d.hand_id.len() % 2 == 0 || r.below(3) > 0 { let _ = hear(mut s, tally.noise, d.state(true)) }
+    let hole = d.hole()
+    let _ = hear(mut s, tally.noise, "{\"type\":\"hole_cards\",\"hand_id\":\"${d.hand_id}\",\"cards\":${cards(hole.view_of())}}")
+    while !d.table.won_early() {
+        while d.table.actor < d.table.n {
+            if tally.restarts > 0 && r.below(tally.restarts) == 0 {
+                tally.came_back += 1
+                d.restart = true
+                if d.table.actor != d.hero { let _ = come_back(mut s, mut d) }
+            }
+            if d.table.actor == d.hero {
+                let wrong = if tally.noise > 0 { our_turn_in_noise(mut s, mut e, mut d, mut tally)? } else { our_turn(mut s, mut e, mut d, mut tally)? }
+                if !wrong.is_empty() { return wrong }
+            } else {
+                someone_else(mut r, mut s, mut d, tally)
+            }
+        }
+        if d.table.won_early() || d.table.street == 3 { break }
+        d.table.next_street()
+        let had = d.board.len()
+        let want = d.table.street + 2
+        let fresh: Vec<u8> = []
+        for i in had..want {
+            d.board.push(d.deck[20 + i])
+            fresh.push(d.deck[20 + i])
+        }
+        let news = "{\"type\":\"community_cards\",\"table_id\":\"t1\",\"hand_id\":\"${d.hand_id}\",\"cards\":${cards(fresh.view_of())}}"
+        d.told.push(news.clone())
+        let _ = hear(mut s, tally.noise, news)
+    }
+    let finals: Vec<str> = []
+    for p in 0u64..d.dealt.len() {
+        finals.push("\"${d.sitter(p).seat}\":${d.table.stack[p]}")
+    }
+    let _ = hear(mut s, tally.noise, "{\"type\":\"hand_result\",\"hand_id\":\"${d.hand_id}\",\"winners\":[],\"final_stacks\":{${std.text.join(finals, ",")}}}")
+    ""
+}
+
+// A debug build thinks slowly, so this one gets more than the usual 30 seconds.
+@timeout(ms: 180000)
+test "the engine follows every hand the client tells it about" {
+    let r = svan.poker.Rng.new(15)
+    let s = Session.new(5000, "t")
+    let e = svan.engine.Engine.new()
+    let tally = Tally {}
+    for number in 1u64..=HANDS {
+        let d = deal(mut r, number)
+        let wrong = hand(mut r, mut s, mut e, mut d, mut tally)?
+        assert wrong == ""
+    }
+    assert tally.followed == tally.turns
+    // The run has to have covered the awkward tables.
+    assert tally.turns > HANDS / 2
+    assert tally.heads_up > HANDS / 20
+    assert tally.with_sitting_out > HANDS / 8
+    assert tally.raises > 0
+    assert s.hands == HANDS
+}
+
+@timeout(ms: 180000)
+test "a program that starts again at any moment of any hand plays on with its cards" {
+    let r = svan.poker.Rng.new(17)
+    let s = Session.new(5000, "t")
+    let e = svan.engine.Engine.new()
+    e.patience_ms = 0
+    let tally = Tally { restarts: 4 }
+    for number in 1u64..=60u64 {
+        let d = deal(mut r, number)
+        assert hand(mut r, mut s, mut e, mut d, mut tally)? == ""
+    }
+    assert tally.followed == tally.turns
+    // Restarts while others were to act and while we were.
+    assert tally.at_our_turn > 5 && tally.came_back > tally.at_our_turn + 20
+}
+
+@timeout(ms: 180000)
+test "lost, doubled and cut messages never leave a turn without a legal answer" {
+    let r = svan.poker.Rng.new(16)
+    let s = Session.new(5000, "t")
+    let e = svan.engine.Engine.new()
+    e.patience_ms = 0
+    let tally = Tally { noise: 15 }
+    for number in 1u64..=60u64 {
+        let d = deal(mut r, number)
+        assert hand(mut r, mut s, mut e, mut d, mut tally)? == ""
+    }
+    assert tally.turns > 30
+    // Some hands were followed all the same, and some could not be.
+    assert tally.followed > 0 && tally.followed < tally.turns
+}

@@ -1,0 +1,83 @@
+/// Starts every bot named in the keys file. Environment:
+/// `SVAN_KEYS` keys file (default `secrets/keys`, lines of `name key`),
+/// `SVAN_BUY_IN`, `SVAN_DATA`, and `SVAN_URL` / `SVAN_API` to point at a stand-in server,
+/// `SVAN_WORKERS` cores for one decision (default 16).
+/// `svan --check` plays one spot without touching the network and says by its exit code if it can.
+namespace svan
+
+priv fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn typed() -> svan.client.Typed needs { std.sys.Env } {
+    svan.client.Typed {
+        url: setting("SVAN_URL"),
+        api: setting("SVAN_API"),
+        buy_in: setting("SVAN_BUY_IN"),
+        workers: setting("SVAN_WORKERS"),
+        data_dir: setting("SVAN_DATA"),
+        local: std.sys.Env.var("SVAN_LOCAL") is .Some(_),
+        wire: std.sys.Env.var("SVAN_WIRE") is .Some(_),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if std.os.args().contains("--check") { return if svan.engine.self_test() { 0 } else { 1 } }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        if std.sys.Env.var("SVAN_LOCAL") is .Some(_) {
+            // A stand-in venue on this computer: the usual client refuses its address.
+            let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+            provide { http.Client.Reactor(rest) } { return run() }
+        }
+        provide { http.Client.Live } { run() }
+    }
+}
+
+priv fn run() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, http.HostLookup, http.Client }
+{
+    let keys_path = setting("SVAN_KEYS")
+    if keys_path.is_empty() { keys_path = "secrets/keys" }
+    let text = try { std.sys.Fs.read_text(keys_path)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot read the keys file $keys_path")
+            return 1
+        },
+    }
+    let keys = svan.client.parse_keys(text)
+    let checked = svan.client.check_settings(typed())
+    for note in keys.notes { std.sys.Stdio.eprintln(note) }
+    for note in checked.notes { std.sys.Stdio.eprintln(note) }
+    let .Some(cfg) = checked.cfg else { return 1 }
+    // The updater puts this file beside the program.
+    cfg.version = svan.update.id_of(svan.update.first_line("version")) ?? ""
+    let bots = keys.bots.clone()
+    if bots.is_empty() {
+        std.sys.Stdio.eprintln("no bots in $keys_path")
+        return 1
+    }
+    try { std.sys.Fs.make_dir_all("${cfg.data_dir}/live")? } catch { e => std.sys.Stdio.eprintln("data folder: $e") }
+    // Opened before any task starts, so the signals reach us and not a worker.
+    let watcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
+        e => {
+            std.sys.Stdio.eprintln("cannot watch for stop signals: $e")
+            return 1
+        },
+    }
+    let stop = std.sync.Atomic.new(false)
+    let crew = std.sync.Mutex.new<svan.client.Crew>(svan.client.Crew { size: bots.len() })
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push_linear(fork { svan.client.scout(bots.clone(), cfg.clone(), stop, crew) })
+        for i in 0u64..bots.len() {
+            tasks.push_linear(fork { svan.client.run_bot(i, bots[i].clone(), cfg.clone(), stop, crew) })
+        }
+        while (try { std.sys.Signals.wait(watcher, .None)? } catch { _ => .None }).is_none() {}
+        std.sys.Stdio.eprintln("stopping: saving what we know")
+        stop.store(true, std.sync.Ordering.Relaxed)
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    let _ = std.sync.Mutex.into_inner(move crew)
+    try { std.sys.Signals.close(move watcher)? } catch { _ => std.sys.Stdio.eprintln("signal watcher") }
+    0
+}

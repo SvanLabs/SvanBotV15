@@ -1,0 +1,178 @@
+/// Follows a hand as every player at the table sees it, and keeps for each player the range of
+/// cards that fits what they did.
+namespace svan.engine
+
+/// What stays the same between hands: the policy net and the hand tables.
+pub struct Brain {
+    pub policy: Policy
+    /// More opponent nets, each trained from another start. Each makes its own mistakes, so the
+    /// mean of what they say is closer to the truth than any one of them.
+    pub more: Vec<Policy> = []
+    /// How we play the rest of an imagined hand. Learned by `svan.sim.improve`. Without it we
+    /// weigh each of our later moves one step ahead, which is slower and plays worse.
+    pub own: Option<Policy>
+    pub combos: Combos
+    /// Go by what we learned about each person (`lean.blood`), not only by their habits. Off: it
+    /// foresees real players better (1.76 against 1.89 nats a hand), but won nothing sure: +26
+    /// chips a table (2 to 49) over 12,000 tables, then +3 (-15 to 21) over 24,000 fresh ones.
+    pub personal: bool = false
+    /// Count rivers against one opponent hand by hand (`river.blood`) instead of sampling them.
+    pub count: bool = false
+    /// With `more` nets: every imagined deal is played against one of them, in turn, instead of
+    /// against their mean. An option then has to work against each.
+    pub apart: bool = false
+    /// With `apart`: how many times the nets' disagreement about an option comes off its worth.
+    pub doubt: f32 = 0.0
+    /// Don't look at raises that play for more than this many big blinds and more than four pots.
+    /// 0 for no limit, as the bots play. 250 lost chips.
+    pub reach: i32 = 0
+    /// Looks every board up instead of ranking the hands on it each time, a few runs at random.
+    pub atlas: Option<Atlas> = .None
+}
+
+/// Stands for the mean of all nets where the number of one is asked.
+const ALL: u64 = 99
+
+pub struct Track {
+    pub g: Game
+    pub board: Vec<u8>
+    pub seen: u64
+    pub view: [f32; 8]
+    /// Every hand's place on this board, in the end and by now. See `traits`.
+    pub best: Vec<f32>
+    pub now: Vec<f32>
+    /// A row of 1326 weights per player.
+    pub weight: Vec<f32>
+    pub looks: [[f32; 19]; 6]
+    /// Everyone's pushes, a `PUSH` each, or empty. See `lean.blood`.
+    pub push: Vec<f32> = []
+    pub rng: svan.poker.Rng
+}
+
+pub fn Track.new(brain: Brain, t: svan.poker.Table, looks: [[f32; 19]; 6], seed: u64) -> Track {
+    let best: Vec<f32> = Vec.filled(COMBOS, 0.0f32)
+    brain.combos.before.shares(mut best)
+    let now = best.clone()
+    Track {
+        g: Game.new(t), board: [], seen: 0, view: [0.0f32; 8], best: move best, now: move now,
+        weight: Vec.filled(COMBOS * t.n, 1.0f32), looks, rng: svan.poker.Rng.new(seed),
+    }
+}
+
+/// Brings in what we know of the people at the table, one `Lean` each.
+pub fn Track.know(mut k: Track, leans: [Lean]) {
+    k.push = pushes(leans)
+}
+
+pub fn pushes(leans: [Lean]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(PUSH * leans.len)
+    for l in leans { l.table(mut out) }
+    out
+}
+
+/// How many nets there are for the field.
+@inline
+pub fn Brain.voices(b: Brain) -> u64 { 1 + b.more.len() }
+
+/// `curve` by one net alone, or by the mean for `ALL`.
+@inline
+fn Brain.heard(b: Brain, voice: u64, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 128] {
+    if voice == ALL { return b.curve(g, view, look, push) }
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let x = inputs(g, view, look)
+    let curve = if voice == 0 { b.policy.run(x, mut h1, mut h2) } else { b.more[voice - 1].run(x, mut h1, mut h2) }
+    lean_on(mut curve, push, g.t)
+    curve
+}
+
+/// The curves for the actor: what the nets say of someone with these habits, and what we know
+/// of the person on top.
+@inline
+pub fn Brain.curve(b: Brain, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 128] {
+    let curve = b.field(inputs(g, view, look))
+    lean_on(mut curve, push, g.t)
+    curve
+}
+
+/// What the nets for the field say.
+@inline
+pub fn Brain.field(b: Brain, x: [f32; 64]) -> [f32; 128] {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let out = b.policy.run(x, mut h1, mut h2)
+    if b.more.len() == 0 { return out }
+    for net in b.more {
+        let c = net.run(x, mut h1, mut h2)
+        axpy(mut out, 0, 1.0, c, 0, ACTIONS * TRAITS)
+    }
+    let share = 1.0 / (b.more.len() + 1).to_f32()
+    for k in 0..ACTIONS * TRAITS { out[k] *= share }
+    out
+}
+
+/// What our own net goes by in place of a player's habits: the mean of those still in against us.
+pub fn company(t: svan.poker.Table, looks: [[f32; 19]; 6], hero: u64) -> [f32; 19] {
+    let out: [f32; 19] = [0.0f32; 19]
+    let n: f32 = 1.0e-9
+    for j in 0..t.n {
+        if j == hero || !t.live(j) { continue }
+        for k in 0..19u64 { out[k] += looks[j][k] }
+        n += 1.0
+    }
+    for k in 0..19u64 { out[k] = out[k] / n }
+    out
+}
+
+/// Opens the next street with the full board so far. `runs` sets how finely hands are ranked.
+pub fn Track.street(mut k: Track, brain: Brain, board: [u8], runs: u64) {
+    k.g.next_street()
+    k.board = []
+    for c in board { k.board.push(c) }
+    k.seen = svan.poker.set_of(board)
+    k.view = board_view(board)
+    if brain.atlas is .Some(a) {
+        a.shares(k.seen, true, mut k.best)
+        a.shares(k.seen, false, mut k.now)
+    } else {
+        brain.combos.promise(k.seen, runs, mut k.rng).shares(mut k.best)
+        brain.combos.made(k.seen).shares(mut k.now)
+    }
+}
+
+/// Share of every action we put down to the net being wrong rather than to the hand.
+const SLACK: f32 = 0.03
+
+/// The actor acts, and their range narrows. `did` is 0 fold, 1 passive, 2 raise to `to`.
+pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
+    let i = k.g.t.actor
+    if did == 0 {
+        k.g.fold()
+        return
+    }
+    let facing = k.g.t.to_call() > 0
+    let raising = did == 2 && k.g.t.can_raise()
+    let what: u64 = if raising { 2 + size_kind(k.g.t, to) } else { 1 }
+    let curve = brain.curve(k.g, k.view, k.looks[i], k.push)
+    let row = i * COMBOS
+    let chance: [f32; 1326] = [0.0f32; 1326]
+    let sum: f32 = 0.0
+    let all: f32 = 1.0e-20
+    for h in 0..COMBOS {
+        let w = k.weight[row + h]
+        if w == 0.0 { continue }
+        if brain.combos.mask[h] & k.seen != 0 {
+            k.weight[row + h] = 0.0
+            continue
+        }
+        let t = traits(k.g.t.street, k.best[h], k.now[h], brain.combos.a[h], brain.combos.b[h])
+        chance[h] = choose(curve, t, facing, k.g.t.can_raise())[what]
+        sum += w * chance[h]
+        all += w
+    }
+    let extra = SLACK * sum / all
+    // Keep the weights near 1, so long hands don't run out of digits.
+    let scale = all / std.f32.max(sum, 1.0e-20)
+    for h in 0..COMBOS { k.weight[row + h] *= std.f32.max((chance[h] * (1.0 - SLACK) + extra) * scale, 0.0) }
+    if raising { k.g.raise_to(to) } else { k.g.call() }
+}

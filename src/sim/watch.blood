@@ -1,0 +1,52 @@
+/// Prints what the engine thinks in a few dealt spots, option by option:
+/// `blood run --release svan.sim.watch.main -- data/hands.jsonl models 12`.
+namespace svan.sim.watch
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    let rng = svan.poker.Rng.new(77)
+    let effort = svan.engine.Effort { boards: 32, samples: 640, runs: 6 }
+    for x in 0..std.num.parse_u64(args[2]) ?? 5 {
+        let s = all[rng.below(all.len())]
+        let used: u64 = 0
+        let deck: [u8; 17] = [0u8; 17]
+        for i in 0..17u64 {
+            loop {
+                let c = rng.below(52).to_u8()
+                if used & svan.poker.card_bit(c) != 0 { continue }
+                used |= svan.poker.card_bit(c)
+                deck[i] = c
+                break
+            }
+        }
+        let k = svan.engine.Track.new(b, s.t, s.looks, x)
+        std.sys.Stdio.write_out("\n== hand $x: ${s.t.n} players, we are ${s.hero}, button ${s.t.button}, holding ${svan.poker.cards_text(deck[5 + s.hero * 2..7 + s.hero * 2])}\n")?
+        loop {
+            if k.g.t.won_early() || k.g.t.live(s.hero) == false { break }
+            let i = k.g.t.actor
+            if i == k.g.t.n {
+                if k.g.t.street == 3 || k.g.t.active_count() <= 1 { break }
+                k.street(b, deck[0..k.g.t.street + 3], 24)
+                std.sys.Stdio.write_out("-- ${svan.poker.cards_text(k.board)} pot ${k.g.t.pot}\n")?
+                continue
+            }
+            let hand = b.combos.of(deck[5 + i * 2], deck[6 + i * 2])
+            let did: (u64, i32) = (0, 0)
+            if i == s.hero {
+                let t = b.think(k, hand, effort, rng.next())
+                did = if t.best < 2 { (t.best, 0) } else { (2, t.to[t.best]) }
+                std.sys.Stdio.write_out("   US win ${(t.win * 100.0).to_i32()}% pot ${k.g.t.pot} call ${k.g.t.to_call()} stack ${k.g.t.stack[i]}:")?
+                for m in 0..t.count {
+                    std.sys.Stdio.write_out(" ${if m == t.best { ">" } else { "" }}${t.to[m]}=${t.chips[m].to_i32()}(${t.spread[m].to_i32()})")?
+                }
+                std.sys.Stdio.write_out("\n")?
+            } else { did = svan.sim.arena.stand_in(b, k, hand, k.push, mut rng) }
+            let what: str = if did.0 == 0 { "folds" } else if did.0 == 2 { "raises to ${did.1}" } else if k.g.t.to_call() > 0 { "calls" } else { "checks" }
+            std.sys.Stdio.write_out("   $i (${k.g.t.stack[i]}) ${svan.poker.cards_text(deck[5 + i * 2..7 + i * 2])} $what\n")?
+            k.act(b, did.0, did.1)
+        }
+    }
+}

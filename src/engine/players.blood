@@ -1,0 +1,185 @@
+/// What we have counted about each player. The net turns the counts into behaviour, so these
+/// are plain frequencies: how often a player had the choice, and how often they took it.
+namespace svan.engine
+
+pub const HABITS: u64 = 18
+
+/// Habit numbers. New ones go at the end: saved books depend on the order.
+pub const ENTER: u64 = 0
+pub const OPEN: u64 = 1
+pub const LIMP: u64 = 2
+pub const COLD_CALL: u64 = 3
+pub const RERAISE: u64 = 4
+pub const FOLD_TO_RERAISE: u64 = 5
+pub const BET_FLOP: u64 = 6
+pub const FOLD_FLOP: u64 = 9
+pub const RAISE_POST: u64 = 12
+pub const FOLD_BIG: u64 = 13
+pub const FOLD_SMALL: u64 = 14
+pub const BET_SIZE: u64 = 15
+pub const SHOVE: u64 = 16
+pub const SHOWDOWN: u64 = 17
+
+/// The field's average, used until a player has shown otherwise.
+const USUAL: [f32; 18] = [0.45, 0.24, 0.18, 0.32, 0.05, 0.50, 0.22, 0.27, 0.30, 0.47, 0.44, 0.44, 0.14, 0.60, 0.33, 0.45, 0.10, 0.40]
+/// How many decisions the average counts for.
+const PRIOR: f32 = 5.0
+/// Old counts fade a little with every new one, so a changed style shows after some hundred.
+pub const FADE: f32 = 0.997
+
+@derive(Copy)
+pub struct Stats {
+    pub hit: [f32; 18]
+    pub had: [f32; 18]
+    pub hands: f32
+    /// What an old count keeps of its weight at every new one.
+    pub fade: f32 = FADE
+}
+
+pub fn Stats.new() -> Stats {
+    Stats { hit: [0.0f32; 18], had: [0.0f32; 18], hands: 0.0 }
+}
+
+@inline
+pub fn Stats.count(mut s: Stats, habit: u64, share: f32) {
+    s.hit[habit] = s.hit[habit] * s.fade + share
+    s.had[habit] = s.had[habit] * s.fade + 1.0
+}
+
+/// The frequency, pulled toward the field while there is little to go on.
+@inline
+pub fn Stats.rate(s: Stats, habit: u64) -> f32 {
+    (s.hit[habit] + USUAL[habit] * PRIOR) / (s.had[habit] + PRIOR)
+}
+
+/// The player as the net sees them. Worked out once per hand.
+pub fn Stats.look(s: Stats) -> [f32; 19] {
+    let out: [f32; 19] = [0.0f32; 19]
+    for h in 0..HABITS { out[h] = (s.rate(h) - USUAL[h]) * 2.0 }
+    out[18] = std.f32.min(std.f32.log2(1.0 + s.hands) * 0.12, 1.0)
+    out
+}
+
+/// Everyone we have met, by name.
+pub struct Book {
+    priv index: Map<str, u64>
+    priv all: Vec<Stats>
+    /// What sets each of them apart from others with the same counts.
+    priv leans: Vec<Lean>
+    /// For players met from now on. Another value than `FADE` is for measuring.
+    pub fade: f32 = FADE
+}
+
+pub fn Book.new() -> Book {
+    Book { index: Map.new<str, u64>(), all: [], leans: [] }
+}
+
+pub fn Book.len(b: Book) -> u64 { b.all.len() }
+
+pub fn Book.get(b: Book, name: str) -> Stats {
+    match b.index.get_view(name) {
+        .Some(i) => b.all[i]
+        .None => {
+            let s = Stats.new()
+            s.fade = b.fade
+            s
+        },
+    }
+}
+
+pub fn Book.put(mut b: Book, name: str, s: Stats) {
+    let found: Option<u64> = b.index.lookup(name)
+    if found is .Some(i) {
+        b.all[i] = s
+        return
+    }
+    b.index.insert(name.clone(), b.all.len())
+    b.all.push(s)
+    b.leans.push(Lean.new())
+}
+
+pub fn Book.lean(b: Book, name: str) -> Lean {
+    match b.index.get_view(name) {
+        .Some(i) => b.leans[i]
+        .None => Lean.new()
+    }
+}
+
+/// Keeps what we learned about a player as a person.
+pub fn Book.know(mut b: Book, name: str, l: Lean) {
+    if b.index.get_view(name) is .None { b.put(name, Stats.new()) }
+    let found: Option<u64> = b.index.lookup(name)
+    if found is .Some(i) { b.leans[i] = l }
+}
+
+/// Takes over players from another book that knows them better. Two books often hold the same
+/// hands, so counts are never added up: whoever saw more hands is right.
+pub fn Book.fill(mut b: Book, other: Book) {
+    other.index.for_each { name, i =>
+        if other.all[i].hands > b.get(name).hands { b.put(name, other.all[i]) }
+        if other.leans[i].evidence() > b.lean(name).evidence() { b.know(name, other.leans[i]) }
+    }
+}
+
+const HEAD: str = "svan book 1\n"
+
+/// One player per line: name, a tab, hands, then hit and had for each habit. What sets a player
+/// apart follows on a line of its own, which versions that don't know it pass over.
+pub fn Book.save(b: Book) -> str {
+    let out: str = HEAD.clone()
+    b.index.for_each { name, i =>
+        // Such a name would split its line when read back, and make up another player.
+        if name.contains("\t") || name.contains("\n") || name.contains("\r") { return }
+        let s = b.all[i]
+        out.push(name)
+        out.push("\t${s.hands}")
+        for h in 0..HABITS { out.push(" ${s.hit[h]} ${s.had[h]}") }
+        out.push("\n")
+        if b.leans[i].evidence() > 0.0 { out.push("$name\t${b.leans[i].save()}\n") }
+    }
+    out
+}
+
+/// Reads what `save` wrote. Lines that don't fit are left out, and so is a last line without its end:
+/// it was cut off, and its last number may be too.
+pub fn Book.load(text: str) -> Book {
+    let b = Book.new()
+    let lines = text.lines()
+    if !lines.is_empty() && !text.ends_with("\n") { let _ = lines.pop() ?? "" }
+    for line in lines {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        let nums = parts[1].split(" ")
+        if nums[0] == "lean" {
+            if Lean.load(nums) is .Some(l) { b.know(parts[0], l) }
+            continue
+        }
+        if nums.len() != 1 + HABITS * 2 { continue }
+        // One wrong number and the whole line is left out: read as 0 it would be a habit nobody has.
+        let good = true
+        for n in nums { if !sane(n) { good = false } }
+        if !good { continue }
+        let s = Stats.new()
+        s.hands = (std.num.parse_f64(nums[0]) ?? 0.0).to_f32()
+        for h in 0..HABITS {
+            s.hit[h] = (std.num.parse_f64(nums[1 + h * 2]) ?? 0.0).to_f32()
+            s.had[h] = (std.num.parse_f64(nums[2 + h * 2]) ?? 0.0).to_f32()
+        }
+        b.put(parts[0], s)
+    }
+    b
+}
+
+/// A count as `save` writes it: a number, and not below zero.
+priv fn sane(text: str) -> bool {
+    let n = (std.num.parse_f64(text) ?? -1.0).to_f32()
+    std.f32.is_finite(n) && n >= 0.0
+}
+
+/// Whether `text` is a whole book: our first line, nothing cut off at the end, and at least one
+/// player if there is more than the first line. `load` takes anything, so ask this before
+/// writing a new book over an old one.
+pub fn Book.sound(text: str) -> bool {
+    if !text.starts_with(HEAD) || !text.ends_with("\n") { return false }
+    text.len() == HEAD.len() || Book.load(text).len() > 0
+}

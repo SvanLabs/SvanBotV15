@@ -1,0 +1,131 @@
+/// Tests for the statistics library. Expected values are worked out by hand.
+namespace svan.stats
+
+priv fn near(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    d < eps && d > -eps
+}
+
+test "running mean and sample variance match the worked example" {
+    let r = Running.new()
+    let xs: [f64] = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+    for x in xs {
+        Running.add(mut r, x)
+    }
+    assert r.n == 8
+    assert near(r.mean, 5.0, 1e-12)
+    // Sum of squared distances is 32, so the sample variance is 32 / 7.
+    assert near(Running.variance(r), 32.0 / 7.0, 1e-12)
+}
+
+test "running spreads are zero for fewer than two numbers" {
+    let r = Running.new()
+    assert Running.variance(r) == 0.0
+    assert Running.std_error(r) == 0.0
+    Running.add(mut r, 3.0)
+    assert Running.variance(r) == 0.0
+    assert Running.ci95(r) == 0.0
+}
+
+test "error bars: standard error and 95% half-width for 1 and 3" {
+    let r = Running.new()
+    Running.add(mut r, 1.0)
+    Running.add(mut r, 3.0)
+    // Variance 2, so the standard error is sqrt(2 / 2) = 1.
+    assert near(Running.std_error(r), 1.0, 1e-12)
+    assert near(Running.ci95(r), Z95, 1e-12)
+}
+
+test "exponential average starts at the first number and weighs the newest" {
+    let e = Ewma.new(0.5)
+    Ewma.add(mut e, 10.0)
+    assert e.value == 10.0
+    Ewma.add(mut e, 20.0)
+    assert e.value == 15.0
+    Ewma.add(mut e, 20.0)
+    assert e.value == 17.5
+    assert e.seen == 3
+}
+
+test "a coin-flip all-in scores zero whichever way it lands" {
+    let won = Rate.of([Hand { net_bb: 10.0, fair_bb: 0.0 }])
+    let lost = Rate.of([Hand { net_bb: -10.0, fair_bb: 0.0 }])
+    assert near(won.raw_bb100, 1000.0, 1e-9) && near(lost.raw_bb100, -1000.0, 1e-9)
+    assert near(won.bb100, 0.0, 1e-12)
+    assert near(lost.bb100, 0.0, 1e-12)
+}
+
+test "a hand that did not go all in keeps its result" {
+    let r = Rate.of([Hand { net_bb: -3.0, fair_bb: -3.0 }])
+    assert near(r.bb100, -300.0, 1e-9) && r.bb100 == r.raw_bb100
+}
+
+test "win rate in big blinds per 100 hands, with and without all-in luck" {
+    let none: [Hand] = []
+    let empty = Rate.of(none)
+    assert empty.hands == 0
+    assert empty.bb100 == 0.0 && empty.raw_bb100 == 0.0
+
+    // A lucky all-in win: the raw result is +10 bb, but the expected result is zero.
+    let lucky: [Hand] = [Hand { net_bb: 10.0, fair_bb: 0.0 }]
+    let r = Rate.of(lucky)
+    assert r.hands == 1
+    assert near(r.raw_bb100, 1000.0, 1e-9)
+    assert near(r.bb100, 0.0, 1e-9)
+}
+
+test "win rate interval for +1 and -3 per hand" {
+    // The raw results are the same ones doubled, so their interval is twice as wide.
+    let two: [Hand] = [Hand { net_bb: 2.0, fair_bb: 1.0 }, Hand { net_bb: -6.0, fair_bb: -3.0 }]
+    let r = Rate.of(two)
+    // Mean -1 bb per hand, sample variance 8, standard error 2.
+    assert near(r.bb100, -100.0, 1e-9)
+    assert near(r.ci95_bb100, Z95 * 200.0, 1e-6)
+    assert near(r.raw_bb100, -200.0, 1e-9)
+    assert near(r.raw_ci95_bb100, Z95 * 400.0, 1e-6)
+}
+
+test "CUSUM alarms after a sustained upward shift and not before" {
+    let c = Cusum.new(0.0, 0.5, 5.0)
+    for i in 0..10 {
+        Cusum.add(mut c, 1.0)
+    }
+    // Each step adds 0.5, so after ten steps the sum is exactly at the limit.
+    assert c.up == 5.0
+    assert !c.alarm
+    Cusum.add(mut c, 1.0)
+    assert c.alarm
+    Cusum.reset(mut c)
+    assert !c.alarm
+    assert c.up == 0.0
+}
+
+test "CUSUM alarms on a downward shift" {
+    let c = Cusum.new(0.0, 0.5, 5.0)
+    for i in 0..11 {
+        Cusum.add(mut c, -1.0)
+    }
+    assert c.alarm
+}
+
+test "sequential test decides a clear mean and stays undecided for a zero mean" {
+    let s = Sequential.new(0.05, 2.0, 0.0)
+    let high = Running.new()
+    for i in 0..1000 {
+        Running.add(mut high, 1.0)
+    }
+    assert Sequential.verdict(mut s, high) == 1
+
+    let s2 = Sequential.new(0.05, 2.0, 0.0)
+    let flat = Running.new()
+    for i in 0..1000 {
+        Running.add(mut flat, if i % 2 == 0 { 1.0 } else { -1.0 })
+    }
+    assert Sequential.verdict(mut s2, flat) == 0
+    assert s2.looks == 1
+}
+
+test "sequential test has no verdict on no data" {
+    let s = Sequential.new(0.05, 2.0, 0.0)
+    assert Sequential.verdict(mut s, Running.new()) == 0
+}

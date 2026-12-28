@@ -1,0 +1,48 @@
+/// Made-up hands. Alfa is ours.
+namespace svan.sim.truth
+
+/// Alfa opens to 60 and both fold: 30 chips won.
+const HAND: str = r#"{"deal":{"btn":0,"seats":[[0,"Alfa",1000,0],[1,"bravo",990,10],[2,"charlie",980,20]]},"bb":20,"b":"","a":[[0,"r",60],[1,"f",0],[2,"f",0]],"cuts":[],"sd":{},"won":[0],"id":"h1","v":"v1"}"#
+const THOUGHT: str = r#"{"at":1,"v":"v1","hand":"h1","street":0,"think":{"move":"raise 60","win":0.5,"samples":1200,"options":[["fold",0,0],["call",5,2],["raise 60",12,3]]}}"#
+
+test "a decision is held against what it brought from then on" {
+    let all = cases("$HAND\n", "$THOUGHT\nbroken\n", ["alfa"])
+    assert all.len() == 1
+    let c = all[0]
+    assert c.street == 0 && c.did == 3 && c.said == 12.0
+    // Before this decision nothing of ours was in: the whole gain is its doing.
+    assert c.got == 30.0
+    assert c.size == 2.0 && !c.last
+    // Twelve chips against five for the call.
+    assert c.lead == 7.0
+    assert report(all).contains("before the flop, raise: 1 times, said 12.0, came 30.0, gap 18.0")
+}
+
+test "a hand with a turn that has no thought is left out" {
+    assert cases("$HAND\n", "", ["alfa"]).is_empty()
+    assert cases("$HAND\n", "$THOUGHT\n$THOUGHT\n", ["alfa"]).is_empty()
+}
+
+test "a river call is judged by the share of the pot it won" {
+    // Bravo bets 40 into 40 on the river; alfa calls with aces and wins 80 for the 40 put in.
+    let hand = r#"{"deal":{"btn":0,"seats":[[0,"alfa",1000,20],[1,"bravo",1000,10]]},"bb":20,"b":"Kh7d4s2c9d","a":[[1,"c",10],[0,"x",0],[0,"x",0],[1,"x",0],[0,"x",0],[1,"x",0],[0,"x",0],[1,"r",40],[0,"c",40]],"cuts":[2,4,6],"sd":{"0":"AhAs","1":"QcJc"},"won":[0],"id":"h2","v":"v1"}"#
+    let say = r#"{"hand":"h2","think":{"move":"MOVE","win":0.8,"options":[["MOVE",50,1]]}}"#
+    let log = ""
+    for m in ["check", "check", "check", "check", "call"] { log.push("${say.replace("MOVE", m)}\n") }
+    let all = cases("$hand\n", log, ["alfa"])
+    assert all.len() == 5
+    let c = all[4]
+    assert c.last && c.share == 1.0 && c.got == 80.0
+}
+
+test "one odd row is not called clear" {
+    let some: Vec<Case> = []
+    // Forty gaps of mean 10 whose standard error is about 4: 2.5 of them, not enough among many rows.
+    for i in 0u64..40u64 {
+        let gap: f64 = if i % 2 == 0 { 35.0 } else { -15.0 }
+        some.push(Case { street: 1, did: 1, said: 0.0, got: gap, size: 0.0, win: 0.5, last: false, share: 0.0 })
+    }
+    assert !row("flop, check", some).contains("clear")
+    for c in mut some { c.got += 10.0 }
+    assert row("flop, check", some).contains("clear")
+}

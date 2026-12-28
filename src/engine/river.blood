@@ -1,0 +1,114 @@
+/// The river against one opponent, without dice. The board is complete, so every hand they can
+/// hold is weighed by how well it fits what they did, their answers come from the net, and we take
+/// the best of our own answers after that. The result has no luck in it, only the net's mistakes.
+namespace svan.engine
+
+/// Raises we may still make after our first move. More changes nothing that can be measured.
+const DEPTH: u64 = 2
+/// Our sizes in a reply, as kinds of `size_to`.
+const REPLIES: [u64; 2] = [3, 7]
+
+/// The hands the opponent can hold.
+struct Holdings {
+    hero: u64
+    before: i32
+    traits: Vec<[f32; 12]>
+    /// 1 where we win at showdown, 0.5 for a tie, 0 where we lose.
+    beats: Vec<f32>
+}
+
+/// Our chips from here on, times the reach they come with.
+fn Holdings.showdown(s: Holdings, t: svan.poker.Table, reach: [f32]) -> f32 {
+    let foe: u64 = 0
+    while foe == s.hero || !t.live(foe) { foe += 1 }
+    let value: [u32; 6] = [0u32; 6]
+    value[s.hero] = 2
+    value[foe] = 1
+    let win = (t.stack[s.hero] + t.payout(value)[s.hero] - s.before).to_f32()
+    value[foe] = 3
+    let lose = (t.stack[s.hero] + t.payout(value)[s.hero] - s.before).to_f32()
+    let sum: f32 = 0.0
+    for i in 0..reach.len { sum += reach[i] * (lose + (win - lose) * s.beats[i]) }
+    sum
+}
+
+fn total(reach: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for r in reach { sum += r }
+    sum
+}
+
+/// What the rest of the hand brings us, over all hands the opponent gets here with.
+fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], view: [f32; 8], g: Game, reach: [f32], depth: u64) -> f32 {
+    if g.t.won_early() {
+        return total(reach) * (g.t.stack[s.hero] + g.t.payout([0u32; 6])[s.hero] - s.before).to_f32()
+    }
+    let i = g.t.actor
+    if i == g.t.n { return s.showdown(g.t, reach) }
+    if i == s.hero {
+        let best = total(reach) * (g.t.stack[i] - s.before).to_f32()
+        let on = g
+        on.call()
+        best = std.f32.max(best, s.worth(b, looks, push, view, on, reach, depth))
+        if depth == 0 || !g.t.can_raise() { return best }
+        for kind in REPLIES {
+            let up = g
+            up.raise_to(size_to(g.t, kind))
+            best = std.f32.max(best, s.worth(b, looks, push, view, up, reach, depth - 1))
+        }
+        return best
+    }
+    // How every hand answers, one row per action.
+    let n = reach.len
+    let facing = g.t.to_call() > 0
+    let can_raise = g.t.can_raise()
+    let curve = b.curve(g, view, looks[i], push)
+    let went: Vec<f32> = Vec.filled(n * ACTIONS, 0.0f32)
+    for h in 0..n {
+        if reach[h] == 0.0 { continue }
+        let p = choose(curve, s.traits[h], facing, can_raise)
+        for a in 0..ACTIONS { went[a * n + h] = reach[h] * p[a] }
+    }
+    let sum: f32 = 0.0
+    for a in 0..ACTIONS {
+        if a == 0 && !facing || a > 1 && !can_raise { continue }
+        let next = g
+        if a == 0 { next.fold() } else if a == 1 { next.call() } else { next.raise_to(size_to(g.t, a - 2)) }
+        sum += s.worth(b, looks, push, view, next, went[a * n..a * n + n], depth)
+    }
+    sum
+}
+
+/// Fills in what each option of `t` is worth. False if no hand of theirs fits.
+fn Brain.count_river(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
+    let hero = k.g.t.actor
+    let foe: u64 = 0
+    while foe == hero || !k.g.t.live(foe) { foe += 1 }
+    let mine = b.combos.mask[hand]
+    let s = Holdings { hero, before: k.g.t.stack[hero], traits: [], beats: [] }
+    let reach: Vec<f32> = []
+    let own = svan.poker.evaluate(k.seen | mine)
+    let all: f32 = 0.0
+    let won: f32 = 0.0
+    for h in 0..COMBOS {
+        let w = k.weight[foe * COMBOS + h]
+        if w <= 0.0 || b.combos.mask[h] & (mine | k.seen) != 0 { continue }
+        let v = svan.poker.evaluate(k.seen | b.combos.mask[h])
+        let beats: f32 = if own > v { 1.0 } else if own == v { 0.5 } else { 0.0 }
+        s.traits.push(traits(3, k.best[h], k.now[h], b.combos.a[h], b.combos.b[h]))
+        s.beats.push(beats)
+        reach.push(w)
+        all += w
+        won += w * beats
+    }
+    if !(all > 0.0) { return false }
+    for m in 1..t.count {
+        let g = k.g
+        if m == 1 { g.call() } else { g.raise_to(t.to[m]) }
+        t.chips[m] = s.worth(b, k.looks, k.push, k.view, g, reach, DEPTH) / all
+        if t.chips[m] > t.chips[t.best] { t.best = m }
+    }
+    t.win = won / all
+    t.samples = reach.len()
+    true
+}

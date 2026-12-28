@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Checks, tests and builds the commit you are on, and leaves it in /srv/svan/next (or
+# $SVAN_SHELF/next). The updater takes it from there: by itself, or when the owner presses the
+# button on the website. Nothing live is touched here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
+export BLOOD_TOOLCHAIN
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    echo "Commit your changes first: a version is a commit." >&2
+    exit 1
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Blood runs one command per checkout, so each part gets its own and they run side by side.
+part() { # name, command...
+    git clone -q . "$work/$1"
+    (cd "$work/$1" && blood pkg fetch >/dev/null && mkdir -p target && "${@:2}") >"$work/$1.log" 2>&1 ||
+        { echo "$1 failed:"; tail -30 "$work/$1.log"; return 1; }
+}
+part check blood check & a=$!
+part tests blood test --release --guard & b=$!
+part bot blood build --release svan.main -o target/svan & c=$!
+part web blood build --release svan.web.main -o target/svan-web & d=$!
+part update blood build --release svan.update.main -o target/svan-update & e=$!
+bad=0
+for p in $a $b $c $d $e; do wait "$p" || bad=1; done
+[ "$bad" = 0 ] || exit 1
+
+shelf=${SVAN_SHELF:-/srv/svan}
+out=$shelf/next.new
+rm -rf "$out" && mkdir -p "$out"
+cp "$work/bot/target/svan" "$work/web/target/svan-web" "$work/update/target/svan-update" "$out/"
+git archive HEAD models src/web/page | tar -x -C "$out"
+mv "$out/src/web/page" "$out/page" && rm -r "$out/src"
+git log -1 --abbrev=12 --format='%h %s' > "$out/version"
+(cd "$out" && find . -type f ! -name SUMS -print0 | sort -z | xargs -0 sha256sum > SUMS)
+chmod -R a+rX "$out"
+rm -rf "$shelf/next" && mv "$out" "$shelf/next"
+echo "Ready on the website: $(cat "$shelf/next/version")"

@@ -1,0 +1,172 @@
+/// Finds the costliest decisions in played hands:
+/// `blood run --release svan.sim.leaks.main -- <data>/hands-<bot>.jsonl NAME models 1000 <data>/decisions-<bot>.jsonl`.
+/// Every decision `name` made in the last hands of the file is weighed again with more care than
+/// at the table, and what it gave up against the best option is added up by kind of spot. Only
+/// hands where we know the cards count: those in the decisions log, those with our own cards in `h`,
+/// and those shown. Without a decisions log a live file is left with its showdowns, a crooked sample.
+/// What was known of the players starts from `players.book` in the folder of the nets.
+/// The costs are the engine's own estimates. They point at what to look into and prove nothing.
+namespace svan.sim.leaks
+
+@derive(Copy)
+struct Slip {
+    line: u64
+    /// The number of the action in the hand.
+    act: u64
+    street: u64
+    /// 0 fold, 1 passive, 2 raise: what was done, and what looked best.
+    did: u64
+    best: u64
+    facing: bool
+    /// Chips given up, and the standard error of that.
+    cost: f32
+    error: f32
+}
+
+struct Case {
+    record: svan.api.Record
+    hole: Vec<u8>
+    looks: [[f32; 19]; 6]
+    seat: u8
+    /// Its line in the file.
+    line: u64
+}
+
+fn study(b: svan.engine.Brain, h: Case, line: u64) -> Vec<Slip> {
+    let out: Vec<Slip> = []
+    let .Some(r) = svan.engine.Replay.start(h.record.players, h.record.button, h.record.big_blind) else { return out }
+    let k = svan.engine.Track.new(b, r.t, h.looks, 5)
+    let hand = b.combos.of(h.hole[0], h.hole[1])
+    for x in 0..h.record.acts.len() {
+        let a = h.record.acts[x]
+        while k.g.t.street < a.street.to_u64() {
+            if k.g.t.actor != k.g.t.n || h.record.board.len() < k.g.t.street + 3 { return out }
+            k.street(b, h.record.board.view_of()[0..k.g.t.street + 3], 48)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i { return out }
+        let to = k.g.t.street_in[i] + a.added.to_i32()
+        let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
+        if a.seat == h.seat && !a.forced {
+            let e = svan.engine.Effort { boards: 48, samples: 1200, runs: 8, also: if did == 2 { to } else { 0 } }
+            let t = b.think(k, hand, e, line * 64 + x)
+            if t.samples > 0 && (did > 0 || t.facing) {
+                let m = if did == 2 { t.count - 1 } else { did }
+                let best = std.num.min(t.best, 2)
+                let error = std.f32.sqrt(t.spread[m] * t.spread[m] + t.spread[t.best] * t.spread[t.best])
+                out.push(Slip { line, act: x, street: k.g.t.street, did, best, facing: t.facing, cost: t.chips[t.best] - t.chips[m], error })
+            }
+        }
+        k.act(b, did, to)
+    }
+    out
+}
+
+/// Our cards per hand number, from a decisions log.
+pub fn holes(text: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for line in text.lines() {
+        let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+        let .Some(id) = v.get_view("hand") else { continue }
+        let .Some(cards) = v.get_view("hole") else { continue }
+        out.insert(id.as_str() ?? "", cards.as_str() ?? "")
+    }
+    out
+}
+
+/// The last hands of a file in which `name`, in any case, played and we know the cards.
+fn load(data: [u8], who: str, last: u64, old: svan.engine.Book, known: Map<str, str>) -> Vec<Case> {
+    let name = std.text.lower(who)
+    let book = old.clone()
+    let lines: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == '\n' {
+            lines.push((from, i))
+            from = i + 1
+        }
+    }
+    let out: Vec<Case> = []
+    for n in 0..lines.len() {
+        let text = data[lines[n].0..lines[n].1]
+        let parsed = try svan.engine.read_hand(text)
+        if move parsed is .Ok(h) {
+            if n + last >= lines.len() {
+                let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+                let hole: Vec<u8> = []
+                let seat: u8 = 255
+                for i in 0..std.num.min(h.players.len(), 6) {
+                    looks[i] = book.get(h.players[i].name).look()
+                    if std.text.lower(h.players[i].name) == name { seat = h.players[i].seat }
+                }
+                for s in h.shown { if s.seat == seat { hole = s.cards.clone() } }
+                let own = try std.json.Cursor.new(text).field("h")
+                if own is .Ok(f) { hole = svan.poker.parse_cards(f.as_str_raw() ?? b"") ?? [] }
+                let id = std.json.Cursor.new(text).str_or("id", "") ?? ""
+                if known.lookup(id) is .Some(cards) { hole = svan.poker.parse_cards(cards) ?? [] }
+                if seat != 255 && hole.len() == 2 { out.push(Case { record: h.clone(), hole: move hole, looks, seat, line: n }) }
+            }
+            book.learn(h)
+        }
+    }
+    out
+}
+
+/// What `load` and `study` knew at every decision, a line each, for `svan.sim.future`.
+pub fn known_at(b: svan.engine.Brain, data: [u8], who: str, last: u64, known: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let cases = load(data, who, last, svan.engine.Book.new(), known)
+    for i in 0..cases.len() {
+        let c = cases[i]
+        let said: str = "leaks ${c.line} 0"
+        for row in c.looks { for v in row { said.push(" $v") } }
+        out.push(said)
+        for s in study(b, c, i) { out.push("study ${c.line} ${s.act} ${s.street} ${s.best} ${s.cost} ${s.error}") }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let known = if args.len() > 4 { holes(std.sys.Fs.read_text(args[4])?) } else { Map.new<str, str>() }
+    let book = svan.engine.Book.load(std.sys.Fs.read_text("${args[2]}/players.book")?)
+    let cases = load(std.sys.Fs.read(args[0])?, args[1], std.num.parse_u64(args[3]) ?? 1000, book, known)
+    let b = svan.sim.arena.load_brain("${args[2]}/policy.net")?
+    let jobs: Vec<u64> = []
+    for i in 0..cases.len() { jobs.push(i) }
+    let slips: Vec<Slip> = []
+    for v in std.tasks.par_map_dynamic(jobs, 4, { i => study(b, cases[i], i) }) { for s in v { slips.push(s) } }
+    std.sys.Stdio.write_out("${slips.len()} decisions in ${cases.len()} hands with known cards\n")?
+    let streets: [str; 4] = ["before the flop", "flop", "turn", "river"]
+    let names: [str; 3] = ["fold", "check or call", "raise"]
+    let rows: Vec<(f32, str)> = []
+    for street in 0..4u64 { for facing in [false, true] { for did in 0..3u64 { for best in 0..3u64 {
+        let n: u64 = 0
+        let sum: f32 = 0.0
+        let square: f32 = 0.0
+        for s in slips {
+            // Closer than three standard errors is no slip.
+            if s.street != street || s.facing != facing || s.did != did || s.best != best || s.cost < 3.0 * s.error { continue }
+            n += 1
+            sum += s.cost
+            square += s.error * s.error
+        }
+        if n > 0 {
+            let where_: str = if facing { "facing a bet" } else { "nothing to call" }
+            rows.push((sum, "${streets[street]}, $where_: did ${names[did]}, best ${names[best]}: $n times, ${sum.to_i64()} ± ${std.f32.sqrt(square).to_i64()} chips"))
+        }
+    } } } }
+    rows.sort_by { x, y => (y.0 * 10.0).to_i64().cmp((x.0 * 10.0).to_i64()) }
+    for i in 0..std.num.min(rows.len(), 15) { std.sys.Stdio.write_out("  ${rows[i].1}\n")? }
+    slips.sort_by { x, y => (y.cost * 10.0).to_i64().cmp((x.cost * 10.0).to_i64()) }
+    std.sys.Stdio.write_out("the costliest hands:\n")?
+    for i in 0..std.num.min(slips.len(), 10) {
+        let s = slips[i]
+        let c = cases[s.line]
+        std.sys.Stdio.write_out("  ${svan.poker.cards_text(c.hole.view_of())} on ${svan.poker.cards_text(c.record.board.view_of())}, ${streets[s.street]}: did ${names[s.did]}, best ${names[s.best]}, ${s.cost.to_i64()} ± ${s.error.to_i64()} chips\n")?
+    }
+}

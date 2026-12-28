@@ -1,0 +1,6 @@
+namespace svan.web
+
+test "told due after slow ms" {
+    let t = Told {}
+    assert t.due(1000)
+}

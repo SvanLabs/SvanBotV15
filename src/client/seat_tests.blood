@@ -1,0 +1,48 @@
+namespace svan.client
+
+test "held false when out" {
+    let s = Seat {}
+    assert !s.held(0)
+}
+
+test "a quiet table is asked once, then left" {
+    let s = Seat {}
+    s.joined("t1", 1_000)
+    assert s.wake(1_000 + QUIET_MS - 1).is_empty()
+    let first = s.wake(1_000 + QUIET_MS)
+    assert first.len() == 1 && first[0] is .Resync { .. } && s.state == SeatState.Seated
+    let second = s.wake(1_000 + QUIET_MS + PROBE_MS)
+    assert second.len() == 1 && second[0] is .Leave && s.state == SeatState.Out
+}
+
+test "after coming back, a table that does not answer is left without a second question" {
+    let s = Seat {}
+    s.joined("t1", 1_000)
+    s.seen("t1", 7, 1_000)
+    let back = s.connected(5_000)
+    assert back.len() == 1 && back[0] is .Resync { .. }
+    let next = s.wake(s.due)
+    assert next.len() == 1 && next[0] is .Leave
+}
+
+test "a refusal after the first join waits three seconds, later ones longer" {
+    let s = Seat {}
+    assert s.connected(0).len() == 1
+    assert s.refused("not_at_table", "", 0).is_empty() && s.due == 3_000
+    assert s.wake(3_000).len() == 1
+    assert s.refused("not_at_table", "", 3_000).is_empty() && s.due == 3_000 + 20_000
+}
+
+test "seated at a table the venue doesn't name: give that seat up, then join again" {
+    let s = Seat {}
+    s.refused("already_seated", "", 1_000)
+    let left = false
+    let joined = false
+    for _ in 0..4 {
+        for a in s.wake(s.due) {
+            if a is .Leave { left = true }
+            if a is .Join { joined = left }
+        }
+    }
+    assert left && joined
+}

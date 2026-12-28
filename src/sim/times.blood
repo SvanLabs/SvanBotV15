@@ -1,0 +1,72 @@
+/// How long decisions took, per street, from a decisions log:
+/// `blood run --release svan.sim.times.main -- <data>/decisions-<bot>.jsonl`.
+namespace svan.sim.times
+
+pub struct Times {
+    /// Milliseconds per decision, one list per street.
+    pub streets: [Vec<u64>; 4],
+    /// Lines that are not a decision, such as one cut short by a crash.
+    pub bad: u64,
+}
+
+/// The street and time of one line of the log.
+priv fn decision(line: str) -> Option<(u64, u64)> {
+    let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return .None }
+    let street = v.get_view("street")?.as_u64()?
+    let ms = v.get_view("ms")?.as_u64()?
+    if street > 3 { return .None }
+    .Some((street, ms))
+}
+
+pub fn read(text: str) -> Times {
+    let streets: [Vec<u64>; 4] = [[], [], [], []]
+    let bad: u64 = 0
+    for line in text.lines() {
+        // Turns played without thinking have no time.
+        if line.trim().is_empty() || line.contains("\"safe\":") { continue }
+        if decision(line.clone()) is .Some(d) { streets[d.0].push(d.1) } else { bad += 1 }
+    }
+    Times { streets, bad }
+}
+
+/// The smallest time that at least `p` of every hundred decisions stayed within.
+priv fn percentile(sorted: Vec<u64>, p: u64) -> u64 {
+    sorted[(sorted.len() * p + 99) / 100 - 1]
+}
+
+pub fn row(name: str, ms: Vec<u64>) -> str {
+    if ms.is_empty() { return "$name: none" }
+    let sorted = ms.clone()
+    sorted.sort()
+    let n = sorted.len()
+    "$name: $n decisions, median ${percentile(sorted, 50)} ms, 95th ${percentile(sorted, 95)} ms, 99th ${percentile(sorted, 99)} ms, longest ${sorted[n - 1]} ms"
+}
+
+pub fn report(t: Times) -> str {
+    let names: [str; 4] = ["before the flop", "flop", "turn", "river"]
+    let all: Vec<u64> = []
+    let out = ""
+    for street in 0u64..4u64 {
+        for ms in t.streets[street] { all.push(ms) }
+        out.push("${row(names[street], t.streets[street])}\n")
+    }
+    out.push("${row("all", all)}\n")
+    if t.bad > 0 { out.push("${t.bad} lines could not be read\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: svan.sim.times.main -- <decisions log>")
+        return 2
+    }
+    let text = try { std.sys.Fs.read_text(args[0])? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot read ${args[0]}")
+            return 1
+        },
+    }
+    try { std.sys.Stdio.write_out(report(read(text)))? } catch { _ => return 1 }
+    0
+}

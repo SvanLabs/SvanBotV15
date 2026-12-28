@@ -1,0 +1,310 @@
+/// How a bot does, from its own logs: what it won, the same without the luck of all-ins, and turns
+/// it played without thinking. `NAME` is what the bot is called in the hands, in any case:
+/// `blood run --release svan.sim.results.main -- <data>/hands-<bot>.jsonl <data>/decisions-<bot>.jsonl NAME [NAME...]`.
+namespace svan.sim.results
+
+/// Boards tried when more than two cards are missing.
+const TRIES: u64 = 2000
+/// Every hand starts from the same seed, so its result doesn't depend on the hands before it.
+const SEED: u64 = 20261227
+
+/// One hand as our bot saw it end.
+pub struct Played {
+    /// Chips won or lost, and the average over the boards that could have come after an all-in.
+    pub net: i64
+    pub fair: f64
+    pub allin: bool
+    pub big_blind: i64
+    /// The venue's hand number and our version. Empty in older hands.
+    pub id: str
+    pub version: str
+    /// Our actions that the venue didn't take for us.
+    pub turns: u64
+    /// An all-in was logged without its chips and filled in here.
+    pub mended: bool
+}
+
+pub struct Log {
+    pub hands: Vec<Played>
+    /// Lines that are no complete hand or don't replay by the rules.
+    pub bad: u64 = 0
+    /// Hands without our bot.
+    pub absent: u64 = 0
+}
+
+/// Turns the decisions log knows nothing about.
+@derive(Copy, Eq, Show)
+pub struct Thoughtless {
+    pub hands: u64 = 0
+    pub turns: u64 = 0
+    /// How many of the hands were the first one logged with their version.
+    pub first: u64 = 0
+}
+
+/// Every set of `missing` cards that can still come, or `TRIES` random ones above two cards.
+pub fn runouts(known: u64, missing: u64) -> Vec<u64> {
+    let deck: Vec<u64> = []
+    for c in 0u8..52u8 {
+        let b = svan.poker.card_bit(c)
+        if known & b == 0 { deck.push(b) }
+    }
+    if missing == 0 { return [0u64] }
+    if missing == 1 { return deck }
+    if missing == 2 { return pairs(deck) }
+    let rng = svan.poker.Rng.new(SEED)
+    let out: Vec<u64> = []
+    for _ in 0..TRIES { out.push(draw(mut rng, deck, missing)) }
+    out
+}
+
+priv fn pairs(deck: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..deck.len() { for j in 0..i { out.push(deck[i] | deck[j]) } }
+    out
+}
+
+priv fn draw(mut rng: svan.poker.Rng, deck: Vec<u64>, n: u64) -> u64 {
+    let m: u64 = 0
+    while m.popcount() < n { m |= deck[rng.below(deck.len())] }
+    m
+}
+
+/// What player `me` gets back on this board.
+priv fn paid(t: svan.poker.Table, holes: [u64; 6], board: u64, me: u64) -> i64 {
+    let value: [u32; 6] = [0u32; 6]
+    for i in 0..t.n { if t.live(i) { value[i] = svan.poker.evaluate(holes[i] | board) } }
+    t.payout(value)[me].to_i64()
+}
+
+/// What `me` gets back on average when the rest of the board is dealt again.
+priv fn average(t: svan.poker.Table, holes: [u64; 6], board: u64, me: u64) -> f64 {
+    let known = board
+    for h in holes { known |= h }
+    let boards = runouts(known, 5 - board.popcount())
+    let sum: i64 = 0
+    for b in boards { sum += paid(t, holes, board | b, me) }
+    sum.to_f64() / boards.len().to_f64()
+}
+
+/// The shown cards per player, 0 for a player who showed none.
+priv fn holes_of(h: svan.api.Record, r: svan.engine.Replay) -> [u64; 6] {
+    let holes: [u64; 6] = [0u64; 6]
+    for s in h.shown {
+        let i = if s.seat < 16 { r.at[s.seat.to_u64()].to_u64() } else { 9 }
+        if i < 6 { holes[i] = svan.poker.set_of(s.cards) }
+    }
+    holes
+}
+
+priv fn all_shown(t: svan.poker.Table, holes: [u64; 6]) -> bool {
+    for i in 0..t.n { if t.live(i) && holes[i] == 0 { return false } }
+    true
+}
+
+/// Older logs wrote an all-in as a call of 0 chips. A real call moves chips and a check has its own
+/// letter, so it was the whole stack.
+priv fn lost_chips(a: svan.api.Act) -> bool {
+    a.added == 0 && (a.kind is .Call || a.kind is .Raise)
+}
+
+priv fn with_chips(r: svan.engine.Replay, a: svan.api.Act) -> svan.api.Act {
+    let out = a.clone()
+    if !lost_chips(a) || a.seat > 15 { return out }
+    let i = r.at[a.seat.to_u64()].to_u64()
+    if i < 6 { out.added = r.t.stack[i].to_i64() }
+    out
+}
+
+/// Replays the hand to its last action. `None` if it breaks the rules or stops halfway.
+priv fn replay(h: svan.api.Record) -> Option<svan.engine.Replay> {
+    let r = svan.engine.Replay.start(h.players, h.button, h.big_blind)?
+    for a in h.acts { if !r.act(with_chips(r, a)) { return .None } }
+    if r.t.actor != r.t.n { return .None }
+    .Some(r)
+}
+
+/// Chips player `me` got back, the average of that, and whether it was an all-in with cards to come.
+/// `None` when the hand went to a showdown we can't judge.
+priv fn settle(h: svan.api.Record, t: svan.poker.Table, holes: [u64; 6], me: u64) -> Option<(i64, f64, bool)> {
+    // Folding first is final: what the others do to each other is not our luck.
+    if t.won_early() || !t.live(me) {
+        let got = if t.live(me) { t.pot.to_i64() } else { 0 }
+        return .Some((got, got.to_f64(), false))
+    }
+    if h.board.len() != 5 || !all_shown(t, holes) { return .None }
+    let got = paid(t, holes, svan.poker.set_of(h.board), me)
+    if t.street == 3 { return .Some((got, got.to_f64(), false)) }
+    // Betting ended before the river with chips left on both sides: the log is cut short.
+    if t.active_count() > 1 { return .None }
+    let seen: [u64; 3] = [0, 3, 4]
+    let board = svan.poker.set_of(h.board[0..seen[t.street]])
+    .Some((got, average(t, holes, board, me), true))
+}
+
+/// Our player number in the hand.
+priv fn find(h: svan.api.Record, names: Vec<str>) -> Option<u64> {
+    for i in 0..h.players.len() {
+        if names.contains(std.text.lower(h.players[i].name)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn judge(h: svan.api.Record, me: u64, id: str, version: str) -> Option<Played> {
+    let r = replay(h)?
+    let got = settle(h, r.t, holes_of(h, r), me)?
+    let turns: u64 = 0
+    let mended = false
+    for a in h.acts {
+        if a.seat == h.players[me].seat && !a.forced { turns += 1 }
+        if lost_chips(a) { mended = true }
+    }
+    let put = r.t.total_in[me].to_i64()
+    .Some(Played {
+        net: got.0 - put, fair: got.1 - put.to_f64(), allin: got.2, big_blind: h.big_blind,
+        id: id.clone(), version: version.clone(), turns, mended,
+    })
+}
+
+/// Reads a hands log. `names` are in lower case.
+pub fn read(text: str, names: Vec<str>) -> Log {
+    let log = Log { hands: [] }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let parsed = try svan.engine.read_hand(line)
+        let .Ok(h) = parsed else {
+            log.bad += 1
+            continue
+        }
+        let .Some(me) = find(h, names) else {
+            log.absent += 1
+            continue
+        }
+        let c = std.json.Cursor.new(line)
+        let id = c.str_or("id", "") ?? ""
+        let version = c.str_or("v", "") ?? ""
+        if judge(h, me, id, version) is .Some(p) { log.hands.push(p) } else { log.bad += 1 }
+    }
+    log
+}
+
+/// Decisions per hand number. A line without a thought is no decision.
+pub fn thoughts(text: str) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    for line in text.lines() {
+        let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+        let .Some(id) = v.get_view("hand") else { continue }
+        let .Some(think) = v.get_view("think") else { continue }
+        if think.get_view("move") is .None { continue }
+        let key = id.as_str() ?? ""
+        out.insert(key.clone(), (out.lookup(key) ?? 0) + 1)
+    }
+    out
+}
+
+/// Why turns were played without thinking, as the bot itself logged it, and how often.
+pub fn excuses(text: str) -> str {
+    let why: Vec<str> = []
+    let count: Vec<u64> = []
+    for line in text.lines() {
+        let reason = std.json.Cursor.new(line).str_or("safe", "") ?? ""
+        if reason.is_empty() { continue }
+        let found = false
+        for i in 0..why.len() {
+            if why[i] == reason {
+                count[i] += 1
+                found = true
+            }
+        }
+        if !found {
+            why.push(reason)
+            count.push(1)
+        }
+    }
+    let out = ""
+    for i in 0..why.len() { out.push("played safe, ${why[i]}: ${count[i]} times\n") }
+    out
+}
+
+pub fn thoughtless(hands: Vec<Played>, thought: Map<str, u64>) -> Thoughtless {
+    let out = Thoughtless {}
+    let versions = Set.new<str>()
+    for h in hands {
+        let first = !versions.contains(h.version)
+        versions.insert(h.version.clone())
+        if h.id.is_empty() { continue }
+        let known = thought.lookup(h.id) ?? 0
+        if known >= h.turns { continue }
+        out.hands += 1
+        out.turns += h.turns - known
+        if first { out.first += 1 }
+    }
+    out
+}
+
+/// One decimal.
+pub fn tenths(x: f64) -> str {
+    let t = (x.abs() * 10.0 + 0.5).to_i64()
+    let sign = if x < 0.0 && t > 0 { "-" } else { "" }
+    "$sign${t / 10}.${t % 10}"
+}
+
+pub fn row(name: str, hands: Vec<Played>, version: Option<str>) -> str {
+    let scored: Vec<svan.stats.Hand> = []
+    let chips: i64 = 0
+    let fair: f64 = 0.0
+    let allins: u64 = 0
+    for h in hands {
+        if version is .Some(v) { if h.version != v { continue } }
+        let bb = h.big_blind.to_f64()
+        scored.push(svan.stats.Hand { net_bb: h.net.to_f64() / bb, fair_bb: h.fair / bb })
+        chips += h.net
+        fair += h.fair
+        if h.allin { allins += 1 }
+    }
+    let r = svan.stats.Rate.of(scored)
+    "$name: ${r.hands} hands, $chips chips, ${tenths(r.raw_bb100)} ± ${tenths(r.raw_ci95_bb100)} bb/100; without the luck of $allins all-ins ${tenths(fair)} chips, ${tenths(r.bb100)} ± ${tenths(r.ci95_bb100)} bb/100"
+}
+
+pub fn report(log: Log, thought: Map<str, u64>) -> str {
+    let out = "${row("all", log.hands, .None)}\n"
+    let versions: Vec<str> = []
+    let numbered: u64 = 0
+    let mended: u64 = 0
+    for h in log.hands {
+        if !versions.contains(h.version) { versions.push(h.version.clone()) }
+        if !h.id.is_empty() { numbered += 1 }
+        if h.mended { mended += 1 }
+    }
+    for v in versions {
+        let name = if v.is_empty() { "before versions were logged" } else { "version $v" }
+        out.push("${row(name, log.hands, .Some(v.clone()))}\n")
+    }
+    let t = thoughtless(log.hands, thought)
+    out.push("turns without thought: ${t.turns} in ${t.hands} of $numbered hands with a number, ${t.first} of them the first with their version\n")
+    if mended > 0 { out.push("$mended hands had an all-in logged as 0 chips, counted as the whole stack\n") }
+    if log.absent > 0 { out.push("${log.absent} hands without the bot\n") }
+    if log.bad > 0 { out.push("${log.bad} lines could not be read or replayed\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: svan.sim.results.main -- <hands log> <decisions log> <name> [<name>...]")
+        return 2
+    }
+    let texts: Vec<str> = []
+    for i in 0u64..2u64 {
+        let text = try { std.sys.Fs.read_text(args[i])? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("cannot read ${args[i]}")
+                return 1
+            },
+        }
+        texts.push(text)
+    }
+    let names: Vec<str> = []
+    for i in 2..args.len() { names.push(std.text.lower(args[i])) }
+    try { std.sys.Stdio.write_out("${report(read(texts[0], names), thoughts(texts[1]))}${excuses(texts[1])}")? } catch { _ => return 1 }
+    0
+}

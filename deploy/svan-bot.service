@@ -1,0 +1,33 @@
+# Runs as the user `bots`: whatever version ~bots/svanbot-v15/current points to. See docs/running.md.
+[Unit]
+Description=SvanBot V15 bots on OpenPoker
+Wants=network-online.target
+After=network-online.target
+# The updater replaces a version by stopping it: starting again is never to be given up on.
+StartLimitIntervalSec=0
+
+[Service]
+User=bots
+# On stop the bots save what they know about players first.
+TimeoutStopSec=60
+ExecStart=/bin/sh -c 'cd ~/svanbot-v15/current && SVAN_KEYS=$HOME/svanbot-v15/secrets/keys SVAN_DATA=$HOME/svanbot-v15/data exec ./svan'
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+# A leak or a runaway loop ends this program and systemd starts it again, before it can take the
+# computer with it. It uses about 80 MB.
+MemoryMax=2G
+TasksMax=256
+LimitCORE=0
+# It never needs to change the system, only its own folder.
+ProtectSystem=full
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

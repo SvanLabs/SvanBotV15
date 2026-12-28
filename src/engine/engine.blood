@@ -1,0 +1,198 @@
+/// The engine's front door.
+namespace svan.engine
+
+/// Everything the engine remembers between hands.
+pub struct Engine {
+    priv brain: Brain
+    priv book: Book
+    priv hands: u64
+    priv turns: u64
+    priv last: Option<Thought>
+    /// No new round of thinking starts after this long. The venue gives 45 seconds.
+    pub patience_ms: u64
+    /// Work per round of `decide`. Less of it is for measuring many hands; the live client always takes `ROUND`.
+    pub round: Effort
+}
+
+/// One option as it was weighed, for people to look at.
+@derive(Eq, Show)
+pub struct Weighed {
+    /// "fold", "check", "call" or "raise 240".
+    pub label: str
+    /// Chips it wins or loses on average from here on. Folding is 0.
+    pub chips: f32
+    /// Standard error of `chips`.
+    pub error: f32
+    pub chosen: bool
+}
+
+/// Work per round, and the most rounds for one decision.
+const ROUND: Effort = Effort { boards: 48, samples: 1200, runs: 8 }
+const ROUNDS: u64 = 10
+/// The most rounds when several cores think along. 80 won 31 chips a table more over 3,000 tables
+/// (95% interval 3 to 59), but -1 (-21 to 20) over 6,000 fresh ones: more thinking does not pay yet.
+const WIDE_ROUNDS: u64 = 10
+
+pub fn Engine.new() -> Engine {
+    let net = Policy.load(FIELD_POLICY) ?? Policy.new(0)
+    let own = Policy.load(OWN_POLICY)
+    Engine {
+        brain: Brain { policy: move net, own: move own, combos: Combos.new() },
+        book: Book.new(), hands: 0, turns: 0, last: .None, patience_ms: 1500, round: ROUND,
+    }
+}
+
+/// Whether this build can play: both nets are whole, and a plain spot is thought through to a
+/// sensible answer. The updater asks before it lets a version near a table.
+pub fn self_test() -> bool {
+    if Policy.load(FIELD_POLICY).is_none() || Policy.load(OWN_POLICY).is_none() { return false }
+    let players: Vec<svan.api.Player> = [
+        svan.api.Player { seat: 0, name: "a", stack: 2000, post: 10 },
+        svan.api.Player { seat: 1, name: "b", stack: 2000, post: 20 },
+        svan.api.Player { seat: 2, name: "c", stack: 2000, post: 0 },
+    ]
+    let raise = svan.api.Act { seat: 2, street: 0, kind: .Raise, added: 60, forced: false }
+    // Two aces against a raise: anything but a fold.
+    let spot = svan.api.Spot {
+        hero: 0, button: 2, big_blind: 20, players, hole: svan.poker.parse_cards("AsAh") ?? [],
+        board: [], acts: [raise], call: 50, min_raise_to: 100, max_raise_to: 2000,
+    }
+    let e = Engine.new()
+    let move_ = e.decide(spot)
+    e.samples() > 0 && move_ != .Fold
+}
+
+/// What we know about players, as text to keep between runs.
+pub fn Engine.save(e: Engine) -> str { e.book.save() }
+
+/// Takes over what `save` gave.
+pub fn Engine.load(mut e: Engine, text: str) { e.book = Book.load(text) }
+
+/// Adds what another book knows better: last season's, or that of a bot that rests.
+pub fn Engine.fill(mut e: Engine, text: str) { e.book.fill(Book.load(text)) }
+
+/// Hands and players known.
+pub fn Engine.known(e: Engine) -> (u64, u64) { (e.hands, e.book.len()) }
+
+/// Our chance to win at showdown in the last decision, if it was thought through.
+pub fn Engine.win(e: Engine) -> Option<f32> {
+    if e.last is .Some(t) { .Some(t.win) } else { .None }
+}
+
+/// How the options of the last decision compared. Empty if it wasn't thought through.
+pub fn Engine.options(e: Engine) -> Vec<Weighed> {
+    let out: Vec<Weighed> = []
+    if e.last is .Some(t) {
+        for m in 0..t.count {
+            if m == 0 && !t.facing { continue }
+            let label: str = if m == 0 { "fold" } else if m > 1 { "raise ${t.to[m]}" } else if t.facing { "call" } else { "check" }
+            out.push(Weighed { label, chips: t.chips[m], error: t.spread[m], chosen: m == t.best })
+        }
+    }
+    out
+}
+
+/// Imagined hands behind the last decision.
+pub fn Engine.samples(e: Engine) -> u64 {
+    if e.last is .Some(t) { t.samples } else { 0 }
+}
+
+/// The hand so far as a `Track`. `None` if it can't have gone that way.
+fn Engine.follow(e: Engine, spot: svan.api.Spot) -> Option<Track> {
+    // One or two cards are no board. The client never lets them through; here they would stop all bots.
+    if spot.board.len() == 1 || spot.board.len() == 2 { return .None }
+    let .Some(r) = Replay.start(spot.players, spot.button, spot.big_blind) else { return .None }
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    for i in 0..spot.players.len() { looks[i] = e.book.get(spot.players[i].name).look() }
+    let k = Track.new(e.brain, r.t, looks, 1)
+    if e.brain.personal {
+        let leans: Vec<Lean> = []
+        for p in spot.players { leans.push(e.book.lean(p.name)) }
+        k.know(leans)
+    }
+    for x in 0..spot.acts.len() + 1 {
+        let street = if x < spot.acts.len() { spot.acts[x].street.to_u64() } else if spot.board.len() == 0 { 0 } else { spot.board.len() - 2 }
+        if street > 3 || (street > 0 && spot.board.len() < street + 2) { return .None }
+        while k.g.t.street < street {
+            if k.g.t.actor != k.g.t.n || k.g.t.won_early() { return .None }
+            k.street(e.brain, spot.board.view_of()[0..k.g.t.street + 3], 48)
+        }
+        if x == spot.acts.len() { break }
+        let a = spot.acts[x]
+        if a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != k.g.t.actor || k.g.t.street != street { return .None }
+        let to = k.g.t.street_in[k.g.t.actor] + a.added.to_i32()
+        let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
+        k.act(e.brain, did, to)
+    }
+    if spot.hero > 15 || r.at[spot.hero.to_u64()].to_u64() != k.g.t.actor || k.g.t.actor >= k.g.t.n { return .None }
+    .Some(k)
+}
+
+/// What `decide` works from: the hand so far and our cards. `None` when it makes no sense.
+fn Engine.read(mut e: Engine, spot: svan.api.Spot) -> Option<(Track, u64)> {
+    e.last = .None
+    e.turns += 1
+    if spot.hole.len() != 2 || spot.hole[0] > 51 || spot.hole[1] > 51 || spot.hole[0] == spot.hole[1] { return .None }
+    let .Some(k) = e.follow(spot) else { return .None }
+    .Some((move k, e.brain.combos.of(spot.hole[0], spot.hole[1])))
+}
+
+/// Notes the thought and makes it a move the venue offers.
+fn Engine.settle(mut e: Engine, spot: svan.api.Spot, t: Thought) -> svan.api.Move {
+    if t.samples == 0 { return safe(spot) }
+    e.last = .Some(t)
+    if t.best == 0 { return safe(spot) }
+    if t.best == 1 || spot.max_raise_to <= 0 { return if spot.call <= 0 { .Check } else { .Call } }
+    .RaiseTo(std.num.min(std.num.max(t.to[t.best].to_i64(), spot.min_raise_to), spot.max_raise_to))
+}
+
+fn safe(spot: svan.api.Spot) -> svan.api.Move { if spot.call <= 0 { .Check } else { .Fold } }
+
+/// Chooses our action. Always returns something the venue offers.
+pub fn Engine.decide(mut e: Engine, spot: svan.api.Spot) -> svan.api.Move {
+    let .Some((k, hand)) = e.read(spot) else { return safe(spot) }
+    let began = std.perf.now_ns()
+    let t = e.brain.think(k, hand, e.round, e.turns * 64)
+    for round in 1..ROUNDS {
+        if t.samples == 0 || t.sure() || std.perf.now_ns() - began > e.patience_ms * 1_000_000 { break }
+        t.add(e.brain.think(k, hand, e.round, e.turns * 64 + round))
+    }
+    e.settle(spot, t)
+}
+
+/// `decide` with up to `workers` rounds at the same time, and more of them. Rounds are joined in
+/// order and those after a sure answer are dropped, so the number of workers changes the answer
+/// only when patience runs out. For the live client; the simulator fills the cores with tables.
+pub fn Engine.decide_wide(mut e: Engine, spot: svan.api.Spot, workers: u64) -> svan.api.Move needs { std.tasks.Tasks } {
+    let .Some((k, hand)) = e.read(spot) else { return safe(spot) }
+    let began = std.perf.now_ns()
+    // Far from the seeds of `decide`, and from those of the turn before.
+    let seed = (1u64 << 40) + e.turns * 1024
+    let width = std.num.max(workers, 1)
+    let t = e.brain.think(k, hand, ROUND, seed)
+    let round: u64 = 1
+    while round < WIDE_ROUNDS && t.samples > 0 && !t.sure() && std.perf.now_ns() - began <= e.patience_ms * 1_000_000 {
+        let count = std.num.min(width, WIDE_ROUNDS - round)
+        for o in e.brain.think_wide(k, hand, seed + round, count) {
+            t.add(o)
+            if t.sure() { break }
+        }
+        round += count
+    }
+    e.settle(spot, t)
+}
+
+/// `count` rounds at the same time, in the order of their seeds.
+fn Brain.think_wide(b: Brain, k: Track, hand: u64, seed: u64, count: u64) -> Vec<Thought> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded(count, count, { i => b.think(k, hand, ROUND, seed + i) })
+}
+
+/// Leaves out bets after the flop for more than `reach` big blinds and four pots. For measuring; 0 is no limit.
+pub fn Engine.limit(mut e: Engine, reach: i32) { e.brain.reach = reach }
+
+/// Learns from a finished hand.
+pub fn Engine.learn(mut e: Engine, hand: svan.api.Record) {
+    e.hands += 1
+    if e.brain.personal { e.brain.meet_all(mut e.book, hand) }
+    e.book.learn(hand)
+}

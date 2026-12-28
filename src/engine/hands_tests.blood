@@ -1,0 +1,11 @@
+namespace svan.engine
+
+const LINE: str = r#"{"a":[[3,"r",52],[4,"f",0],[5,"c",52],[0,"f",0],[1,"r",250],[2,"f",0],[3,"c",208],[5,"c",208],[1,"x",0],[3,"r",576],[5,"f",0],[1,"c",576],[1,"x",0],[3,"x",0],[1,"r",543],[3,"c",543]],"b":"Td2s6d3hAs","bb":20,"cuts":[8,12,14],"deal":{"btn":0,"seats":[[0,"a",473747,0],[1,"b",10848,10],[2,"c",2466,20],[3,"d",1379,0],[4,"e",1015,0],[5,"us",9054,0]]},"pot":3038,"sd":{"1":"KhAc","3":"TcKs"},"won":[1]}"#
+
+test "a real hand replays to the pot the venue reported" {
+    let h = read_hand(LINE)?
+    assert h.players.len() == 6 && h.board.len() == 5 && h.acts.len() == 16 && h.shown.len() == 2
+    let .Some(r) = Replay.start(h.players, h.button, h.big_blind) else { fail std.NotFound {} }
+    for a in h.acts { assert r.act(a) }
+    assert r.t.pot == 3038 && r.t.street == 3 && r.t.actor == r.t.n
+}

@@ -1,0 +1,97 @@
+/// The other half of `tools/referee.py`, which knows the rules of poker from the rule book and shares
+/// no code with us. This side only says what our code does; the judging is done over there.
+///
+///   svan.sim.referee.main value FILE        the value of every set of cards in the file, one a line
+///   svan.sim.referee.main play SEED HANDS   random hands: every turn as our rules see it, and who is paid
+namespace svan.sim.referee
+
+fn value(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let out: str = ""
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        let .Some(cards) = svan.poker.parse_cards(std.bytes.of_str(line).view_of()) else { continue }
+        out.push("${svan.poker.evaluate(svan.poker.set_of(cards))}\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn row(xs: [i32; 6], n: u64) -> str {
+    let out: str = ""
+    for i in 0..n { out.push(" ${xs[i]}") }
+    out
+}
+
+/// Short stacks, equal stacks and odd bets are where side pots and minimum raises go wrong.
+fn stack(mut r: svan.poker.Rng) -> i32 {
+    let kind = r.below(4)
+    1 + (if kind == 0 { r.below(45) } else if kind == 1 { 199 } else if kind == 2 { r.below(600) } else { r.below(5000) }).to_i32()
+}
+
+fn hand(mut r: svan.poker.Rng) -> str {
+    let n = 2 + r.below(5)
+    let stacks: [i32; 6] = [0i32; 6]
+    let posts: [i32; 6] = [0i32; 6]
+    for i in 0..n { stacks[i] = stack(mut r) }
+    let button = r.below(n)
+    let small = if n == 2 { button } else { (button + 1) % n }
+    posts[small] = 10
+    posts[(small + 1) % n] = 20
+    let t = svan.poker.Table.deal(stacks[0..n], posts[0..n], button, 20)
+    let out: str = "H $n $button${row(stacks, n)}\n"
+    // How wild this hand is: some are nothing but raises and short all-ins.
+    let wild = r.below(6)
+    let turns: u64 = 0
+    while !t.won_early() && turns < 400 {
+        if t.actor == t.n {
+            if t.street == 3 { break }
+            t.next_street()
+            out.push("S\n")
+            continue
+        }
+        turns += 1
+        let can: u64 = if t.can_raise() { 1 } else { 0 }
+        out.push("T ${t.actor} ${t.to_call()} $can ${t.min_to()} ${t.max_to()} ${t.pot}")
+        let x = r.below(10)
+        if x == 0 && t.to_call() > 0 {
+            t.fold()
+            out.push(" f 0\n")
+        } else if x < 8 - wild || !t.can_raise() {
+            t.call()
+            out.push(" c 0\n")
+        } else {
+            let who = t.actor
+            let to = if x == 9 { t.max_to() } else { t.min_to() + r.below(150).to_i32() }
+            t.raise_to(to)
+            out.push(" r ${t.street_in[who]}\n")
+        }
+    }
+    // Low cards on purpose now and then: more ties, more split side pots.
+    let ranks: u64 = if r.below(2) == 0 { 13 } else { 5 }
+    let used: u64 = 0
+    let cards: Vec<u8> = []
+    while cards.len() < 5 + 2 * n {
+        let c = (r.below(ranks) * 4 + r.below(4)).to_u8()
+        if used & svan.poker.card_bit(c) == 0 {
+            used |= svan.poker.card_bit(c)
+            cards.push(c)
+        }
+    }
+    let board = cards.view_of()[0..5]
+    let made: [u32; 6] = [0u32; 6]
+    out.push("P ${svan.poker.cards_text(board)}")
+    for i in 0..n {
+        let two = cards.view_of()[5 + 2 * i..7 + 2 * i]
+        made[i] = svan.poker.evaluate(svan.poker.set_of(board) | svan.poker.set_of(two))
+        out.push(" ${svan.poker.cards_text(two)}")
+    }
+    out.push("${row(t.payout(made), n)}${row(t.stack, n)}\n")
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "value" { return value(args[1])? }
+    if args.len() != 3 || args[0] != "play" { return std.sys.Stdio.write_out("value FILE, or play SEED HANDS\n")? }
+    let r = svan.poker.Rng.new(args[1].parse_u64() ?? 0)
+    let hands = args[2].parse_u64() ?? 0
+    for _ in 0..hands { std.sys.Stdio.write_out(hand(mut r))? }
+}

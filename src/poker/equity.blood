@@ -1,0 +1,262 @@
+/// Hand equity: our share of the pot against one or more opponent ranges, on any board.
+///
+/// A hand or range is one weight per two-card hand: 1326 weights, numbered as `Pairs` (the same
+/// numbering as `svan.engine.Combos`). Cards are bytes 0..51 as in `svan.api`, and a set of cards
+/// is a `u64` mask from `card_bit`. Every hand is scored with `evaluate`.
+///
+/// Exact for one opponent when at most one card is still to come (the turn or the river).
+/// Everything else is a Monte Carlo estimate with a fixed seed, so the same spot gives the same
+/// answer every time. Weights on hands that clash with our cards or the board are dropped.
+namespace svan.poker
+
+pub const HANDS: u64 = 1326
+
+/// Every two-card hand. `a[i] < b[i]` are its cards and `mask[i]` its set.
+pub struct Pairs {
+    pub a: Vec<u8>
+    pub b: Vec<u8>
+    pub mask: Vec<u64>
+}
+
+pub fn Pairs.new() -> Pairs {
+    let a: Vec<u8> = Vec.with_capacity<u8>(HANDS)
+    let b: Vec<u8> = Vec.with_capacity<u8>(HANDS)
+    let mask: Vec<u64> = Vec.with_capacity<u64>(HANDS)
+    for x in 0..52u64 {
+        for y in x + 1..52 {
+            a.push(x.to_u8())
+            b.push(y.to_u8())
+            mask.push(card_bit(x.to_u8()) | card_bit(y.to_u8()))
+        }
+    }
+    Pairs { a, b, mask }
+}
+
+/// Weights for one hand: 1 on it, 0 elsewhere. `x` and `y` are cards.
+pub fn Pairs.hand(p: Pairs, x: u8, y: u8) -> Vec<f32> {
+    let want = card_bit(x) | card_bit(y)
+    let out: Vec<f32> = Vec.filled(HANDS, 0.0f32)
+    for i in 0..HANDS {
+        if p.mask[i] == want { out[i] = 1.0 }
+    }
+    out
+}
+
+/// Number of the hand with cards `x` and `y` (the position in `a`, `b` and `mask`).
+pub fn Pairs.index(p: Pairs, x: u8, y: u8) -> u64 {
+    let want = card_bit(x) | card_bit(y)
+    let at = HANDS
+    for i in 0..HANDS {
+        if p.mask[i] == want { at = i }
+    }
+    at
+}
+
+/// Weights for every hand equally: a random hand.
+pub fn Pairs.any(p: Pairs) -> Vec<f32> {
+    Vec.filled(HANDS, 1.0f32)
+}
+
+/// The weights with every hand that uses a card in `dead` set to zero (card removal).
+pub fn Pairs.live(p: Pairs, weights: Vec<f32>, dead: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(HANDS)
+    for i in 0..HANDS {
+        out.push(if p.mask[i] & dead == 0 { weights[i] } else { 0.0f32 })
+    }
+    out
+}
+
+/// Share of a range's weight that the cards `cards` take away. 0 when nothing is blocked.
+pub fn Pairs.blocked(p: Pairs, weights: Vec<f32>, cards: u64) -> f32 {
+    let total: f32 = 0.0f32
+    let gone: f32 = 0.0f32
+    for i in 0..HANDS {
+        total += weights[i]
+        if p.mask[i] & cards != 0 { gone += weights[i] }
+    }
+    if total == 0.0f32 { 0.0f32 } else { gone / total }
+}
+
+/// What a `Pairs.equity` call found.
+@derive(Copy)
+pub struct Equity {
+    /// Our share of the pot. A win is 1, a split pot counts its share.
+    pub share: f32
+    /// Half-width of the 95% interval. 0 when the answer is exact.
+    pub error: f32
+    /// Runouts counted when exact, samples taken when estimated.
+    pub runs: u64
+    pub exact: bool
+}
+
+/// Half a pot for each unit: 2 if `a` wins, 1 if they tie, 0 if `b` wins.
+priv fn half(a: u32, b: u32) -> u64 {
+    if a > b { 2 } else if a == b { 1 } else { 0 }
+}
+
+/// The one hand with weight in `w`, or `HANDS` if there are none or several.
+priv fn only(w: Vec<f32>) -> u64 {
+    let at = HANDS
+    let n: u64 = 0
+    for i in 0..HANDS {
+        if w[i] > 0.0f32 {
+            at = i
+            n += 1
+        }
+    }
+    if n == 1 { at } else { HANDS }
+}
+
+/// The first hand whose running total reaches `u`. `run` is non-decreasing.
+priv fn first_at(run: Vec<f32>, u: f32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = HANDS - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if run[mid] > u { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// Our equity against one opponent hand, exact, with at most one card still to come.
+/// `h` is our hand, `w` the opponent's weights.
+pub fn Pairs.exact_equity(p: Pairs, h: u64, board: u64, w: Vec<f32>) -> Equity {
+    let missing = 5 - board.popcount()
+    let dead = board | p.mask[h]
+    let deck: Vec<u8> = []
+    for c in 0..52u64 {
+        if card_bit(c.to_u8()) & dead == 0 { deck.push(c.to_u8()) }
+    }
+    // Our best five once each card that can come has come (index 0 on the river).
+    let mine: [u32; 52] = [0u32; 52]
+    if missing == 0 {
+        mine[0] = evaluate(dead)
+    } else {
+        for c in deck { mine[c.to_u64()] = evaluate(dead | card_bit(c)) }
+    }
+    let twice: f32 = 0.0f32
+    let total: f32 = 0.0f32
+    let runs: u64 = 0
+    for i in 0..HANDS {
+        if w[i] == 0.0f32 || p.mask[i] & dead != 0 { continue }
+        let got: u64 = 0
+        let n: u64 = 0
+        if missing == 0 {
+            got = half(mine[0], evaluate(board | p.mask[i]))
+            n = 1
+        } else {
+            for c in deck {
+                if card_bit(c) & p.mask[i] != 0 { continue }
+                got += half(mine[c.to_u64()], evaluate(board | p.mask[i] | card_bit(c)))
+                n += 1
+            }
+        }
+        twice += w[i] * got.to_f32()
+        total += w[i] * n.to_f32()
+        runs += n
+    }
+    let share = if total == 0.0f32 { 0.0f32 } else { twice / (2.0f32 * total) }
+    Equity { share, error: 0.0f32, runs, exact: true }
+}
+
+/// Monte Carlo over `budget` deals. Row 0 of `rows` is us; each row is a live weight vector.
+/// Every row draws a hand by weight (all of them again if any two clash), the board is finished,
+/// and the pot is split by the showdown. Deals that cannot be found in 64 tries are skipped.
+pub fn Pairs.sampled_equity(p: Pairs, rows: Vec<Vec<f32>>, board: u64, seed: u64, budget: u64) -> Equity {
+    let k = rows.len()
+    let cum: Vec<Vec<f32>> = []
+    let sums: Vec<f32> = []
+    for j in 0..k {
+        let run: Vec<f32> = Vec.with_capacity<f32>(HANDS)
+        let s: f32 = 0.0f32
+        for i in 0..HANDS {
+            s += rows[j][i]
+            run.push(s)
+        }
+        cum.push(run)
+        sums.push(s)
+        if s == 0.0f32 { return Equity { share: 0.0f32, error: 1.0f32, runs: 0, exact: false } }
+    }
+    let r = svan.poker.Rng.new(seed)
+    let got: Vec<u64> = Vec.filled(k, 0u64)
+    let vals: Vec<u32> = Vec.filled(k, 0u32)
+    let total: f32 = 0.0f32
+    let sq: f32 = 0.0f32
+    let n: u64 = 0
+    for _ in 0..budget {
+        // One clash redraws everyone: redrawing only the later player would favour hands that
+        // block nothing.
+        let used = board
+        let ok = false
+        for _ in 0..64 {
+            used = board
+            ok = true
+            for j in 0..k {
+                let m = p.mask[first_at(cum[j], r.unit() * sums[j])]
+                if m & used != 0 {
+                    ok = false
+                    break
+                }
+                got[j] = m
+                used |= m
+            }
+            if ok { break }
+        }
+        if !ok { continue }
+        let full = board
+        while full.popcount() < 5 {
+            let m = card_bit(r.below(52).to_u8())
+            if used & m == 0 {
+                full |= m
+                used |= m
+            }
+        }
+        let best: u32 = 0
+        for j in 0..k {
+            vals[j] = evaluate(full | got[j])
+            if vals[j] > best { best = vals[j] }
+        }
+        let tied: u64 = 0
+        for j in 0..k {
+            if vals[j] == best { tied += 1 }
+        }
+        let x: f32 = if vals[0] == best { 1.0f32 / tied.to_f32() } else { 0.0f32 }
+        total += x
+        sq += x * x
+        n += 1
+    }
+    if n == 0 { return Equity { share: 0.0f32, error: 1.0f32, runs: 0, exact: false } }
+    let mean = total / n.to_f32()
+    let var = sq / n.to_f32() - mean * mean
+    if var < 0.0f32 { var = 0.0f32 }
+    Equity { share: mean, error: 1.96f32 * std.f32.sqrt(var / n.to_f32()), runs: n, exact: false }
+}
+
+/// Our equity. `hero` is our weights (a single hand is `Pairs.hand`), `board` the cards out as a
+/// mask (0, 3, 4 or 5 cards), `ranges` one weight row per opponent. Exact for one opponent when
+/// one card or none is still to come; otherwise `budget` seeded deals.
+pub fn Pairs.equity(p: Pairs, hero: Vec<f32>, board: u64, ranges: Vec<Vec<f32>>, seed: u64, budget: u64) -> Equity {
+    let rows: Vec<Vec<f32>> = []
+    rows.push(p.live(hero, board))
+    for r in ranges { rows.push(p.live(r, board)) }
+    let h = only(rows[0])
+    if rows.len() == 2 && h != HANDS && board.popcount() >= 4 {
+        return p.exact_equity(h, board, rows[1])
+    }
+    p.sampled_equity(rows, board, seed, budget)
+}
+
+/// Cards that raise our hand's kind on the next card (a pair to two pair, a draw to a made hand).
+/// Counted over unseen cards, so it is an out count, not equity against a range. 0 unless at least
+/// five cards are out (hole plus flop, turn or river).
+pub fn outs(hero: u64, board: u64) -> u64 {
+    let dead = hero | board
+    if dead.popcount() < 5 || dead.popcount() >= 7 { return 0 }
+    let now = evaluate(dead) >> 26
+    let n: u64 = 0
+    for c in 0..52u64 {
+        let m = card_bit(c.to_u8())
+        if dead & m == 0 && evaluate(dead | m) >> 26 > now { n += 1 }
+    }
+    n
+}

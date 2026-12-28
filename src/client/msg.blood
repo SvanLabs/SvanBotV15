@@ -1,0 +1,71 @@
+/// Reading the venue's JSON. A field that is missing or of the wrong type reads as absent:
+/// a bad message must never stop a bot.
+namespace svan.client
+
+/// Seats a table can have. A seat number is checked here, once, and nowhere else.
+const MAX_SEATS: i64 = 10
+
+priv fn str_of(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    let .Some(s) = x.as_str() else { return "" }
+    s
+}
+
+priv fn int_of(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_i64()
+}
+
+/// A chip amount: absent, negative or absurd reads as absent.
+priv fn chips_of(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(n) = int_of(v, key) else { return .None }
+    if n < 0 || n > 1_000_000_000 { return .None }
+    .Some(n)
+}
+
+priv fn flag_of(v: std.json.Value, key: str, missing: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return missing }
+    x.as_bool() ?? missing
+}
+
+priv fn seat_of(v: std.json.Value, key: str) -> Option<u8> {
+    let .Some(n) = int_of(v, key) else { return .None }
+    seat_number(n)
+}
+
+priv fn seat_number(n: i64) -> Option<u8> {
+    if n < 0 || n >= MAX_SEATS { return .None }
+    .Some(n.to_u64().to_u8())
+}
+
+/// The members of an array field, or nothing.
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    if !x.is_array() { return out }
+    for i in 0u64..x.len() {
+        if x.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+/// A name as we keep it. Players choose this text, and the book of players has a line for each and
+/// tabs between: left in, a name could write a line about somebody else.
+priv fn tidy(name: str) -> str { name.replace("\n", " ").replace("\r", " ").replace("\t", " ") }
+
+/// The cards in an array field: all valid and distinct, or none at all.
+priv fn cards_of(v: std.json.Value, key: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let items = list_of(v, key)
+    if items.len() > 5 { return out }
+    for item in items {
+        let .Some(text) = item.as_str() else { return [] }
+        if text.len() != 2 { return [] }
+        let bytes = std.bytes.of_str(text)
+        let .Some(parsed) = svan.poker.parse_cards(bytes.view_of()) else { return [] }
+        let card = parsed[0]
+        if out.contains(card) { return [] }
+        out.push(card)
+    }
+    out
+}

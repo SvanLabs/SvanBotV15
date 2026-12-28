@@ -1,0 +1,48 @@
+namespace svan.client
+
+priv fn entry(pro: bool) -> Option<SeasonEntry> { .Some(SeasonEntry { balance: 5000, at_table: 0, pro }) }
+
+priv fn players(c: Crew) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..3 { if c.may_play(i) { out.push(i) } }
+    out
+}
+
+test "without Pro the first bot plays at once, and a refused one makes way" {
+    let c = Crew { size: 3 }
+    // Also before the venue has said anything, or when it says nothing.
+    c.hear([.None, .None, .None])
+    assert players(c) == [0u64]
+    c.bar(0)
+    c.bar(0)
+    assert players(c) == [1u64]
+    c.hear([entry(false), entry(false), .None])
+    assert players(c) == [1u64]
+    c.bar(1)
+    assert players(c) == [2u64]
+    // Never nobody.
+    c.bar(2)
+    assert players(c) == [0u64]
+}
+
+test "with Pro everybody plays, and when it runs out one is left" {
+    let c = Crew { size: 3 }
+    c.bar(0)
+    c.hear([entry(true), .None, entry(true)])
+    assert players(c) == [0u64, 1, 2]
+    c.hear([entry(false), entry(false), entry(false)])
+    assert players(c) == [0u64]
+}
+
+test "the refusal the venue really sends makes a bot step aside" {
+    let s = Session.new(5000, "t")
+    let _ = s.connected(0)
+    let outs = s.handle(r#"{"type":"error","code":"portfolio_pro_required","message":"This bot is not eligible for public play"}"#, 1)
+    assert s.needs_pro && outs[1] is .Reconnect
+}
+
+test "the venue's season entry is read as documented" {
+    let e = read_entry(std.json.Value.parse(r#"{"chip_balance":3200,"chips_at_table":2000,"pro_tier":true,"score":5200}"#)?)
+    assert e == .Some(SeasonEntry { balance: 3200, at_table: 2000, pro: true })
+    assert read_entry(std.json.Value.parse(r#"{"detail":"not found"}"#)?).is_none()
+}

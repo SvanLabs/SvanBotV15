@@ -1,0 +1,40 @@
+namespace svan.client
+
+test "raise range falls back to all-in when only all-in offered" {
+    let o = Offer { all_in: 500 }
+    assert o.range(0) == (500, 500)
+}
+
+test "wire never sends unoffered action" {
+    let o = Offer {}
+    let w = o.wire(svan.api.Move.Call)
+    assert w.action == "fold"
+}
+
+test "passive checks when free" {
+    let o = Offer { can_check: true }
+    assert o.passive().action == "check"
+}
+
+test "an amount to call beside a free check is no price" {
+    let o = Offer.read(list_of(std.json.Value.parse(r#"{"v":[{"action":"check"},{"action":"call","amount":2886}]}"#)?, "v"))
+    assert o.can_check && o.call == 0
+}
+
+test "all-in is sent when the size reaches it, and never below" {
+    let o = Offer { can_call: true, call: 100, can_raise: true, min_to: 200, max_to: 900, all_in: 900 }
+    assert o.wire(svan.api.Move.RaiseTo(900)).action == "all_in"
+    let less = o.wire(svan.api.Move.RaiseTo(899))
+    assert less.action == "raise" && less.amount == .Some(899)
+    // Only calling or everything on offer: a smaller raise must not become everything.
+    let lone = Offer { can_call: true, call: 100, all_in: 900 }
+    assert lone.wire(svan.api.Move.RaiseTo(899)).action == "call"
+    assert lone.wire(svan.api.Move.RaiseTo(900)).action == "all_in"
+    // Nothing of an all-in on offer: none is sent, however large the size.
+    assert Offer { can_call: true, call: 100 }.wire(svan.api.Move.RaiseTo(900)).action == "call"
+}
+
+test "an all-in that only calls is no raise" {
+    assert Offer { can_call: true, call: 460, all_in: 500 }.range(40) == (0, 0)
+    assert Offer { can_call: true, call: 459, all_in: 500 }.range(40) == (500, 500)
+}

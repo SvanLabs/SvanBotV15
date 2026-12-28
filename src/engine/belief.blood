@@ -1,0 +1,154 @@
+/// Which cards an opponent can hold, and how a player's cards show in what they do.
+namespace svan.engine
+
+pub const COMBOS: u64 = 1326
+
+/// All two-card hands, and how good each is before the flop.
+pub struct Combos {
+    pub a: Vec<u8>
+    pub b: Vec<u8>
+    pub mask: Vec<u64>
+    /// Combo number of two cards: `index[a * 52 + b]`, either way round.
+    pub index: Vec<u16>
+    /// Preflop order, weakest first.
+    pub before: Order
+}
+
+/// Every hand's place on one board, weakest first. Hands that clash with the board come first,
+/// and `dead` says how many there are.
+pub struct Order {
+    pub at: Vec<u16>
+    /// Hands next to each other with the same `score` are equally good.
+    pub score: Vec<u32>
+    pub dead: u64
+}
+
+/// Sorts hands by score. Bits 11 and up of `keys` are the score, the rest the combo.
+priv fn Order.from(mut keys: Vec<u64>, dead: u64) -> Order {
+    keys.sort_u64()
+    let at: Vec<u16> = Vec.with_capacity<u16>(COMBOS)
+    let score: Vec<u32> = Vec.with_capacity<u32>(COMBOS)
+    for k in keys {
+        at.push((k & 2047).to_u16())
+        score.push((k >> 11).to_u32())
+    }
+    Order { at, score, dead }
+}
+
+pub fn Combos.new() -> Combos {
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let mask: Vec<u64> = []
+    let index: Vec<u16> = Vec.filled(2704, 0u16)
+    for x in 0..52u64 {
+        for y in x + 1..52 {
+            index[x * 52 + y] = a.len().to_u16()
+            index[y * 52 + x] = a.len().to_u16()
+            a.push(x.to_u8())
+            b.push(y.to_u8())
+            mask.push(svan.poker.card_bit(x.to_u8()) | svan.poker.card_bit(y.to_u8()))
+        }
+    }
+    let c = Combos { a: move a, b: move b, mask: move mask, index: move index, before: Order { at: [], score: [], dead: 0 } }
+    c.before = c.preflop()
+    c
+}
+
+@inline(always)
+pub fn Combos.of(c: Combos, x: u8, y: u8) -> u64 { c.index[x.to_u64() * 52 + y.to_u64()].to_u64() }
+
+/// Ranks the 169 starting hands by how often they win against two random hands.
+priv fn Combos.preflop(c: Combos) -> Order {
+    let r = svan.poker.Rng.new(2)
+    let keys: Vec<u64> = []
+    for i in 0..COMBOS {
+        // The first two suits stand for all: suited as c-c, offsuit as c-d.
+        let lo = c.a[i] >> 2
+        let hi = c.b[i] >> 2
+        let suited = c.a[i] & 3 == c.b[i] & 3
+        let x = lo * 4
+        let y = hi * 4 + (if suited { 0 } else { 1 })
+        keys.push(c.of(x, y))
+    }
+    let share: Vec<u32> = Vec.filled(COMBOS, 0u32)
+    for i in 0..COMBOS {
+        if keys[i] != i { continue }
+        let won: u32 = 0
+        for _ in 0..6000u32 {
+            let used = c.mask[i]
+            let get: [u64; 9] = [0u64; 9]
+            for k in 0..9u64 {
+                loop {
+                    let m = svan.poker.card_bit(r.below(52).to_u8())
+                    if used & m == 0 {
+                        used |= m
+                        get[k] = m
+                        break
+                    }
+                }
+            }
+            let board = get[0] | get[1] | get[2] | get[3] | get[4]
+            let mine = svan.poker.evaluate(board | c.mask[i])
+            let x = svan.poker.evaluate(board | get[5] | get[6])
+            let y = svan.poker.evaluate(board | get[7] | get[8])
+            if mine > x && mine > y { won += 2 } else if mine >= x && mine >= y { won += 1 }
+        }
+        share[i] = won
+    }
+    let sorted: Vec<u64> = []
+    for i in 0..COMBOS { sorted.push((share[keys[i]].to_u64() * 2048 + keys[i]) << 11 | i) }
+    Order.from(mut sorted, 0)
+}
+
+/// Orders hands by what they make with the board as it is (five cards or more with the hand).
+pub fn Combos.made(c: Combos, board: u64) -> Order {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(COMBOS)
+    let dead: u64 = 0
+    for i in 0..COMBOS {
+        if c.mask[i] & board != 0 {
+            keys.push(i)
+            dead += 1
+        } else { keys.push(svan.poker.evaluate(board | c.mask[i]).to_u64() << 11 | i) }
+    }
+    Order.from(mut keys, dead)
+}
+
+/// Orders hands by how they are likely to end up: the average over `runs` ways to finish the
+/// board of the squared share of hands beaten, so hands that can become very good count for more.
+pub fn Combos.promise(c: Combos, board: u64, runs: u64, mut r: svan.poker.Rng) -> Order {
+    let missing = 5 - board.popcount()
+    if missing == 0 { return c.made(board) }
+    let sum: Vec<f32> = Vec.filled(COMBOS, 0.0f32)
+    let times: Vec<f32> = Vec.filled(COMBOS, 0.001f32)
+    for _ in 0..runs {
+        let full = board
+        while full.popcount() < 5 { full |= svan.poker.card_bit(r.below(52).to_u8()) }
+        let o = c.made(full)
+        let i = o.dead
+        let all = (COMBOS - o.dead).to_f32()
+        while i < COMBOS {
+            let j = i
+            while j < COMBOS && o.score[j] == o.score[i] { j += 1 }
+            let share = ((i + j).to_f32() * 0.5 - o.dead.to_f32()) / all
+            for k in i..j {
+                let h = o.at[k].to_u64()
+                sum[h] += share * share
+                times[h] += 1.0
+            }
+            i = j
+        }
+    }
+    let keys: Vec<u64> = Vec.with_capacity<u64>(COMBOS)
+    let dead: u64 = 0
+    for i in 0..COMBOS {
+        if c.mask[i] & board != 0 {
+            keys.push(i)
+            dead += 1
+        } else { keys.push(((sum[i] / times[i] * 1.0e6).to_u64() + 1) << 11 | i) }
+    }
+    Order.from(mut keys, dead)
+}
+
+/// Raises grouped: small, middle, big, all-in.
+@inline
+pub fn size_class(kind: u64) -> u64 { if kind < 2 { 0 } else if kind < 4 { 1 } else if kind < 7 { 2 } else { 3 } }

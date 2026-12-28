@@ -1,0 +1,42 @@
+namespace svan.sim.places
+
+fn dealt(cards: str) -> svan.api.Record {
+    svan.api.Record { button: 0, big_blind: 20, players: [], board: svan.poker.parse_cards(cards) ?? [], acts: [], shown: [], winners: [] }
+}
+
+test "stored boards are read back, and only for the hands they are about" {
+    let c = svan.engine.Combos.new()
+    let hands: Vec<svan.api.Record> = [dealt("AsKd7c2h2s"), dealt(""), dealt("Ts9s8c"), dealt("AsKd7c2h")]
+    let same: Vec<svan.api.Record> = [dealt("AsKd7c2h2s"), dealt(""), dealt("Ts9s8c"), dealt("AsKd7c3h")]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("places")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hands.places"
+        let first = Places.kept(c, hands, path)
+        assert std.sys.Fs.read(path)?.len() == HEAD + 7 * ROW
+        let again = Places.kept(c, hands, path)
+        assert first.bytes == again.bytes && first.flop == again.flop
+        // Another card on the last turn, as many rows: the file must not be used.
+        let changed = Places.kept(c, same, path)
+        assert changed.bytes != first.bytes
+        // A file cut short neither.
+        std.sys.Fs.write(path, [1u8, 2, 3])?
+        assert Places.kept(c, hands, path).bytes == first.bytes
+    }
+}
+
+test "a row holds what the board gives" {
+    let c = svan.engine.Combos.new()
+    let hands: Vec<svan.api.Record> = [dealt("Ts9s8c"), dealt("AsKd7c2h2s")]
+    provide { std.tasks.PoolTasks } {
+        let p = Places.of(c, hands)
+        let river = p.row(1, 3)
+        assert river == 4 && p.row(0, 1) == 1 && p.row(1, 1) == 2 && p.row(1, 0) == 0
+        let want: [f32; 1326] = [0.0f32; 1326]
+        c.made(svan.poker.set_of(hands[1].board)).shares(mut want)
+        for h in 0..svan.engine.COMBOS {
+            let (best, now) = p.at(river, h)
+            assert best == now && std.f32.abs(now - want[h]) < 0.0021
+        }
+    }
+}

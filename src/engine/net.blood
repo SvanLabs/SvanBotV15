@@ -1,0 +1,122 @@
+/// The parts neural nets are made of.
+namespace svan.engine
+
+/// Numbers that describe a public situation: see `inputs`.
+pub const IN: u64 = 64
+
+/// out += x * row, for `len` a multiple of 8.
+@inline(always)
+fn axpy(mut out: [f32], at: u64, x: f32, w: [f32], row: u64, len: u64) {
+    let v = std.simd.f32x8.splat(x)
+    let k: u64 = 0
+    while k < len {
+        let sum = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(w, row + k), std.simd.f32x8.load_slice(out, at + k))
+        std.simd.f32x8.store_slice(sum, mut out, at + k)
+        k += 8
+    }
+}
+
+@inline(always)
+fn dot(a: [f32], w: [f32], row: u64, len: u64) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let k: u64 = 0
+    while k < len {
+        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, k), std.simd.f32x8.load_slice(w, row + k), acc)
+        k += 8
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// out[at..at + 64] = bias + the sum of the rows of `w` picked by `on`, each times its `x`. The sums
+/// stay in registers from the first row to the last, in the same order as row after row.
+@inline(always)
+fn rows64(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], count: u64, mut out: [f32], at: u64) {
+    let from = w[bias + at..bias + at + 64]
+    let s0 = std.simd.f32x8.load_slice(from, 0)
+    let s1 = std.simd.f32x8.load_slice(from, 8)
+    let s2 = std.simd.f32x8.load_slice(from, 16)
+    let s3 = std.simd.f32x8.load_slice(from, 24)
+    let s4 = std.simd.f32x8.load_slice(from, 32)
+    let s5 = std.simd.f32x8.load_slice(from, 40)
+    let s6 = std.simd.f32x8.load_slice(from, 48)
+    let s7 = std.simd.f32x8.load_slice(from, 56)
+    for c in 0..count {
+        let i = on[c].to_u64()
+        let v = std.simd.f32x8.splat(x[i])
+        // One look at the bounds per row.
+        let r = w[rows + i * wide + at..rows + i * wide + at + 64]
+        s0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 0), s0)
+        s1 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 8), s1)
+        s2 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 16), s2)
+        s3 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 24), s3)
+        s4 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 32), s4)
+        s5 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 40), s5)
+        s6 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 48), s6)
+        s7 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 56), s7)
+    }
+    std.simd.f32x8.store_slice(s0, mut out, at + 0)
+    std.simd.f32x8.store_slice(s1, mut out, at + 8)
+    std.simd.f32x8.store_slice(s2, mut out, at + 16)
+    std.simd.f32x8.store_slice(s3, mut out, at + 24)
+    std.simd.f32x8.store_slice(s4, mut out, at + 32)
+    std.simd.f32x8.store_slice(s5, mut out, at + 40)
+    std.simd.f32x8.store_slice(s6, mut out, at + 48)
+    std.simd.f32x8.store_slice(s7, mut out, at + 56)
+}
+
+/// out[at..at + 48] = bias + the sum of the rows of `w` picked by `on`, each times its `x`. The sums
+/// stay in registers from the first row to the last, in the same order as row after row.
+@inline(always)
+fn rows48(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], count: u64, mut out: [f32], at: u64) {
+    let from = w[bias + at..bias + at + 48]
+    let s0 = std.simd.f32x8.load_slice(from, 0)
+    let s1 = std.simd.f32x8.load_slice(from, 8)
+    let s2 = std.simd.f32x8.load_slice(from, 16)
+    let s3 = std.simd.f32x8.load_slice(from, 24)
+    let s4 = std.simd.f32x8.load_slice(from, 32)
+    let s5 = std.simd.f32x8.load_slice(from, 40)
+    for c in 0..count {
+        let i = on[c].to_u64()
+        let v = std.simd.f32x8.splat(x[i])
+        // One look at the bounds per row.
+        let r = w[rows + i * wide + at..rows + i * wide + at + 48]
+        s0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 0), s0)
+        s1 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 8), s1)
+        s2 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 16), s2)
+        s3 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 24), s3)
+        s4 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 32), s4)
+        s5 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 40), s5)
+    }
+    std.simd.f32x8.store_slice(s0, mut out, at + 0)
+    std.simd.f32x8.store_slice(s1, mut out, at + 8)
+    std.simd.f32x8.store_slice(s2, mut out, at + 16)
+    std.simd.f32x8.store_slice(s3, mut out, at + 24)
+    std.simd.f32x8.store_slice(s4, mut out, at + 32)
+    std.simd.f32x8.store_slice(s5, mut out, at + 40)
+}
+
+/// Adam, the usual step for noisy gradients.
+pub struct Adam {
+    priv m: Vec<f32>
+    priv v: Vec<f32>
+    priv t: f32
+}
+
+pub fn Adam.sized(n: u64) -> Adam {
+    Adam { m: Vec.filled(n, 0.0f32), v: Vec.filled(n, 0.0f32), t: 0.0 }
+}
+
+/// Applies and clears `g`.
+pub fn Adam.move_on(mut a: Adam, mut w: Vec<f32>, mut g: Vec<f32>, rate: f32, scale: f32) {
+    a.t += 1.0
+    let c1 = 1.0 - std.f32.pow(0.9, a.t)
+    let c2 = 1.0 - std.f32.pow(0.999, a.t)
+    let r = rate * std.f32.sqrt(c2) / c1
+    for i in 0..w.len() {
+        let d = g[i] * scale
+        g[i] = 0.0
+        a.m[i] = 0.9 * a.m[i] + 0.1 * d
+        a.v[i] = 0.999 * a.v[i] + 0.001 * d * d
+        w[i] -= r * a.m[i] / (std.f32.sqrt(a.v[i]) + 1.0e-7)
+    }
+}

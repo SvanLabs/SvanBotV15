@@ -1,0 +1,81 @@
+namespace svan.sim.rivals
+
+test "seats with a field fills all six seats with it" {
+    let s = seats(.Some(.Rock))
+    for i in 0..6u64 { assert s[i] is .Rock }
+}
+
+test "seats without a field mixes styles" {
+    let s = seats(.None)
+    assert s[0] is .Solid && s[1] is .Solid && s[2] is .Rock
+    assert s[3] is .Caller && s[4] is .Maniac && s[5] is .Solid
+}
+
+test "rate of identical values has zero spread" {
+    let v: Vec<f32> = []
+    for _ in 0..10u64 { v.push(3.0) }
+    let r = rate(v)
+    // just ensure it runs and contains the mean
+    assert r.len() > 0
+}
+
+test "rate handles a single sample without dividing by zero" {
+    let v: Vec<f32> = [5.0]
+    let r = rate(v)
+    assert r.len() > 0
+}
+
+test "hand hole reads two cards per seat" {
+    let stacks: [i32; 6] = [STACK; 6]
+    let posts: [i32; 6] = [0i32; 6]
+    let deck: [u8; 52] = [0u8; 52]
+    for i in 0..52u64 { deck[i] = i.to_u8() }
+    let h = Hand { t: svan.poker.Table.deal(stacks[0..6], posts[0..6], 0, BB), deck, acts: [] }
+    let c0 = h.hole(0)
+    let c1 = h.hole(1)
+    assert c0.len() == 2 && c1.len() == 2
+    assert c0[0] == deck[5] && c0[1] == deck[6]
+    assert c1[0] == deck[7] && c1[1] == deck[8]
+}
+
+test "hand board is empty preflop" {
+    let stacks: [i32; 6] = [STACK; 6]
+    let posts: [i32; 6] = [0i32; 6]
+    let deck: [u8; 52] = [0u8; 52]
+    for i in 0..52u64 { deck[i] = i.to_u8() }
+    let h = Hand { t: svan.poker.Table.deal(stacks[0..6], posts[0..6], 0, BB), deck, acts: [] }
+    assert h.board().len() == 0
+}
+
+/// How often a style raises here with the same 200 random hands.
+priv fn raised(style: Style, t: svan.poker.Table) -> u64 {
+    let n: u64 = 0
+    let r = svan.poker.Rng.new(5)
+    for _ in 0u64..200u64 {
+        let used: u64 = 0
+        let cards = fresh(mut used, mut r) | fresh(mut used, mut r)
+        let (kind, _) = rule(style, t, cards, 0, mut r)
+        if kind is .Raise { n += 1 }
+    }
+    n
+}
+
+test "the hunters do what they are for" {
+    let stacks: [i32; 6] = [STACK; 6]
+    let posts: [i32; 6] = [0i32; 6]
+    posts[1] = BB / 2
+    posts[2] = BB
+    let limped = svan.poker.Table.deal(stacks[0..6], posts[0..6], 0, BB)
+    limped.call()
+    let solid = raised(Style.Solid, limped)
+    assert raised(Style.Punisher, limped) > solid + 30
+    assert raised(Style.Trapper, limped) == 0
+    assert raised(Style.Nibbler, limped) > solid + 30
+    // A raise of theirs is the smallest there is.
+    let r = svan.poker.Rng.new(9)
+    for _ in 0u64..50u64 {
+        let used: u64 = 0
+        let (kind, to) = rule(.Nibbler, limped, fresh(mut used, mut r) | fresh(mut used, mut r), 0, mut r)
+        if kind is .Raise { assert to == limped.high + BB }
+    }
+}

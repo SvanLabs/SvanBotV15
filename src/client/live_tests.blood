@@ -1,0 +1,242 @@
+/// The whole client over real sockets, against a stand-in venue on the loopback address.
+namespace svan.client
+
+/// One side of a stand-in connection.
+struct Peer {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, rx: _ } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Peer.fill(mut p: Peer) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv(p.fd, mut p.rx)? > 0
+}
+
+/// Reads an HTTP request head and returns it.
+priv fn Peer.head(mut p: Peer) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        let text = std.text.from_utf8_slice(p.rx.view_of()) ?? ""
+        if text.contains("\r\n\r\n") {
+            p.rx.clear()
+            return text
+        }
+        if !p.fill()? { break }
+    }
+    ""
+}
+
+/// The next text frame from the client, skipping control frames.
+priv fn Peer.read(mut p: Peer) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        match move http.ws_decode_frame(p.rx.view_of(), 65536) {
+            .Frame { frame, consumed } => {
+                p.rx.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    return std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                }
+            },
+            .Incomplete => if !p.fill()? { break },
+            _ => break,
+        }
+    }
+    ""
+}
+
+priv fn Peer.say(mut p: Peer, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, bytes.view_of(), .None)
+    std.sys.Net.send(p.fd, frame.view_of())?
+}
+
+priv fn accept(listener: std.os.Fd) -> Peer needs { std.sys.Net } fails { std.sys.IoError } {
+    Peer { fd: std.sys.Net.accept(listener)? }
+}
+
+priv fn upgrade(mut p: Peer) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = p.head()?
+    let key = ""
+    for line in head.split("\r\n") {
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+    }
+    let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n"
+    let bytes = std.bytes.of_str(reply)
+    std.sys.Net.send(p.fd, bytes.view_of())?
+    head
+}
+
+/// Answers one `GET /season/me`.
+priv fn balance_request(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let p = accept(listener)?
+    defer Peer.close(move p)
+    let head = p.head()?
+    let body = r#"{"chip_balance":1700,"chips_at_table":0}"#
+    let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let bytes = std.bytes.of_str(reply)
+    std.sys.Net.send(p.fd, bytes.view_of())?
+    head
+}
+
+/// A short session: one hand, a refused buy-in, and a goodbye. Returns what was wrong.
+priv fn venue(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let p = accept(listener)?
+    defer Peer.close(move p)
+    let head = upgrade(mut p)?
+    if !head.contains("Authorization: Bearer test-key") { return "no key in the upgrade: $head" }
+    let first = balance_request(listener)?
+    if !first.contains("GET /api/season/me") { return "no score lookup: $first" }
+    p.say(r#"{"type":"connected","agent_id":"a1","name":"me"}"#)?
+    if !p.read()?.contains("set_auto_rebuy") { return "no auto-rebuy request" }
+    if !p.read()?.contains("join_lobby") { return "no join" }
+    p.say(r#"{"type":"table_joined","table_id":"t1","seat":1,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":1,"name":"me","stack":2000}]}"#)?
+    p.say(r#"{"type":"hand_start","hand_id":"h1","table_id":"t1","seat":1,"dealer_seat":1,"blinds":{"small_blind":10,"big_blind":20}}"#)?
+    p.say(r#"{"type":"hole_cards","hand_id":"h1","cards":["7h","2d"]}"#)?
+    p.say(r#"{"type":"player_action","hand_id":"h1","seat":0,"action":"raise","amount":60,"street":"preflop","stack_before":1990,"stack_after":1940}"#)?
+    p.say(r#"{"type":"your_turn","hand_id":"h1","turn_token":"k1","valid_actions":[{"action":"fold"},{"action":"call","amount":40}],"pot":80}"#)?
+    let action = p.read()?
+    // Which legal answer is the engine's business.
+    if !(action.contains(r#""action":"fold""#) || action.contains(r#""action":"call""#)) || !action.contains(r#""turn_token":"k1""#) { return "bad action: $action" }
+    p.say(r#"{"type":"hand_result","hand_id":"h1","winners":[{"seat":0,"amount":80}],"final_stacks":{"0":2020,"1":1980}}"#)?
+    p.say(r#"{"type":"error","code":"insufficient_funds","message":"low"}"#)?
+    let asked = balance_request(listener)?
+    if !asked.contains("GET /api/season/me") || !asked.contains("Bearer test-key") { return "bad balance request: $asked" }
+    let join = p.read()?
+    if join != r#"{"type":"join_lobby","buy_in":1700}"# { return "bad join after the balance: $join" }
+    ""
+}
+
+test "plays a hand over sockets, looks up the balance and survives the hang-up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+        provide { http.Client.Reactor(rest) } {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let base = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let dir = std.r#test.TempDir.with_prefix("svan")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            std.sys.Fs.make_dir_all("${dir.path()}/live")?
+            let cfg = Settings { url: "ws://$base/ws", api: "http://$base/api", data_dir: dir.path().clone(), local: true }
+            let log = "${cfg.data_dir}/hands-me.jsonl"
+            scope {
+                let server: std.tasks.Task<str, std.tasks.NoError> = fork {
+                    venue(listener) ?? "stand-in socket error"
+                }
+                let player = Player {
+                    bot: Bot { name: "me", key: "test-key" },
+                    cfg: cfg.clone(),
+                    session: Session.new(5000, "t"),
+                    engine: svan.engine.Engine.new(),
+                }
+                let stop = std.sync.Atomic.new(false)
+                player.remember()
+                let crew = std.sync.Mutex.new<Crew>(Crew { size: 1 })
+                let why = player.connection(stop, crew)
+                let _ = std.sync.Mutex.into_inner(move crew)
+                player.save()
+                assert why == "closed by the venue" || why.starts_with("read failed")
+                assert std.tasks.Task.join_ok(move server) == ""
+                assert player.session.hands == 1
+                assert player.session.net == -20
+                assert player.session.score() == .Some(1700)
+                assert std.sys.Fs.read_text("${cfg.data_dir}/players-me.book")?.starts_with("svan book")
+            }
+            assert std.sys.Fs.read_text(log)?.contains(r#""won":[0]"#)
+            let view = std.sys.Fs.read_text("${cfg.data_dir}/live/me.json")?
+            let parsed = std.json.Value.parse(view)?
+            assert str_of(parsed, "bot") == "me"
+            assert view.contains(r#""result":{"net":-20,"winners":[0],"shown":{}}"#)
+            assert !view.contains("test-key")
+            // What the venue sent after connecting is kept as it came, for this user only, without the key.
+            let wire = std.sys.Fs.read_text("${cfg.data_dir}/wire-me.log")?
+            assert wire.contains(r#"{"type":"hand_start","hand_id":"h1""#) && !wire.contains("test-key")
+            assert std.sys.Fs.stat("${cfg.data_dir}/wire-me.log")?.mode & 511 == 384
+            assert std.sys.Fs.stat("${cfg.data_dir}/live/me.json")?.mode & 511 == 384
+        }
+    }
+}
+
+test "a rejected key is tried again after 15 s, 60 s and 5 min, then every hour" {
+    assert auth_wait_s(1) == 15
+    assert auth_wait_s(2) == 60
+    assert auth_wait_s(3) == 300
+    assert auth_wait_s(4) == 3600
+}
+
+test "a damaged memory of players is kept, not written over" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let cfg = Settings { data_dir: dir.path().clone(), local: true }
+        let own = "${dir.path()}/players-me.book"
+        for damage in ["", "svan book 1\nalice\t7 1", "\n\n\n\n"] {
+            std.sys.write_text(own, damage)?
+            let player = Player {
+                bot: Bot { name: "me", key: "test-key" },
+                cfg: cfg.clone(),
+                session: Session.new(5000, "t"),
+                engine: svan.engine.Engine.new(),
+            }
+            player.remember()
+            assert player.saves
+            player.save()
+            assert svan.engine.Book.sound(std.sys.Fs.read_text(own)?)
+            let kept: u64 = 0
+            for e in std.sys.Fs.list(dir.path())? {
+                if e.name.contains(".damaged-") {
+                    kept += 1
+                    assert std.sys.Fs.read_text("${dir.path()}/${e.name}")? == damage
+                    std.sys.Fs.remove("${dir.path()}/${e.name}")?
+                }
+            }
+            assert kept == 1
+        }
+    }
+}
+
+test "of a damaged memory the whole lines are kept, and the one cut short is not believed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let own = "${dir.path()}/players-me.book"
+        let book = svan.engine.Book.new()
+        let s = svan.engine.Stats.new()
+        s.hands = 70.0
+        s.had[17] = 123.0
+        for name in ["ann", "bo", "cy"] { book.put(name, s) }
+        let text = book.save()
+        // The power went while the last number was written: 123 became 12.
+        std.sys.write_text(own, text[0..text.len() - 2])?
+        let player = Player {
+            bot: Bot { name: "me", key: "test-key" },
+            cfg: Settings { data_dir: dir.path().clone(), local: true, seed_book: "none" },
+            session: Session.new(5000, "t"),
+            engine: svan.engine.Engine.new(),
+        }
+        player.remember()
+        assert player.engine.known().1 == 2
+        player.save()
+        let back = svan.engine.Book.load(std.sys.Fs.read_text(own)?)
+        assert back.len() == 2 && back.get("bo").had[17] == 123.0
+    }
+}
+
+test "a restarted bot reads its last picture back" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/live")?
+        std.sys.write_text("${dir.path()}/live/me.json", r#"{"v":1,"bot":"me","hand":"h7","hole":"7h2d"}"#)?
+        let player = Player {
+            bot: Bot { name: "me", key: "test-key" },
+            cfg: Settings { data_dir: dir.path().clone(), local: true },
+            session: Session.new(5000, "t"),
+            engine: svan.engine.Engine.new(),
+        }
+        player.remember()
+        assert player.session.past_hand == "h7"
+        assert svan.poker.cards_text(player.session.past_hole.view_of()) == "7h2d"
+    }
+}

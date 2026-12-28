@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# One command that says whether this checkout is fit to ship, and how it compares with the last time
+# we were sure. tools/validate.sh [HANDS]   the checks of every day, a few minutes
+#           tools/validate.sh --keep    the same, and stores the numbers in tools/validate.baseline
+# Facts (tests, rules, answers) must be as they were or better: a difference fails. Times depend on what
+# else the computer does, so a slow one is only pointed out. Whether a change plays better is another
+# question: svan.sim.compare and svan.sim.rivals answer it.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood); export BLOOD_TOOLCHAIN
+keep=0; [ "${1:-}" = --keep ] && { keep=1; shift; }
+hands=${1:-data/hands.jsonl}
+base=tools/validate.baseline
+log=target/validate; mkdir -p "$log"; : >"$log/now"
+bad=0
+ok()   { printf 'ok    %s\n' "$*"; }
+fail() { printf 'FAIL  %s\n' "$*"; bad=1; }
+warn() { printf 'look  %s\n' "$*"; }
+was()  { sed -n "s/^$1 //p" "$base" 2>/dev/null; }
+# run NAME COMMAND...: output goes to a file, shown when it fails.
+run() { local n=$1; shift; "$@" >"$log/$n.log" 2>&1 || { fail "$n"; tail -15 "$log/$n.log"; return 1; }; }
+# number NAME VALUE same|least|most|time|size|play: holds it against the stored one.
+number() {
+    local n=$1 v=$2 rule=$3 old; old=$(was "$n"); echo "$n $v" >>"$log/now"
+    if [ -z "$v" ]; then fail "$n: no number came out"; return; fi
+    if [ -z "$old" ]; then ok "$n $v (nothing to compare with)"; return; fi
+    case $rule in
+        same)  [ "$v" = "$old" ] && ok "$n $v" || fail "$n is $v, was $old" ;;
+        least) [ "$v" -ge "$old" ] && ok "$n $v" || fail "$n is $v, was $old" ;;
+        most)  [ "$v" -le "$old" ] && ok "$n $v" || fail "$n is $v, was $old" ;;
+        time)  [ "$v" -le $((old * 2)) ] && ok "$n $v ms (was $old)" || warn "$n took $v ms, was $old: slower, or a busy computer" ;;
+        play)  [ "$v" = "$old" ] && ok "$n as before" || warn "$n changed: this version plays differently. Meant? Then it needs compare and rivals" ;;
+        size)  [ "$v" -le $((old * 3 / 2)) ] && ok "$n $v (was $old)" || warn "$n is $v, was $old" ;;
+    esac
+}
+
+echo "== build: Blood $BLOOD_TOOLCHAIN"
+run packages blood pkg fetch && run check blood check && ok "checks" || exit 1
+blood lint >"$log/lint.log" 2>&1
+number lint_warnings "$(grep -c ': warning lint' "$log/lint.log")" most
+for p in "svan.main svan" "svan.web.main svan-web" "svan.update.main svan-update" "svan.sim.replaycheck.main v-replay" \
+         "svan.sim.checks.main v-checks" "svan.sim.compare.main v-compare" "svan.sim.pace.main v-pace" "svan.solve.speed.main v-solve" \
+         "svan.sim.referee.main v-referee" "svan.sim.fulldisk.main v-full"; do
+    set -- $p; run "build-$2" blood build --release "$1" -o "target/$2" || exit 1
+done
+ok "all programs build"
+
+echo "== right"
+run tests blood test --release --guard
+number tests_passed "$(sed -n 's/.* passed=\([0-9]*\).*/\1/p' "$log/tests.log" | tail -1)" least
+number tests_not_passed "$(sed -n 's/.* failed=\([0-9]*\) skipped=\([0-9]*\) refused=\([0-9]*\).*/\1 \2 \3/p' "$log/tests.log" | tail -1 | awk '{print $1+$2+$3}')" same
+run bot-check target/svan --check && ok "the bot plays a spot by itself"
+run web-check env SVAN_PAGE=src/web/page target/svan-web --check && ok "the page is whole"
+run page-check node tools/page_check.mjs && ok "the page lets no stranger's text become HTML"
+for n in "policy learned" "own instinct"; do
+    set -- $n
+    # The net built into the program is the one in models/, which is the one that was measured.
+    python3 -I - "models/$1.net" "src/engine/$2.blood" <<'P' && ok "models/$1.net is the net built in" || fail "models/$1.net is not the net built in"
+import sys
+net=open(sys.argv[1]).read().split(); code=open(sys.argv[2]).read(); at=code.index('"')+1
+sys.exit(net != code[at:code.rindex('"')].replace('\\n','\n').split())
+P
+done
+
+# Cards, betting rules and side pots against a second opinion that shares no code with ours.
+run referee tools/referee.py target/v-referee 100000 && ok "the referee agrees: $(grep -c " 0 wrong" "$log/referee.log") of 2 parts"
+# A full disk may cost lines, never damage one.
+tools/full_disk.sh target/v-full >"$log/full.log" 2>&1; case $? in 0) ok "a full disk: $(tail -1 "$log/full.log")" ;; 3) warn "a full disk was not tried: $(tail -1 "$log/full.log")" ;; *) fail "a full disk: $(tail -1 "$log/full.log")" ;; esac
+
+# The real program at five tables of a venue of our own: rubbish at one table, and lines cut in the middle of answers.
+tools/pretend_venue.py target/svan cut 75 >"$log/cut.log" 2>&1 & cut=$!
+run rubbish tools/pretend_venue.py target/svan rubbish 40 && ok "rubbish at one table, the others play on: $(sed -n 's/.*hands in all: //p' "$log/rubbish.log") hands"
+wait "$cut" && ok "lines cut in the middle of an answer: every turn answered once" || fail "lines cut in the middle of an answer: $(grep FAULT "$log/cut.log" | head -1)"
+
+if [ -s "$hands" ]; then
+    echo "== the same answers as before, on $hands"
+    run replay target/v-replay "$hands"
+    number replay_"$(wc -l <"$hands")" "$(tr -d ' ' <"$log/replay.log")" same
+    # A build against itself must differ by nothing at all: same cards, same dice, same moves.
+    run itself target/v-compare "$hands" models models models/rival.net 200
+    grep -q '^A minus B over 200 tables: 0\.0 chips' "$log/itself.log" && ok "a build against itself: 0 chips" || fail "a build against itself: $(head -1 "$log/itself.log")"
+    # Every seven-card hand there is, seven cards against the best five of them, and two million random hands of betting.
+    run rules target/v-checks "$hands" models
+    for w in "0 of 9 kinds counted wrong" "0 of 2000000 differ" "0 of 2000000 hands broke a rule"; do
+        grep -q "$w" "$log/rules.log" && ok "$w" || fail "not: $w"
+    done
+else
+    warn "no hands at $hands: tools/setup.sh fetches them. Replaying and comparing were left out"
+fi
+
+run pace target/v-pace 3 1500 1 4
+prints() { sed -n "s/^$1 workers.*print //p" "$log/pace.log" | tr '\n' ' '; }
+[ -n "$(prints 1)" ] && [ "$(prints 1)" = "$(prints 4)" ] && ok "one core or four: the same answers" || fail "the number of cores changes the answers"
+number answers "$(prints 1 | tr -d ' ')" play
+
+echo "== speed"
+for c in 0 3 4 5; do number think_${c}_cards_ms "$(sed -n "s/^4 workers, $c cards.*p50 \([0-9]*\) ms.*/\1/p" "$log/pace.log")" time; done
+run solve target/v-solve 100
+number solve_river_ms "$(sed -n 's/.*: \([0-9]*\) ms.*/\1/p' "$log/solve.log")" time
+number bot_kb "$(($(stat -c %s target/svan) / 1024))" size
+
+echo "== documents and services"
+missing=$(grep -rhoE 'svan(\.[a-z]+)+\.main\b' README.md docs/*.md | sort -u | while read -r m; do
+    f=src/$(echo "${m#svan.}" | sed 's/\.main$//; s,\.,/,g'); [ "$m" = svan.main ] || [ -f "$f.blood" ] || [ -f "$f/main.blood" ] || echo "$m"; done)
+[ -z "$missing" ] && ok "every program the documents name exists" || fail "named in the documents but gone: $missing"
+for d in src/*/; do d=$(basename "$d"); grep -q "\`src/$d\`" docs/layout.md || fail "src/$d is not in docs/layout.md"; done
+if command -v systemd-analyze >/dev/null; then
+    wrong=$(systemd-analyze verify deploy/*.service 2>&1 | grep 'deploy/svan-' || true)
+    [ -z "$wrong" ] && ok "the service files are sound" || fail "$wrong"
+fi
+
+[ "$keep" = 1 ] && [ "$bad" = 0 ] && { cp "$log/now" "$base"; echo "stored in $base"; }
+[ "$bad" = 0 ] && echo "PASS" || { echo "FAIL: details in $log/"; exit 1; }

@@ -1,0 +1,269 @@
+/// The betting rules of no-limit hold'em as a small value that copies fast: the simulator, the
+/// live hand and every imagined hand in the search run on the same code.
+namespace svan.poker
+
+pub const MAX_PLAYERS: u64 = 6
+
+/// Players are numbered 0..n clockwise. Chips are whole.
+@derive(Copy)
+pub struct Table {
+    pub n: u64
+    pub button: u64
+    pub big_blind: i32
+    /// Chips behind.
+    pub stack: [i32; 6]
+    /// Chips put in on this street, and in the whole hand.
+    pub street_in: [i32; 6]
+    pub total_in: [i32; 6]
+    /// One bit per player.
+    pub folded: u32
+    pub all_in: u32
+    /// Acted since the last full raise. Such a player may call a short all-in but not raise it.
+    pub acted: u32
+    /// 0 preflop .. 3 river.
+    pub street: u64
+    /// The highest `street_in`, and the size of the last full raise.
+    pub high: i32
+    pub step: i32
+    pub pot: i32
+    /// Who acts now. `n` when nobody does: the street or the hand is over.
+    pub actor: u64
+    /// Bets and raises on this street, and preflop.
+    pub raises: u32
+    pub pre_raises: u32
+    /// Players who only called the big blind before any raise.
+    pub limpers: u32
+    /// Last player to bet or raise on this street and on the street before; `n` for nobody.
+    pub aggressor: u64
+    pub prev_aggressor: u64
+    /// The pot just before the current bet went in, and how many have called it.
+    pub pot_before_bet: i32
+    pub callers: u32
+}
+
+@inline(always)
+pub fn bit(i: u64) -> u32 { 1u32 << i.to_u32() }
+
+/// Starts a hand. `posts` are the blinds; the last seat to post before the first actor is the
+/// big blind.
+pub fn Table.deal(stacks: [i32], posts: [i32], button: u64, big_blind: i32) -> Table
+    requires stacks.len() >= 2 && stacks.len() <= 6 && posts.len() == stacks.len() && button < stacks.len() {
+    let n = stacks.len()
+    let t = Table {
+        n, button, big_blind,
+        stack: [0i32; 6], street_in: [0i32; 6], total_in: [0i32; 6],
+        folded: 0, all_in: 0, acted: 0, street: 0, high: big_blind, step: big_blind, pot: 0,
+        actor: n, raises: 0, pre_raises: 0, limpers: 0, aggressor: n, prev_aggressor: n,
+        pot_before_bet: 0, callers: 0,
+    }
+    let blind_at: u64 = button
+    let most: i32 = 0
+    for i in 0..n {
+        let p = std.num.min(posts[i], stacks[i])
+        t.stack[i] = stacks[i] - p
+        t.street_in[i] = p
+        t.total_in[i] = p
+        t.pot += p
+        if t.stack[i] == 0 { t.all_in |= bit(i) }
+    }
+    // Clockwise from the button, so that a tie goes to the later seat.
+    for k in 1..=n {
+        let i = (button + k) % n
+        if posts[i] >= most && posts[i] > 0 {
+            most = posts[i]
+            blind_at = i
+        }
+    }
+    t.actor = t.next_from(blind_at)
+    t
+}
+
+@inline(always)
+pub fn Table.live(t: Table, i: u64) -> bool { (t.folded >> i.to_u32()) & 1 == 0 }
+
+/// Not folded and with chips behind.
+@inline(always)
+pub fn Table.can_act(t: Table, i: u64) -> bool { ((t.folded | t.all_in) >> i.to_u32()) & 1 == 0 }
+
+@inline
+pub fn Table.live_count(t: Table) -> u64 {
+    t.n - t.folded.popcount().to_u64()
+}
+
+@inline
+pub fn Table.active_count(t: Table) -> u64 {
+    t.n - (t.folded | t.all_in).popcount().to_u64()
+}
+
+/// The next player after `from` who still has to act, or `n`.
+priv fn Table.next_from(t: Table, from: u64) -> u64 {
+    if t.live_count() <= 1 { return t.n }
+    // One player left with chips and nothing to call: nobody to bet against.
+    let alone = t.active_count() <= 1
+    let i = from
+    for _ in 0..t.n {
+        i += 1
+        if i >= t.n { i = 0 }
+        if t.can_act(i) {
+            let owes = t.street_in[i] < t.high_live(i)
+            if owes || (!alone && (t.acted >> i.to_u32()) & 1 == 0) { return i }
+        }
+    }
+    t.n
+}
+
+/// What `i` must match: the big blind counts in full even when it was posted short, but
+/// nobody has to match more than another live player put in when only all-ins remain.
+@inline
+priv fn Table.high_live(t: Table, i: u64) -> i32 {
+    if t.active_count() > 1 { return t.high }
+    let most: i32 = 0
+    for j in 0..t.n {
+        if j != i && t.live(j) && t.street_in[j] > most { most = t.street_in[j] }
+    }
+    most
+}
+
+/// Chips the actor needs to call, capped by the stack.
+@inline
+pub fn Table.to_call(t: Table) -> i32 {
+    let i = t.actor
+    std.num.min(std.num.max(t.high_live(i) - t.street_in[i], 0), t.stack[i])
+}
+
+/// The most the actor can raise to.
+@inline
+pub fn Table.max_to(t: Table) -> i32 { t.street_in[t.actor] + t.stack[t.actor] }
+
+/// The least a raise must reach (less when it is all-in).
+@inline
+pub fn Table.min_to(t: Table) -> i32 { std.num.min(t.high + t.step, t.max_to()) }
+
+@inline
+pub fn Table.can_raise(t: Table) -> bool {
+    let i = t.actor
+    t.max_to() > t.high && (t.acted >> i.to_u32()) & 1 == 0 && t.active_count() > 1
+}
+
+pub fn Table.fold(mut t: Table) {
+    let i = t.actor
+    t.folded |= bit(i)
+    t.actor = t.next_from(i)
+}
+
+/// Checks when there is nothing to call.
+pub fn Table.call(mut t: Table) {
+    let i = t.actor
+    let pay = t.to_call()
+    if t.street == 0 && t.raises == 0 && pay > 0 { t.limpers += 1 }
+    if pay > 0 { t.callers += 1 }
+    t.pay(i, pay)
+    t.acted |= bit(i)
+    t.actor = t.next_from(i)
+}
+
+/// Bets or raises to a street total. Clamped to what the rules allow.
+pub fn Table.raise_to(mut t: Table, to: i32) {
+    if !t.can_raise() {
+        t.call()
+        return
+    }
+    let i = t.actor
+    let lo = t.min_to()
+    let hi = t.max_to()
+    let total = if to < lo { lo } else if to > hi { hi } else { to }
+    t.pot_before_bet = t.pot
+    t.callers = 0
+    let more = total - t.high
+    t.pay(i, total - t.street_in[i])
+    if more >= t.step {
+        t.step = more
+        t.acted = bit(i)
+    } else {
+        t.acted |= bit(i)
+    }
+    t.high = total
+    t.raises += 1
+    if t.street == 0 { t.pre_raises += 1 }
+    t.aggressor = i
+    t.actor = t.next_from(i)
+}
+
+@inline
+priv fn Table.pay(mut t: Table, i: u64, chips: i32) {
+    t.stack[i] -= chips
+    t.street_in[i] += chips
+    t.total_in[i] += chips
+    t.pot += chips
+    if t.stack[i] == 0 { t.all_in |= bit(i) }
+}
+
+/// Everyone but one folded.
+@inline
+pub fn Table.won_early(t: Table) -> bool { t.live_count() == 1 }
+
+/// Opens the next street. Nobody acts when at most one player has chips left.
+pub fn Table.next_street(mut t: Table) {
+    t.street += 1
+    t.street_in = [0i32; 6]
+    t.acted = 0
+    t.high = 0
+    t.step = t.big_blind
+    t.raises = 0
+    t.prev_aggressor = t.aggressor
+    t.aggressor = t.n
+    t.pot_before_bet = t.pot
+    t.callers = 0
+    t.actor = t.next_from(t.button)
+}
+
+/// Chips each player gets back, given everyone's hand value (ignored for folded players).
+/// Side pots are paid layer by layer; an odd chip goes to the first winner after the button.
+pub fn Table.payout(t: Table, value: [u32; 6]) -> [i32; 6] {
+    let out: [i32; 6] = [0i32; 6]
+    if t.live_count() == 1 {
+        for i in 0..t.n { if t.live(i) { out[i] = t.pot } }
+        return out
+    }
+    let left = t.total_in
+    let base: i32 = 0
+    loop {
+        // The next layer reaches up to the smallest live stake above the last one.
+        let cap: i32 = std.i32.MAX
+        let best: u32 = 0
+        for i in 0..t.n {
+            if t.live(i) && t.total_in[i] > base {
+                if t.total_in[i] < cap { cap = t.total_in[i] }
+                if value[i] > best { best = value[i] }
+            }
+        }
+        if cap == std.i32.MAX { break }
+        let pot: i32 = 0
+        let winners: i32 = 0
+        let last = true
+        for i in 0..t.n {
+            if t.live(i) && t.total_in[i] > cap { last = false }
+            if t.live(i) && t.total_in[i] > base && value[i] == best { winners += 1 }
+        }
+        for i in 0..t.n {
+            // Folded chips above the last live stake belong to the last layer.
+            let take = if last { left[i] } else { std.num.min(left[i], cap - base) }
+            left[i] -= take
+            pot += take
+        }
+        let share = pot / winners
+        let odd = pot - share * winners
+        for k in 1..=t.n {
+            let i = (t.button + k) % t.n
+            if t.live(i) && t.total_in[i] > base && value[i] == best {
+                out[i] += share
+                if odd > 0 {
+                    out[i] += 1
+                    odd -= 1
+                }
+            }
+        }
+        base = cap
+    }
+    out
+}

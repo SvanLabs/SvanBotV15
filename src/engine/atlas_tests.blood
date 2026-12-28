@@ -1,0 +1,82 @@
+namespace svan.engine
+
+test "suits in any order give the same standard board, and hands move with them" {
+    let c = Combos.new()
+    let to = moves(c)
+    let r = svan.poker.Rng.new(4)
+    for _ in 0..400u64 {
+        let board: u64 = 0
+        while board.popcount() < 5 { board |= svan.poker.card_bit(r.below(52).to_u8()) }
+        let (key, turn) = standard(board)
+        assert key.popcount() == 5 && standard(key).0 == key
+        let h = r.below(COMBOS)
+        let there = to[turn * COMBOS + h].to_u64()
+        // The same cards seen with other suits make the same hand and clash with the same boards.
+        assert (c.mask[h] & board == 0) == (c.mask[there] & key == 0)
+        if c.mask[h] & board == 0 { assert svan.poker.evaluate(board | c.mask[h]) == svan.poker.evaluate(key | c.mask[there]) }
+    }
+}
+
+test "there are as many flops and turns as mathematics says" {
+    assert boards(3).len() == BOARDS[0]
+    assert boards(4).len() == BOARDS[1]
+}
+
+/// Whether `best` puts hands in the order of their mean squared share over every way to finish the
+/// board, counted without the atlas.
+fn in_order(c: Combos, board: u64, best: [f32]) -> bool {
+    let sum: Vec<f64> = Vec.filled(COMBOS, 0.0f64)
+    let row: [f32; 1326] = [0.0f32; 1326]
+    let missing = 5 - board.popcount()
+    for x in 0..52u64 { for y in 0..(if missing == 2 { x } else { 1u64 }) {
+        let more: u64 = if missing > 0 { svan.poker.card_bit(x.to_u8()) } else { 0 }
+        if missing == 2 { more |= svan.poker.card_bit(y.to_u8()) }
+        if more & board != 0 || (missing == 0 && x > 0) { continue }
+        c.made(board | more).shares(mut row)
+        for h in 0..COMBOS { sum[h] += row[h].to_f64() * row[h].to_f64() }
+    } }
+    for h in 0..COMBOS {
+        let k = (h * 577 + 11) % COMBOS
+        if c.mask[h] & board != 0 || c.mask[k] & board != 0 { continue }
+        if sum[h] > sum[k] + 1.0e-3 && best[h] <= best[k] { return false }
+        if std.f64.abs(sum[h] - sum[k]) < 1.0e-6 && best[h] != best[k] { return false }
+    }
+    true
+}
+
+test "the atlas agrees with ranking a board by hand" {
+    provide { std.tasks.PoolTasks } {
+        let c = Combos.new()
+        let a = Atlas.new(c)
+        for s in 0..3u64 { assert a.now[s].len() == BOARDS[s] * COMBOS }
+        let r = svan.poker.Rng.new(5)
+        let best: [f32; 1326] = [0.0f32; 1326]
+        let now: [f32; 1326] = [0.0f32; 1326]
+        let by_hand: [f32; 1326] = [0.0f32; 1326]
+        for x in 0..60u64 {
+            let board: u64 = 0
+            while board.popcount() < 3 + x % 3 { board |= svan.poker.card_bit(r.below(52).to_u8()) }
+            a.shares(board, true, mut best)
+            a.shares(board, false, mut now)
+            c.made(board).shares(mut by_hand)
+            // Not close: the same, to the last bit.
+            for h in 0..COMBOS { assert now[h] == by_hand[h] }
+            if x < 6 { assert in_order(c, board, best) }
+        }
+    }
+}
+
+test "a file that is no atlas, or a cut one, is not taken for one" {
+    let c = Combos.new()
+    provide { std.sys.MemFs() } {
+        assert Atlas.read(c, "none.bin").is_none()
+        std.sys.Fs.write("text.bin", std.bytes.of_str("not an atlas at all"))?
+        assert Atlas.read(c, "text.bin").is_none()
+        // The right mark, and nothing after it but a few bytes.
+        let cut: Vec<u8> = []
+        for i in 0..8u64 { cut.push((MARK >> (i * 8) & 255).to_u8()) }
+        for _ in 0..8u64 { cut.push(7) }
+        std.sys.Fs.write("cut.bin", cut)?
+        assert Atlas.read(c, "cut.bin").is_none()
+    }
+}

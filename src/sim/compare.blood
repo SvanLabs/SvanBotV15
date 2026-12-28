@@ -1,0 +1,140 @@
+/// Is this build better? Two builds play the same tables: the same cards, seats and opponents.
+/// `blood run --release svan.sim.compare.main -- data/hands.jsonl models/a models/b models/rival.net 3000`.
+/// After the tables a mode, such as `live` for thinking as long as one live round, and the first table.
+/// Each table is played once per build with the same dice, and we keep the difference in chips
+/// (build A minus build B). Luck that both builds share cancels out, so the error bar is for the
+/// difference alone. A is better only when the 95% interval of that difference lies above zero.
+namespace svan.sim.compare
+
+/// Fewest tables we accept: with fewer, the error bar is not trustworthy.
+pub const MIN_TABLES: u64 = 30
+
+/// The answer, from the 95% interval of the mean difference.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// The whole interval is above zero: A is better.
+    Better
+    /// The whole interval is below zero: A is worse.
+    Worse
+    /// The interval covers zero, or there are too few tables to say.
+    Unclear
+}
+
+@derive(Copy, Show)
+pub struct Verdict {
+    pub tables: u64
+    /// Mean chips per table, A minus B.
+    pub mean: f64
+    /// Standard error of that mean.
+    pub error: f64
+    pub low: f64
+    pub high: f64
+    pub outcome: Outcome
+}
+
+/// Judges paired differences: one per table, A minus B.
+pub fn judge(d: [f32]) -> Verdict {
+    let n = d.len()
+    if n < MIN_TABLES {
+        return Verdict { tables: n, mean: 0.0, error: 0.0, low: 0.0, high: 0.0, outcome: Outcome.Unclear }
+    }
+    let count = n.to_f64()
+    let sum: f64 = 0.0
+    for x in d { sum += x.to_f64() }
+    let mean = sum / count
+    let spread: f64 = 0.0
+    for x in d {
+        let y = x.to_f64() - mean
+        spread += y * y
+    }
+    let error = std.f64.sqrt(spread / (count - 1.0) / count)
+    let low = mean - 1.96 * error
+    let high = mean + 1.96 * error
+    let outcome = if low > 0.0 { Outcome.Better } else if high < 0.0 { Outcome.Worse } else { Outcome.Unclear }
+    Verdict { tables: n, mean, error, low, high, outcome }
+}
+
+/// Only a build that is better with 95% confidence passes.
+pub fn passed(v: Verdict) -> bool { v.outcome == Outcome.Better }
+
+/// The smallest true gain that this many tables would call better four times out of five. An
+/// unclear answer says nothing about gains below it: play more tables, or judge by `regret`.
+pub fn sees(v: Verdict) -> f64 { (1.96 + 0.84) * v.error }
+
+/// Chips build `a` won at this table, minus what build `b` won, with the same cards and dice.
+pub fn difference(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64) -> f32 {
+    svan.sim.arena.play(a, field, s, .Mind, crowd, more, seed) - svan.sim.arena.play(b, field, s, .Mind, crowd, effort, seed)
+}
+
+/// A build from a folder, and after commas what is switched on: `models/a,atlas,apart,doubt=0.5,reach=250`.
+pub fn build(spec: str) -> svan.engine.Brain needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let parts = spec.split(",")
+    let b = svan.sim.arena.load_brain("${parts[0]}/policy.net")?
+    for i in 1..parts.len() {
+        if parts[i] == "apart" { b.apart = true }
+        else if parts[i] == "atlas" { b.atlas = .Some(atlas(b)?) }
+        else if parts[i].starts_with("doubt=") { b.doubt = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_f32() }
+        else if parts[i].starts_with("reach=") { b.reach = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_i32() }
+        else { fail std.sys.io(std.sys.IoKind.Invalid, spec) }
+    }
+    b
+}
+
+/// Kept in a file beside the program's folder: working it out takes 18 seconds of one core.
+fn atlas(b: svan.engine.Brain) -> svan.engine.Atlas needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } { svan.engine.Atlas.keep(b.combos, "target/atlas.bin")? }
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let a = build(args[1])?
+    let b = build(args[2])?
+    // The bots always play with their own net. A folder without one would measure another engine.
+    if a.own.is_none() || b.own.is_none() {
+        std.sys.Stdio.write_out("Both folders need an own.net beside policy.net: nothing was measured.\n")?
+        return
+    }
+    // The opponents take `atlas` too: the same players, looked up instead of ranked each time.
+    let field = svan.sim.arena.load_brain(args[3].split(",")[0])?
+    if args[3].ends_with(",atlas") { field.atlas = .Some(atlas(field)?) }
+    let count = std.num.parse_u64(args[4]) ?? 1000
+    // To measure the counted river alone: A counts, B samples.
+    if args.len() > 5 && args[5] == "river" { a.count = true }
+    let from = svan.sim.train.unseen_from(hands.len())
+    let all = svan.sim.arena.setups(hands, from)
+    // What knowing each person brings: A knows them, B goes by habits. In "people" the stand-ins
+    // are those persons too, each as seen by their own net; in "strangers" they are not.
+    if args.len() > 5 && (args[5] == "people" || args[5] == "strangers" || args[5] == "crowd") {
+        let data = svan.sim.people.sort_hands(a.combos, hands)
+        let truth: Option<svan.sim.people.People> = if args[5] == "strangers" { .None } else { .Some(svan.sim.people.meet(field, hands, data, hands.len(), true)) }
+        svan.sim.people.introduce(mut all, hands, svan.sim.people.meet(a, hands, data, from, true), truth)
+        a.personal = args[5] != "crowd"
+    }
+    let effort = svan.engine.Effort { boards: 24, samples: 192, runs: 4 }
+    let more = effort
+    // What longer thinking is worth: A as long as it gets with many cores, B one live round.
+    if args.len() > 5 && args[5] == "think" {
+        effort = svan.engine.Effort { boards: 48, samples: 1200, runs: 8 }
+        more = svan.engine.Effort { boards: 48, samples: 12000, runs: 8 }
+    }
+    // Both think one round as the live bots do.
+    if args.len() > 5 && args[5] == "live" {
+        effort = svan.engine.Effort { boards: 48, samples: 1200, runs: 8 }
+        more = effort
+    }
+    // Rule players instead of the field's copies: `svan.sim.arena.by_rule`, all four kinds.
+    let crowd = if args.len() > 5 && args[5] == "rules" { svan.sim.arena.Crowd.Rules } else { svan.sim.arena.Crowd.Real }
+    let jobs: Vec<u64> = []
+    // A seventh argument starts at a later table, to repeat a result on fresh ones.
+    let first = if args.len() > 6 { std.num.parse_u64(args[6]) ?? 0 } else { 0 }
+    for i in first..first + count { jobs.push(i) }
+    let t0 = std.perf.now_ns()
+    let diffs = std.tasks.par_map_dynamic(jobs, 8, { i => difference(a, b, field, all[i * 7919 % all.len()], crowd, more, effort, i) })
+    let v = judge(diffs)
+    std.sys.Stdio.write_out("A minus B over ${v.tables} tables: ${v.mean} chips a table, 95% interval ${v.low} to ${v.high} (error ${v.error})\n")?
+    std.sys.Stdio.write_out("So many tables see a gain of ${sees(v)} chips or more, four times out of five\n")?
+    std.sys.Stdio.write_out("${v.outcome}: ${if passed(v) { "PASS" } else { "FAIL" }}, ${(std.perf.now_ns() - t0) / 1000000} ms\n")?
+}

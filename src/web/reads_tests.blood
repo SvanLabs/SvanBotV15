@@ -1,0 +1,16 @@
+namespace svan.web
+
+const HAND2: str = r#"{"deal":{"btn":0,"seats":[[0,"Ann",990,10],[1,"Bo",980,20],[2,"Cy",1000,0]]},"bb":20,"b":"Td2s6d","a":[[2,"r",60],[0,"f",0],[1,"c",40],[1,"x",0],[2,"r",50],[1,"f",0]],"cuts":[3],"sd":{},"won":[2]}"#
+
+test "count_hand on bad line does nothing" {
+    let reads = Map.new<str, Read>()
+    count_hand(mut reads, "not json")
+    assert reads.len() == 0
+}
+
+test "Read.with sums fields" {
+    let a = Read { hands: 1, plays: 2, raises: 3, faced: 4, folds: 5 }
+    let b = Read { hands: 10, plays: 20, raises: 30, faced: 40, folds: 50 }
+    let c = Read.with(a, b)
+    assert c.hands == 11 && c.plays == 22 && c.raises == 33 && c.faced == 44 && c.folds == 55
+}

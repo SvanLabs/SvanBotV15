@@ -1,0 +1,186 @@
+/// Holds the engine's estimates against what really happened to our older bot:
+/// `blood run --release svan.sim.backtest.main -- data/hands.jsonl models/policy.net`.
+/// For each of its decisions we estimate the option it took, and compare with the chips it went
+/// on to win. The older bot plays on less well than the engine assumes of itself, so estimates
+/// may run a little high. The river calls are a clean check: nothing comes after them.
+namespace svan.sim.backtest
+
+struct Hand {
+    time: i64
+    record: svan.api.Record
+    hole: Vec<u8>
+    net: i64
+}
+
+@derive(Copy)
+struct Point {
+    group: u64
+    said: f32
+    got: f32
+    pot: f32
+    /// For a call that ends the betting on the river: the win chance, and whether it won chips.
+    win: f32
+    won: f32
+    /// Bets on the river against one opponent: how often they fold, and how often we then lose
+    /// or win when called, said and seen. -1 where it doesn't apply.
+    fold: f32
+    folded: f32
+    beat: f32
+    size: u64
+}
+
+fn load(data: [u8]) -> Vec<Hand> {
+    let out: Vec<Hand> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        let line = data[at..end]
+        at = end + 1
+        let c = std.json.Cursor.new(line)
+        let net = c.i64_or("net", -999_999_999) ?? -999_999_999
+        let time = c.i64_or("t", 0) ?? 0
+        let hole = try c.field("h")
+        if hole is .Ok(f) {
+            let cards = svan.poker.parse_cards(f.as_str_raw() ?? b"") ?? []
+            let parsed = try svan.engine.read_hand(line)
+            if move parsed is .Ok(h) {
+                if cards.len() == 2 { out.push(Hand { time, record: move h, hole: move cards, net }) }
+            }
+        }
+    }
+    out.sort_by { a, b => a.time.cmp(b.time) }
+    out
+}
+
+fn judge(b: svan.engine.Brain, h: Hand, looks: [[f32; 19]; 6]) -> Vec<Point> {
+    let out: Vec<Point> = []
+    if h.net == -999_999_999 { return out }
+    let r0 = svan.engine.Replay.start(h.record.players, h.record.button, h.record.big_blind)
+    let .Some(r) = r0 else { return out }
+    let k = svan.engine.Track.new(b, r.t, looks, 5)
+    let hand = b.combos.of(h.hole[0], h.hole[1])
+    for a in h.record.acts {
+        if k.g.t.street < a.street.to_u64() {
+            if k.g.t.actor != k.g.t.n || h.record.board.len() < a.street.to_u64() + 2 { break }
+            k.street(b, h.record.board.view_of()[0..k.g.t.street + 3], 24)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || a.seat > 5 || r.at[a.seat.to_u64()].to_u64() != i { break }
+        let to = k.g.t.street_in[i] + a.added.to_i32()
+        let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
+        if h.record.players[i].name == "V14" && did > 0 && !a.forced {
+            let e = svan.engine.Effort { boards: 24, samples: 192, runs: 4, also: if did == 2 { to } else { 0 } }
+            let t = b.think(k, hand, e, a.seat.to_u64() + h.net.abs().to_u64())
+            if t.samples > 0 {
+                let m = if did == 1 { 1 } else { t.count - 1 }
+                let call = k.g.t.to_call() > 0
+                let kind: u64 = if did == 1 { if call { 1 } else { 0 } } else { 2 + svan.engine.size_class(svan.engine.size_kind(k.g.t, to)) }
+                let last = did == 1 && call && k.g.t.street == 3 && k.g.t.live_count() == 2
+                let fold: f32 = -1.0
+                let folded: f32 = 0.0
+                let beat: f32 = 0.0
+                if did == 2 && k.g.t.live_count() == 2 {
+                    let next = k.g
+                    next.raise_to(to)
+                    let j = next.t.actor
+                    if j < next.t.n {
+                        let curve = b.curve(next, k.view, k.looks[j], k.push)
+                        for z in h.record.acts { if z.seat < 6 && r.at[z.seat.to_u64()].to_u64() == j && z.kind is .Fold { folded = 1.0 } }
+                        let own = svan.poker.evaluate(k.seen | b.combos.mask[hand])
+                        let up: f32 = 0.0
+                        let stay: f32 = 0.0
+                        let gone: f32 = 0.0
+                        let all: f32 = 0.0
+                        for c in 0..svan.engine.COMBOS {
+                            if b.combos.mask[c] & (k.seen | b.combos.mask[hand]) != 0 { continue }
+                            let w = k.weight[j * svan.engine.COMBOS + c]
+                            let t = svan.engine.traits(k.g.t.street, k.best[c], k.now[c], b.combos.a[c], b.combos.b[c])
+                            let p = svan.engine.choose(curve, t, true, next.t.can_raise())
+                            all += w
+                            gone += w * p[0]
+                            stay += w * p[1]
+                            if next.t.street == 3 {
+                                let v = svan.poker.evaluate(k.seen | b.combos.mask[c])
+                                if v < own { up += w * p[1] } else if v == own { up += w * p[1] * 0.5 }
+                            }
+                        }
+                        fold = gone / all
+                        beat = up / stay
+                    }
+                }
+                out.push(Point {
+                    fold, folded, beat, size: svan.engine.size_kind(k.g.t, to),
+                    group: k.g.t.street * 8 + kind, said: t.chips[m], pot: k.g.t.pot.to_f32(),
+                    got: (h.net + k.g.t.total_in[i].to_i64()).to_f32(),
+                    win: if last { t.win } else { -1.0 },
+                    won: if h.net + k.g.t.total_in[i].to_i64() > 0 { 1.0 } else { 0.0 },
+                })
+            }
+        }
+        k.act(b, did, to)
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let b = svan.sim.arena.load_brain(args[1])?
+    let hands = load(std.sys.Fs.read(args[0])?)
+    let book = svan.engine.Book.new()
+    let jobs: Vec<(u64, [[f32; 19]; 6])> = []
+    for x in 0..hands.len() {
+        if x >= svan.sim.train.unseen_from(hands.len()) {
+            let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+            for i in 0..std.num.min(hands[x].record.players.len(), 6) { looks[i] = book.get(hands[x].record.players[i].name).look() }
+            jobs.push((x, looks))
+        }
+        book.learn(hands[x].record)
+    }
+    let all = std.tasks.par_map_dynamic(jobs, 8, { j => judge(b, hands[j.0], j.1) })
+    let names: [str; 6] = ["check", "call", "raise small", "raise middle", "raise big", "all-in"]
+    for g in 0..32u64 {
+        let said: Vec<f32> = []
+        let got: Vec<f32> = []
+        for v in all { for p in v { if p.group == g {
+            said.push(p.said / p.pot * 100.0)
+            got.push(p.got / p.pot * 100.0)
+        } } }
+        if said.len() < 40 { continue }
+        let (a, _, _) = svan.sim.arena.sum_up(said)
+        let (c, e, _) = svan.sim.arena.sum_up(got)
+        std.sys.Stdio.write_out("street ${g / 8} ${names[g % 8]}: said $a% of the pot, got $c% ± $e, ${said.len()} times\n")?
+    }
+    for size in 0..8u64 {
+        let n: f32 = 0.0
+        let c: f32 = 0.0
+        let v4: [f32; 4] = [0.0f32; 4]
+        for v in all { for p in v { if p.group / 8 == 3 && p.fold >= 0.0 && p.size == size {
+            n += 1.0
+            v4[0] += p.fold
+            v4[1] += p.folded
+            if p.folded == 0.0 {
+                c += 1.0
+                v4[2] += p.beat
+                v4[3] += p.won
+            }
+        } } }
+        if n > 0.0 { std.sys.Stdio.write_out("river bet $size: fold said ${v4[0] / n} seen ${v4[1] / n} of $n; won when called said ${v4[2] / c} seen ${v4[3] / c} of $c
+")? }
+    }
+    for q in 0..5u64 {
+        let n: f32 = 0.0
+        let said: f32 = 0.0
+        let won: f32 = 0.0
+        for v in all { for p in v { if p.win >= q.to_f32() * 0.2 && p.win < q.to_f32() * 0.2 + 0.2001 {
+            n += 1.0
+            said += p.win
+            won += p.won
+        } } }
+        if n > 0.0 { std.sys.Stdio.write_out("river calls: said ${said / n} won ${won / n}, $n times\n")? }
+    }
+}

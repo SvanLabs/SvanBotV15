@@ -1,0 +1,47 @@
+/// Does the engine get what it expects? In the simulator, where we can choose who sits across:
+/// `target/calib data/hands.jsonl models models/rival.net 6000 192`: hands, engine, opponents,
+/// tables, samples and, if wanted, our stack. With the engine's own opponent net as opponents, any gap is the search's
+/// doing (luck in few samples, later play unlike planned). What another net adds is model error.
+namespace svan.sim.calib
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let field = svan.sim.arena.load_brain(args[2])?
+    let count = std.num.parse_u64(args[3]) ?? 1000
+    let samples = std.num.parse_u64(args[4]) ?? 192
+    let effort = svan.engine.Effort { boards: 24, samples, runs: 4 }
+    let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    let jobs: Vec<u64> = []
+    for i in 0..count { jobs.push(i) }
+    // What our own stack is worth: a sixth argument seats us with that many chips.
+    let stack: i32 = if args.len() > 5 { (std.num.parse_u64(args[5]) ?? 0).to_i32() } else { 0 }
+    if stack > 0 { for s in mut all { s.t.stack[s.hero] = stack - s.t.street_in[s.hero] } }
+    let got = std.tasks.par_map_dynamic(jobs, 8, { i =>
+        let notes: Vec<svan.sim.arena.Note> = []
+        let won = svan.sim.arena.play_noted(b, field, all[i * 7919 % all.len()], .Mind, .Real, effort, i, mut notes)
+        (won, notes)
+    })
+    let chips: Vec<f32> = []
+    for q in got { chips.push(q.0) }
+    let (mean, error, _) = svan.sim.arena.sum_up(chips)
+    std.sys.Stdio.write_out("$mean ± $error chips a table\n")?
+    let names: [str; 3] = ["fold", "check or call", "raise"]
+    for street in 0..4u64 { for facing in [false, true] { for did in 1..3u64 {
+        let said: Vec<f32> = []
+        let gap: Vec<f32> = []
+        for q in got { for n in q.1 { if n.street == street && n.facing == facing && n.did == did {
+            said.push(n.said)
+            gap.push(n.said - (q.0 + n.paid))
+        } } }
+        if said.len() < 40 { continue }
+        let (a, _, _) = svan.sim.arena.sum_up(said)
+        let (g, e, c) = svan.sim.arena.sum_up(gap)
+        std.sys.Stdio.write_out("street $street ${if facing { "facing" } else { "free" }} ${names[did]}: said $a chips, too high by $g ± $e ($c cut), ${said.len()} times\n")?
+    } } }
+}

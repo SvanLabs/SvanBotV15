@@ -1,0 +1,28 @@
+namespace svan.sim.train
+
+test "ours identifies V14 names" {
+    assert ours("V14foo")
+    assert ours("v14bar")
+    assert !ours("V15x")
+}
+
+test "all our bots are ours, however the name is written, and nobody else is" {
+    for name in ["V14", "V14-x", "SvanBotV14", "svanbotv15", "Svanar", "svanism", "SurSvan", "suragunnar"] { assert ours(name) }
+    for name in ["somebody", "svante", "a-player", ""] { assert !ours(name) }
+}
+
+test "older hands don't move the exam" {
+    assert unseen_from(0) == 0 && unseen_from(7) == 6
+    // The hands of 27 December 2026, then with 47,000 older ones before them.
+    assert unseen_from(35204) == 30174
+    assert unseen_from(47000 + 35204) == 47000 + 30174
+}
+
+test "a net's origin names its hands, and changes with them" {
+    let a = origin("1\n2\n", std.bytes.of_str("abc"), 41639, 36609, 28, 3)
+    // The well-known SHA-256 of "abc".
+    assert a.contains("hands ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n")
+    assert a.contains("exam from 36609\n")
+    assert a.contains("seed 3\n")
+    assert a != origin("1\n3\n", std.bytes.of_str("abc"), 41639, 36609, 28, 3)
+}

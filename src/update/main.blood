@@ -1,0 +1,101 @@
+/// Runs the updater, as the same user as the bots and without any right of an administrator: it
+/// stops the bots like Ctrl-C does, and systemd starts what `current` points to by then.
+/// `svan-update --check` tests itself. `svan-update --first` installs what is offered when there
+/// is nothing yet. Environment: `SVAN_HOME`, `SVAN_DATA`, `SVAN_NEXT`, `SVAN_DESK`, `SVAN_SITE`,
+/// and `SVAN_UNITS=--user` when the bots are a user's own systemd units.
+namespace svan.update
+
+const EVERY_S: i64 = 2
+const TEST_NS: u64 = 60_000_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.contains("--check") { return 0 }
+        let at = Places {
+            home: setting("SVAN_HOME", "."),
+            data: setting("SVAN_DATA", "data"),
+            next: setting("SVAN_NEXT", "/srv/svan/next"),
+            desk: setting("SVAN_DESK", "/var/lib/svan-update"),
+        }
+        let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+        provide { http.LiteralLookup, http.Client.Reactor(rest) } {
+            provide { Linux(setting("SVAN_SITE", "http://127.0.0.1:8015/"), setting("SVAN_UNITS", "--system")) } {
+                if args.contains("--first") { first(at) } else { run(at) }
+            }
+        }
+    }
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+/// The first version on a computer: nothing to compare with, so no trial.
+priv fn first(at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, Machine } {
+    if !running(at.home).is_empty() { return 0 }
+    let id = id_of(first_line("${at.next}/version")) ?? ""
+    let why = try {
+        let dir = fetch(at.next, at.home, id)?
+        let bad = Machine.self_test(dir)
+        if bad.is_empty() { point_at(at.home, id)? }
+        bad
+    } catch { Refused { why } => why, std.sys.IoError { kind, path } => "$kind $path" }
+    std.sys.Stdio.eprintln(if why.is_empty() { "installed $id" } else { "$id was not installed: $why" })
+    if why.is_empty() { 0 } else { 1 }
+}
+
+priv fn run(at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Machine } {
+    let u = try { Updater.open(at)? } catch {
+        e => {
+            // systemd starts us again in two seconds.
+            std.sys.Stdio.eprintln("updater: $e")
+            return 1
+        },
+    }
+    // We are one of the programs that get replaced. Only once a version has passed do we hand
+    // over: the old updater judges the new version, never the new one itself.
+    let mine = running(at.home)
+    loop {
+        try { u.step(std.sys.Clock.wall().ns / 1_000_000)? } catch { e => std.sys.Stdio.eprintln("updater: $e") }
+        if u.s.phase == "idle" && running(at.home) != mine { return 0 }
+        std.sys.Clock.sleep(std.time.seconds(EVERY_S))
+    }
+}
+
+pub layer Linux(site: str, units: str): Machine needs { std.sys.Process, std.sys.Stdio, http.Client } {
+    fn pid(unit: str) -> u64 {
+        let cmd = std.sys.command("systemctl")
+        cmd.args = [units.clone(), "show", "--property=MainPID", "--value", unit.clone()]
+        cmd.timeout_ns = 10_000_000_000
+        let out = try { std.sys.Process.run(cmd)?.stdout } catch { _ => return 0 }
+        std.num.parse_u64(out.trim()) ?? 0
+    }
+
+    fn stop(pid: u64, hard: bool) {
+        try { std.sys.Process.kill(pid, if hard { 9 } else { 15 })? } catch { e => std.sys.Stdio.eprintln("stopping process $pid: $e") }
+    }
+
+    fn site_answers() -> bool {
+        try {
+            let req = http.ClientRequest.get(site).with_timeout(http.ClientTimeout { total_ms: 5000 })
+            let _ = http.Client.execute(req)?.filter_status_ok()?
+            true
+        } catch { _ => false }
+    }
+
+    fn self_test(dir: str) -> str {
+        for name in PROGRAMS {
+            let cmd = std.sys.command("$dir/$name")
+            cmd.args = ["--check"]
+            cmd.cwd = dir.clone()
+            cmd.timeout_ns = TEST_NS
+            let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return "$name does not start" }
+            match out.status {
+                .Code { code } => if code != 0 { return "$name failed its own test" },
+                _ => return "$name crashed in its own test",
+            }
+        }
+        ""
+    }
+}

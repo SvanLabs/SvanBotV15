@@ -1,0 +1,203 @@
+/// Do the bots' own estimates come true at real tables? Every decision was logged with what its option
+/// was said to bring from then on; here that is held against what it did bring, with the luck of
+/// all-ins taken out: `blood run --release svan.sim.truth.main -- <hands log> <decisions log> NAME [NAME...]`.
+///
+/// What was said should run a little below what came where the search plays on better than it assumes,
+/// and a little above where it picked the luckiest of many estimates. A gap much larger than its
+/// interval means the engine is wrong about real players in that kind of spot.
+namespace svan.sim.truth
+
+/// So many standard errors before a row is called clear. With 25 rows, one in 20 at 95% would cry wolf
+/// in nearly every report; this keeps it to one report in 20.
+const SURE: f64 = 3.09
+/// A choice that leads by fewer chips than this is a narrow one: a small mistake turns it around.
+const NARROW: f64 = 50.0
+
+/// One decision and what became of it, in chips from the decision on. Folding brings 0.
+@derive(Copy)
+pub struct Case {
+    pub street: u64
+    /// 1 check, 2 call, 3 raise.
+    pub did: u64
+    pub said: f64
+    pub got: f64
+    /// Chips a raise put in, against the pot before it.
+    pub size: f64
+    /// Chips by which a raise beat the best other move, or the other way round. Below 0 there was no choice.
+    pub lead: f64 = -1.0
+    /// Our chance to win if all cards came now, as logged.
+    pub win: f64
+    /// A call on the river that ended the hand: nothing comes after it. Then `share` of the pot is ours.
+    pub last: bool
+    pub share: f64
+}
+
+/// What the log says about one turn: the option chosen, its worth, our chance.
+struct Said {
+    move_: str
+    chips: f64
+    win: f64
+    lead: f64
+}
+
+priv fn said(think: std.json.Value) -> Option<Said> {
+    let move_ = think.get_view("move")?.as_str()?
+    let win = think.get_view("win")?.as_f64()?
+    let options = think.get_view("options")?
+    if !options.is_array() { return .None }
+    let chips: Option<f64> = .None
+    // The best raise and the best of the rest.
+    let raise: Option<f64> = .None
+    let rest: Option<f64> = .None
+    for i in 0u64..options.len() {
+        let row = options.at_view(i)?
+        if !row.is_array() || row.len() < 2 { continue }
+        let name = row.at_view(0)?.as_str() ?? ""
+        let worth = row.at_view(1)?.as_f64()?
+        if name == move_ { chips = .Some(worth) }
+        if name.starts_with("raise") { raise = .Some(std.num.max(raise ?? worth, worth)) }
+        else { rest = .Some(std.num.max(rest ?? worth, worth)) }
+    }
+    let lead = if raise is .Some(a) && rest is .Some(b) { (a - b).abs() } else { -1.0 }
+    .Some(Said { move_: move_.clone(), chips: chips?, win, lead })
+}
+
+/// The thoughts of every hand, in order.
+priv fn thoughts(text: str) -> Map<str, Vec<Said>> {
+    let out = Map.new<str, Vec<Said>>()
+    for line in text.lines() {
+        let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+        let .Some(id) = v.get_view("hand") else { continue }
+        let .Some(think) = v.get_view("think") else { continue }
+        let .Some(s) = said(think) else { continue }
+        let key = id.as_str() ?? ""
+        let list = out.lookup(key) ?? []
+        list.push(s)
+        out.insert(key, list)
+    }
+    out
+}
+
+/// The cases of all hands in which every turn of ours has its thought.
+pub fn cases(hands: str, decisions: str, names: Vec<str>) -> Vec<Case> {
+    let log = svan.sim.results.read(hands, names)
+    let ends = Map.new<str, (i64, f64)>()
+    for p in log.hands { if !p.id.is_empty() && !p.mended { ends.insert(p.id.clone(), (p.net, p.fair)) } }
+    let known = thoughts(decisions)
+    let out: Vec<Case> = []
+    for line in hands.lines() {
+        let parsed = try svan.engine.read_hand(line)
+        let .Ok(h) = parsed else { continue }
+        let id = std.json.Cursor.new(line).str_or("id", "") ?? ""
+        let .Some(end) = ends.lookup(id) else { continue }
+        let .Some(list) = known.lookup(id) else { continue }
+        let seat: u8 = 255
+        let pot: i64 = 0
+        let paid: i64 = 0
+        for p in h.players {
+            pot += p.post
+            if names.contains(std.text.lower(p.name)) {
+                seat = p.seat
+                paid = p.post
+            }
+        }
+        let turns: u64 = 0
+        for a in h.acts { if a.seat == seat && !a.forced { turns += 1 } }
+        if turns != list.len() { continue }
+        let n: u64 = 0
+        for x in 0..h.acts.len() {
+            let a = h.acts[x]
+            if a.seat == seat && !a.forced {
+                let s = list[n]
+                n += 1
+                let did: u64 = if s.move_ == "check" { 1 } else if s.move_ == "call" { 2 } else if s.move_ == "fold" { 0 } else { 3 }
+                if did > 0 {
+                    let got = end.1 + paid.to_f64()
+                    let last = did == 2 && a.street == 3 && x + 1 == h.acts.len()
+                    let all = (pot + a.added).to_f64()
+                    out.push(Case {
+                        street: a.street.to_u64(), did, said: s.chips, got,
+                        size: a.added.to_f64() / std.num.max(pot, 1).to_f64(), win: s.win, lead: s.lead,
+                        last, share: if last { (got + a.added.to_f64()) / all } else { 0.0 },
+                    })
+                }
+            }
+            pot += a.added
+            if a.seat == seat { paid += a.added }
+        }
+    }
+    out
+}
+
+priv fn tenths(x: f64) -> str { svan.sim.results.tenths(x) }
+
+pub fn row(name: str, all: Vec<Case>) -> str {
+    if all.is_empty() { return "" }
+    let gap = svan.stats.Running.new()
+    let told = svan.stats.Running.new()
+    for c in all {
+        gap.add(c.got - c.said)
+        told.add(c.said)
+    }
+    let clear: str = if all.len() >= 30 && gap.mean.abs() > SURE * gap.std_error() { "  <-- clear" } else { "" }
+    "$name: ${all.len()} times, said ${tenths(told.mean)}, came ${tenths(told.mean + gap.mean)}, gap ${tenths(gap.mean)} ± ${tenths(gap.ci95())}$clear\n"
+}
+
+pub fn report(all: Vec<Case>) -> str {
+    let streets: [str; 4] = ["before the flop", "flop", "turn", "river"]
+    let moves: [str; 4] = ["fold", "check", "call", "raise"]
+    let out = "${all.len()} checks, calls and raises, chips from then on, ± is 95%\n"
+    for street in 0u64..4u64 { for did in 1u64..4u64 {
+        let some: Vec<Case> = []
+        for c in all { if c.street == street && c.did == did { some.push(c) } }
+        out.push(row("${streets[street]}, ${moves[did]}", some))
+    } }
+    let edges: [f64; 6] = [0.0, 0.5, 1.0, 2.0, 4.0, 1.0e9]
+    let sizes: [str; 5] = ["up to half the pot", "half to one pot", "one to two pots", "two to four pots", "over four pots"]
+    for i in 0u64..5u64 {
+        let some: Vec<Case> = []
+        for c in all { if c.did == 3 && c.street > 0 && c.size > edges[i] && c.size <= edges[i + 1] { some.push(c) } }
+        out.push(row("raise after the flop, ${sizes[i]}", some))
+    }
+    // The bot picks the best of many estimates, so a narrow choice is where a crooked one shows.
+    for street in 1u64..4u64 { for wide in [false, true] {
+        let how: str = if wide { "clearly ahead" } else { "narrowly ahead" }
+        let some: Vec<Case> = []
+        for c in all { if c.street == street && c.did == 3 && c.lead >= 0.0 && (c.lead >= NARROW) == wide { some.push(c) } }
+        out.push(row("${streets[street]}, raise $how", some))
+    } }
+    for wide in [false, true] {
+        let how: str = if wide { "clearly" } else { "narrowly" }
+        let some: Vec<Case> = []
+        for c in all { if c.street > 0 && c.did < 3 && c.lead >= 0.0 && (c.lead >= NARROW) == wide { some.push(c) } }
+        out.push(row("after the flop, check or call $how better than a raise", some))
+    }
+    // Nothing follows these, and no card is missing: the plainest test there is.
+    let odds = svan.stats.Running.new()
+    let told = svan.stats.Running.new()
+    for c in all { if c.last {
+        odds.add(c.share - c.win)
+        told.add(c.win)
+    } }
+    out.push("river calls that end the hand: ${odds.n} times, chance said ${tenths(told.mean * 100.0)}%, share won ${tenths((told.mean + odds.mean) * 100.0)}% ± ${tenths(odds.ci95() * 100.0)}\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: svan.sim.truth.main -- <hands log> <decisions log> <name> [<name>...]")
+        return 2
+    }
+    let names: Vec<str> = []
+    for i in 2..args.len() { names.push(std.text.lower(args[i])) }
+    try {
+        std.sys.Stdio.write_out(report(cases(std.sys.Fs.read_text(args[0])?, std.sys.Fs.read_text(args[1])?, names)))?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot read the logs")
+            return 1
+        },
+    }
+    0
+}

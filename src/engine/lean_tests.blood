@@ -1,0 +1,6 @@
+namespace svan.engine
+
+test "Lean.new starts with zero evidence" {
+    let l = Lean.new()
+    assert l.evidence() == 0.0
+}

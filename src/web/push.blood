@@ -1,0 +1,100 @@
+/// Live news for the page: `/api/stream` stays open and tells a browser what changed, as it
+/// changes. The page asks `/api/state` once, then gets one small message per change: `bot` with
+/// the one bot that moved, `rest` with the season and the versions. Guests and the owner have a
+/// stream each, built from the same rules as the page (`view.blood`).
+namespace svan.web
+
+const STREAM: u32 = 99
+/// How often we look for something new while somebody watches, and while nobody does.
+const LOOK_MS: i64 = 40
+const DOZE_MS: i64 = 250
+/// The season, the versions and bots gone silent are looked at this often.
+const SLOW_MS: i64 = 1000
+const TOPICS: [str; 2] = ["guest", "owner"]
+
+/// The website with the stream beside it.
+pub layer Live(key: str): http.Exchange needs { http.App, http.SseHub, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add_stream(.Get, "/api/stream", STREAM)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() != STREAM { return .Reply(http.App.handle(mut req)) }
+        let topic: str = if signed_until(req, key, wall_ms()) > 0 { "owner" } else { "guest" }
+        if !http.SseHub.subscribe(meta.conn_id, topic) {
+            return .Reply(http.Response.status(503))
+        }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000 } }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { http.SseHub.unsubscribe_all(meta.conn_id) }
+}
+
+/// What each stream has been told last.
+pub struct Told {
+    priv files: Vec<str> = [],
+    priv bots: Vec<Vec<str>> = [[], []],
+    priv rest: Vec<str> = ["", ""],
+    priv known: Known = Known {},
+    priv looked: i64 = 0,
+}
+
+/// One message: its kind, and what it says.
+@derive(Eq, Show)
+pub struct News {
+    pub topic: str,
+    pub kind: str,
+    pub text: str,
+}
+
+/// Whether it is time for the slow part again.
+pub fn Told.due(t: Told, now: i64) -> bool { now - t.looked >= SLOW_MS }
+
+/// Compares the client's files with what was told, and returns what is new. `more` is the slow
+/// part, when it is due.
+pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<(Known, Version)>) -> Vec<News> {
+    let out: Vec<News> = []
+    let slow = more.is_some()
+    if move more is .Some((known, v)) {
+        t.looked = now
+        t.known = known
+        for i in 0..2u64 {
+            let text = rest_json(t.known, i == 1, v)
+            if text != t.rest[i] {
+                out.push(News { topic: TOPICS[i].clone(), kind: "rest", text: "{\"now\":$now,\"rest\":$text}" })
+                t.rest[i] = text
+            }
+        }
+    }
+    for f in 0..files.len() {
+        if !slow && f < t.files.len() && t.files[f] == files[f] { continue }
+        for i in 0..2u64 {
+            let .Some(text) = bot_json(files[f], t.known, now, i == 1) else { continue }
+            while t.bots[i].len() <= f { t.bots[i].push("") }
+            if text == t.bots[i][f] { continue }
+            out.push(News { topic: TOPICS[i].clone(), kind: "bot", text: "{\"now\":$now,\"bot\":$text}" })
+            t.bots[i][f] = text
+        }
+    }
+    t.files = move files
+    out
+}
+
+/// Watches the files and tells everyone who listens. Runs until its task is cancelled.
+pub fn pulse(data: str, up: Updates) needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
+    let told = Told {}
+    while !std.tasks.scope_cancelled() {
+        if http.SseHub.subscriber_count(TOPICS[0]) + http.SseHub.subscriber_count(TOPICS[1]) == 0 {
+            told = Told {}
+            std.sys.Clock.sleep(std.time.millis(DOZE_MS))
+            continue
+        }
+        let now = wall_ms()
+        let more: Option<(Known, Version)> = if told.due(now) { .Some((load_known(data), up.look())) } else { .None }
+        for n in told.look(live_files(data), now, move more) {
+            http.SseHub.publish(n.topic, http.SseFrame { event: n.kind.clone(), data: n.text.clone() })
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+}

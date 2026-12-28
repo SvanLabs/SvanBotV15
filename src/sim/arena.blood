@@ -1,0 +1,251 @@
+/// Plays the engine against stand-ins for the real field:
+/// `blood run --release svan.sim.arena.main -- data/hands.jsonl models models/policy.net 4000 mind`.
+/// Every table is one that was really dealt, with the same people, stacks and seats. We take the
+/// seat our older bot had. The stand-ins act as the policy net says those people do.
+namespace svan.sim.arena
+
+/// Who sits in our seat.
+@derive(Copy, Eq, Show)
+pub enum Pilot {
+    /// The engine.
+    Mind
+    /// An average member of the field, as a yardstick.
+    Field
+    /// A stand-in for our older bot. Its real result is known, so this checks the simulator.
+    Old
+}
+
+/// Who the others are.
+@derive(Copy, Eq, Show)
+pub enum Crowd {
+    /// Stand-ins for the people who were there.
+    Real
+    /// Simple rule players of a kind the engine wasn't built on.
+    Rules
+}
+
+pub struct Setup {
+    pub t: svan.poker.Table
+    pub hero: u64
+    /// Which record it comes from.
+    pub record: u64
+    pub looks: [[f32; 19]; 6]
+    /// What the engine knows of each person, and how the stand-ins really are. Empty for nothing.
+    pub leans: Vec<svan.engine.Lean> = []
+    pub truth: Vec<svan.engine.Lean> = []
+}
+
+/// Tables from the last part of the hands, with what was known about everyone by then.
+pub fn setups(hands: [svan.api.Record], from: u64) -> Vec<Setup> {
+    let out: Vec<Setup> = []
+    let book = svan.engine.Book.new()
+    for x in 0..hands.len() {
+        if x >= from {
+            if svan.engine.Replay.start(hands[x].players, hands[x].button, hands[x].big_blind) is .Some(r) {
+                let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+                let hero: u64 = 99
+                for i in 0..hands[x].players.len() {
+                    if svan.sim.train.ours(hands[x].players[i].name) { hero = i }
+                    looks[i] = book.get(hands[x].players[i].name).look()
+                }
+                if hero < 6 && r.t.actor < r.t.n { out.push(Setup { t: r.t, hero, record: x, looks }) }
+            }
+        }
+        book.learn(hands[x])
+    }
+    out
+}
+
+/// A player's move by the policy net, given what they hold and what sets them apart (`push`).
+pub fn stand_in(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, push: [f32], mut rng: svan.poker.Rng) -> (u64, i32) {
+    let i = k.g.t.actor
+    let t = svan.engine.traits(k.g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
+    let p = svan.engine.choose(b.curve(k.g, k.view, k.looks[i], push), t, k.g.t.to_call() > 0, k.g.t.can_raise())
+    let a = svan.engine.draw(p, rng.unit())
+    if a > 1 { (2, svan.engine.size_to(k.g.t, a - 2)) } else { (a, 0) }
+}
+
+/// A player with fixed habits: how much of their range they like, and how they bet it.
+/// `kind` 0 calls too much, 1 only plays good hands, 2 bets and shoves at everything, 3 plays
+/// a plain solid game.
+pub fn by_rule(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, kind: u64, mut rng: svan.poker.Rng) -> (u64, i32) {
+    // Place among all hands on this board, not in a range.
+    let u = k.now[hand]
+    let t = k.g.t
+    let call = t.to_call().to_f32()
+    let odds = call / (t.pot.to_f32() + call)
+    let x = rng.unit()
+    let raise: f32 = if kind == 0 { 0.96 } else if kind == 1 { 0.93 } else if kind == 2 { 0.62 } else { 0.85 }
+    let enter: f32 = if kind == 0 { 0.25 } else if kind == 1 { 0.80 } else if kind == 2 { 0.35 } else { 0.68 }
+    let bluff: f32 = if kind == 2 { 0.30 } else if kind == 3 { 0.10 } else { 0.0 }
+    let again = t.raises.to_f32() * 0.04
+    let size: u64 = if kind == 2 { if x < 0.3 { 7 } else { 4 } } else { 3 }
+    if u > raise + again || x < bluff && t.raises < 2 { return (2, svan.engine.size_to(t, size)) }
+    if call == 0.0 { return (1, 0) }
+    let need = if t.street == 0 { enter + (if t.raises > 0 { 0.08 } else { 0.0 }) } else { enter * 0.6 + odds * 0.9 + (if kind == 0 { -0.15 } else { 0.05 }) }
+    if u > need { (1, 0) } else { (0, 0) }
+}
+
+/// Our chips at the end, averaged over ways to finish the board. Same mean, less luck.
+fn all_in(b: svan.engine.Brain, t: svan.poker.Table, hero: u64, hands: [u64; 6], seen: u64, mut rng: svan.poker.Rng) -> f32 {
+    if !t.live(hero) { return t.stack[hero].to_f32() }
+    let used = seen
+    for j in 0..t.n { used |= b.combos.mask[hands[j]] }
+    let sum: f64 = 0.0
+    for _ in 0..200u64 {
+        let board = seen
+        while board.popcount() < 5 {
+            let m = svan.poker.card_bit(rng.below(52).to_u8())
+            if used & m == 0 { board |= m }
+        }
+        let value: [u32; 6] = [0u32; 6]
+        for j in 0..t.n { if t.live(j) { value[j] = svan.poker.evaluate(board | b.combos.mask[hands[j]]) } }
+        sum += t.payout(value)[hero].to_f64()
+    }
+    t.stack[hero].to_f32() + (sum / 200.0).to_f32()
+}
+
+/// What the engine expected at one of its turns. `paid` is what it had put in by then.
+@derive(Copy)
+pub struct Note {
+    pub street: u64
+    /// 0 fold, 1 check or call, 2 raise.
+    pub did: u64
+    pub facing: bool
+    pub said: f32
+    pub pot: f32
+    pub paid: f32
+    /// Standard error of `said`.
+    pub error: f32
+}
+
+/// Plays one table with the cards given by `seed`. Returns our chips won.
+pub fn play(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64) -> f32 {
+    let notes: Vec<Note> = []
+    play_noted(b, field, s, who, crowd, effort, seed, mut notes)
+}
+
+/// The same, and writes down what the engine expected on the way.
+pub fn play_noted(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, mut notes: Vec<Note>) -> f32 {
+    play_watched(b, field, s, who, crowd, effort, seed) { k, _, t =>
+        notes.push(Note {
+            street: k.g.t.street, did: std.num.min(t.best, 2), facing: t.facing, said: t.chips[t.best],
+            pot: k.g.t.pot.to_f32(), paid: k.g.t.total_in[k.g.t.actor].to_f32(), error: t.spread[t.best],
+        })
+    }
+}
+
+/// The same, and shows every decision of the engine to `watch`: the hand so far, our cards and the thought.
+pub fn play_watched(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, watch: (svan.engine.Track, u64, svan.engine.Thought) -> ()) -> f32 {
+    let rng = svan.poker.Rng.new(seed)
+    let deck: [u8; 52] = [0u8; 52]
+    for i in 0..52u64 { deck[i] = i.to_u8() }
+    for i in 0..17u64 {
+        let j = i + rng.below(52 - i)
+        let c = deck[i]
+        deck[i] = deck[j]
+        deck[j] = c
+    }
+    let hands: [u64; 6] = [0u64; 6]
+    for i in 0..s.t.n { hands[i] = b.combos.of(deck[5 + i * 2], deck[6 + i * 2]) }
+    // Each player has their own dice, so another choice of ours changes as little as possible.
+    let dice: [svan.poker.Rng; 6] = [rng; 6]
+    for i in 0..6u64 { dice[i] = svan.poker.Rng.new(rng.next()) }
+    let looks = s.looks
+    if who is .Field { looks[s.hero] = [0.0f32; 19] }
+    if crowd is .Rules { looks = [[0.0f32; 19]; 6] }
+    let k = svan.engine.Track.new(b, s.t, looks, rng.next())
+    if b.personal { k.know(s.leans) }
+    let truth = svan.engine.pushes(s.truth)
+    let start = s.t.stack[s.hero] + s.t.street_in[s.hero]
+    loop {
+        if k.g.t.won_early() { break }
+        let i = k.g.t.actor
+        if i == k.g.t.n {
+            if k.g.t.street == 3 { break }
+            if k.g.t.active_count() <= 1 { return all_in(b, k.g.t, s.hero, hands, k.seen, mut rng) - start.to_f32() }
+            k.street(b, deck[0..k.g.t.street + 3], 24)
+            continue
+        }
+        let did: (u64, i32) = (0, 0)
+        if i == s.hero {
+            if who is .Mind {
+                let t = b.think(k, hands[i], effort, dice[i].next())
+                watch(k, hands[i], t)
+                did = if t.best < 2 { (t.best, 0) } else { (2, t.to[t.best]) }
+            } else { did = stand_in(field, k, hands[i], truth, mut dice[i]) }
+        } else if crowd is .Rules { did = by_rule(b, k, hands[i], (i + seed) % 4, mut dice[i]) }
+        else { did = stand_in(field, k, hands[i], truth, mut dice[i]) }
+        k.act(b, did.0, did.1)
+    }
+    let value: [u32; 6] = [0u32; 6]
+    if !k.g.t.won_early() {
+        let board = svan.poker.set_of(deck[0..5])
+        for j in 0..k.g.t.n { if k.g.t.live(j) { value[j] = svan.poker.evaluate(board | b.combos.mask[hands[j]]) } }
+    }
+    (k.g.t.stack[s.hero] + k.g.t.payout(value)[s.hero] - start).to_f32()
+}
+
+/// Mean, its standard error, and the mean with results over 3,000 chips cut off.
+pub fn sum_up(v: [f32]) -> (f32, f32, f32) {
+    let sum: f64 = 0.0
+    let square: f64 = 0.0
+    let cut: f64 = 0.0
+    for x in v {
+        let y = x.to_f64()
+        sum += y
+        square += y * y
+        cut += std.f64.min(std.f64.max(y, -3000.0), 3000.0)
+    }
+    let n = v.len().to_f64()
+    let mean = sum / n
+    (mean.to_f32(), std.f64.sqrt((square / n - mean * mean) / n).to_f32(), (cut / n).to_f32())
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+/// A net from a file. A damaged one is an error: a random net in its place would be measured as
+/// if it were the build.
+pub fn load_net(path: str) -> svan.engine.Policy needs { std.sys.Fs } fails { std.sys.IoError } {
+    svan.engine.Policy.load(std.bytes.to_str(std.sys.Fs.read(path)?) ?? "") ?? fail std.sys.io(std.sys.IoKind.Invalid, path)
+}
+
+pub fn load_brain(path: str) -> svan.engine.Brain needs { std.sys.Fs } fails { std.sys.IoError } {
+    let policy = load_net(path)?
+    // Our own net lies beside the opponents' net. Without it the engine weighs its later moves itself.
+    let beside = "${path.replace("policy.net", "")}own.net"
+    let own: Option<svan.engine.Policy> = .None
+    let found = try std.sys.Fs.stat(beside)
+    if move found is .Ok(_) { own = .Some(load_net(beside)?) }
+    // More nets for the opponents: policy-2.net and so on.
+    let more: Vec<svan.engine.Policy> = []
+    for i in 2..10u64 {
+        let next = path.replace("policy.net", "policy-$i.net")
+        if next == path { break }
+        let there = try std.sys.Fs.stat(next)
+        if move there is .Ok(_) { more.push(load_net(next)?) } else { break }
+    }
+    svan.engine.Brain { policy: move policy, more: move more, own: move own, combos: svan.engine.Combos.new() }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = load_brain("${args[1]}/policy.net")?
+    let field = load_brain(args[2])?
+    let count = std.num.parse_u64(args[3]) ?? 1000
+    let all = setups(hands, svan.sim.train.unseen_from(hands.len()))
+    let jobs: Vec<u64> = []
+    for i in 0..count { jobs.push(i) }
+    let effort = svan.engine.Effort { boards: 24, samples: 192, runs: 4 }
+    for crowd in [Crowd.Real, Crowd.Rules] {
+        for who in [Pilot.Field, Pilot.Old, Pilot.Mind] {
+            let t0 = std.perf.now_ns()
+            let won = std.tasks.par_map_dynamic(jobs, 8, { i => play(b, field, all[i * 7919 % all.len()], who, crowd, effort, i) })
+            let (mean, error, cut) = sum_up(won)
+            std.sys.Stdio.write_out("${crowd} ${who}: $mean ± $error chips a hand, $cut with big hands cut, ${(std.perf.now_ns() - t0) / 1000000} ms\n")?
+        }
+    }
+}

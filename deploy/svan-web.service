@@ -1,0 +1,32 @@
+# Runs as the user `bots`: whatever version ~bots/svanbot-v15/current points to. See docs/running.md.
+[Unit]
+Description=SvanBot V15 website on localhost:8015
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=bots
+Environment=SVAN_PAGE=page SVAN_NEXT=/srv/svan/next SVAN_DESK=/var/lib/svan-update
+TimeoutStopSec=10
+ExecStart=/bin/sh -c 'cd ~/svanbot-v15/current && SVAN_DATA=$HOME/svanbot-v15/data exec ./svan-web'
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+# A leak or a runaway loop ends this program and systemd starts it again, before it can take the
+# computer with it. It uses about 15 MB.
+MemoryMax=512M
+TasksMax=256
+LimitCORE=0
+# It never needs to change the system, only its own folder.
+ProtectSystem=full
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

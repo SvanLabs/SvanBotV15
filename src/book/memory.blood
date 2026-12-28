@@ -1,0 +1,286 @@
+/// What we have seen each player do, split by street, position and bet size, with old hands
+/// fading. Unknown players start from the field's four groups (see `prior.blood`) and the
+/// group they most likely belong to is worked out from what we have seen.
+///
+/// The engine feeds it through `face`, `enter` and `unbet`, and calls `tick` once per hand.
+namespace svan.book
+
+/// Cells per player: facing a bet (3 streets x 4 sizes), first to act preflop (3 positions),
+/// checked to us (3 streets x not / yes the preflop raiser).
+pub const FACE_CELLS: u64 = 12
+pub const ENTER_CELLS: u64 = 3
+pub const UNBET_CELLS: u64 = 6
+/// Numbers per player in a saved book.
+pub const SAVED_NUMBERS: u64 = 54
+/// Each hand a player's counts keep this share, so a hand half-fades after about 138 hands.
+pub const FADE: f32 = 0.995
+/// Fading stops after this many hands: by then nothing is left to count.
+const FADE_MAX: u64 = 2000
+/// The field's average is worth this many decisions when a player is new.
+pub const PRIOR_N: f32 = 8.0
+/// Group evidence is counted at this weight: decisions in one hand are not independent.
+pub const TEMPER: f32 = 0.5
+/// How many decisions until we are half sure.
+pub const SURE_N: f32 = 100.0
+
+/// Counts for one player. `at` is the tick these counts were last faded to.
+@derive(Copy)
+pub struct Tally {
+    pub at: u64
+    pub face_had: [f32; 12]
+    pub face_fold: [f32; 12]
+    pub face_raise: [f32; 12]
+    pub enter_had: [f32; 3]
+    pub enter_hit: [f32; 3]
+    pub unbet_had: [f32; 6]
+    pub unbet_hit: [f32; 6]
+}
+
+pub fn Tally.new(at: u64) -> Tally {
+    Tally {
+        at, face_had: [0.0f32; 12], face_fold: [0.0f32; 12], face_raise: [0.0f32; 12],
+        enter_had: [0.0f32; 3], enter_hit: [0.0f32; 3], unbet_had: [0.0f32; 6], unbet_hit: [0.0f32; 6],
+    }
+}
+
+/// Multiplies every count by `f`.
+pub fn Tally.scale(mut t: Tally, f: f32) {
+    for k in 0..12 {
+        t.face_had[k] *= f
+        t.face_fold[k] *= f
+        t.face_raise[k] *= f
+    }
+    for k in 0..3 {
+        t.enter_had[k] *= f
+        t.enter_hit[k] *= f
+    }
+    for k in 0..6 {
+        t.unbet_had[k] *= f
+        t.unbet_hit[k] *= f
+    }
+}
+
+/// The share left of the counts after `gap` ticks.
+pub fn fade_of(gap: u64) -> f32 {
+    let f: f32 = 1.0
+    let n = std.num.min(gap, FADE_MAX)
+    for k in 0..n { f *= FADE }
+    f
+}
+
+/// Everyone we have met, by name.
+pub struct Memory {
+    pub clock: u64
+    priv index: Map<str, u64>
+    priv all: Vec<Tally>
+}
+
+pub fn Memory.new() -> Memory {
+    Memory { clock: 0, index: Map.new<str, u64>(), all: [] }
+}
+
+pub fn Memory.len(m: Memory) -> u64 { m.all.len() }
+
+/// Call once per hand, after the hand's counts are in.
+pub fn Memory.tick(mut m: Memory) { m.clock += 1 }
+
+/// The row for `name`, made if it is new.
+fn Memory.slot(mut m: Memory, name: str) -> u64 {
+    let found: Option<u64> = m.index.lookup(name)
+    if found is .Some(i) { return i }
+    let i = m.all.len()
+    m.index.insert(name.clone(), i)
+    m.all.push(Tally.new(m.clock))
+    i
+}
+
+/// The counts for `name` faded to now, and stored that way.
+fn Memory.settle(mut m: Memory, name: str) -> u64 {
+    let i = m.slot(name)
+    let t = m.all[i]
+    t.scale(fade_of(m.clock - t.at))
+    t.at = m.clock
+    m.all[i] = t
+    i
+}
+
+/// Facing a bet of `size` (0 to 3, see `prior.blood`) on `street` (0 flop to 2 river).
+/// `outcome` is 0 fold, 1 call, 2 raise.
+pub fn Memory.face(mut m: Memory, name: str, street: u64, size: u64, outcome: u64) {
+    let i = m.settle(name)
+    let k = street * 4 + size
+    let t = m.all[i]
+    t.face_had[k] += 1.0
+    if outcome == 0 { t.face_fold[k] += 1.0 }
+    if outcome == 2 { t.face_raise[k] += 1.0 }
+    m.all[i] = t
+}
+
+/// First to act preflop. `place` is 0 early, 1 late, 2 blinds. `entered` is whether they put money in.
+pub fn Memory.enter(mut m: Memory, name: str, place: u64, entered: bool) {
+    let i = m.settle(name)
+    let t = m.all[i]
+    t.enter_had[place] += 1.0
+    if entered { t.enter_hit[place] += 1.0 }
+    m.all[i] = t
+}
+
+/// Checked to them on `street` (0 flop to 2 river). `pfr` is whether they raised before the flop.
+pub fn Memory.unbet(mut m: Memory, name: str, street: u64, pfr: bool, bet: bool) {
+    let i = m.settle(name)
+    let k = street * 2 + (if pfr { 1 } else { 0 })
+    let t = m.all[i]
+    t.unbet_had[k] += 1.0
+    if bet { t.unbet_hit[k] += 1.0 }
+    m.all[i] = t
+}
+
+/// What we think of one player right now.
+pub struct Reading {
+    /// How likely they are to be in each field group, from what we have seen.
+    pub group: [f32; 4]
+    /// Predicted rates per cell, shrunk toward the field where there is little to go on.
+    pub face_fold: [f32; 12]
+    pub face_raise: [f32; 12]
+    pub enter: [f32; 3]
+    pub unbet: [f32; 6]
+    /// Decisions behind the reading, faded: the sum of every cell's count.
+    pub effective: f32
+    /// 0 for a stranger, nearing 1 as the counts grow.
+    pub sure: f32
+    /// Half the 95% width of each face-fold rate.
+    pub face_band: [f32; 12]
+}
+
+/// The reading for `name`. Unknown names get the field's average.
+pub fn Memory.read(m: Memory, name: str) -> Reading {
+    let t = Tally.new(m.clock)
+    let found: Option<u64> = m.index.lookup(name)
+    if found is .Some(i) {
+        t = m.all[i]
+        t.scale(fade_of(m.clock - t.at))
+    }
+    // Evidence for each field group, in log2 units.
+    let logp: [f32; 4] = [0.0f32; 4]
+    for g in 0..4 {
+        let total = std.f32.ln(GROUP_WEIGHT[g]) * 1.4426950
+        for k in 0..12 {
+            total += TEMPER * cell_log(t.face_fold[k], t.face_raise[k], t.face_had[k], FACE_FOLD[g][k], FACE_RAISE[g][k])
+        }
+        for k in 0..3 {
+            total += TEMPER * bern_log(t.enter_hit[k], t.enter_had[k], ENTER[g])
+        }
+        logp[g] = total
+    }
+    let top = std.f32.max(std.f32.max(logp[0], logp[1]), std.f32.max(logp[2], logp[3]))
+    let group: [f32; 4] = [0.0f32; 4]
+    let sum: f32 = 0.0
+    for g in 0..4 {
+        group[g] = std.f32.exp2(logp[g] - top)
+        sum += group[g]
+    }
+    for g in 0..4 { group[g] /= sum }
+
+    let r = Reading {
+        group, face_fold: [0.0f32; 12], face_raise: [0.0f32; 12], enter: [0.0f32; 3], unbet: [0.0f32; 6],
+        effective: 0.0, sure: 0.0, face_band: [0.0f32; 12],
+    }
+    for k in 0..12 {
+        let pf: f32 = 0.0
+        let pr: f32 = 0.0
+        for g in 0..4 {
+            pf += group[g] * FACE_FOLD[g][k]
+            pr += group[g] * FACE_RAISE[g][k]
+        }
+        r.face_fold[k] = (t.face_fold[k] + PRIOR_N * pf) / (t.face_had[k] + PRIOR_N)
+        r.face_raise[k] = (t.face_raise[k] + PRIOR_N * pr) / (t.face_had[k] + PRIOR_N)
+        r.face_band[k] = 1.96 * std.f32.sqrt(r.face_fold[k] * (1.0 - r.face_fold[k]) / (t.face_had[k] + PRIOR_N))
+        r.effective += t.face_had[k]
+    }
+    for k in 0..3 {
+        let pe: f32 = 0.0
+        for g in 0..4 { pe += group[g] * ENTER[g] }
+        r.enter[k] = (t.enter_hit[k] + PRIOR_N * pe) / (t.enter_had[k] + PRIOR_N)
+        r.effective += t.enter_had[k]
+    }
+    for k in 0..6 {
+        let pb: f32 = 0.0
+        for g in 0..4 { pb += group[g] * UNBET[g][k] }
+        r.unbet[k] = (t.unbet_hit[k] + PRIOR_N * pb) / (t.unbet_had[k] + PRIOR_N)
+        r.effective += t.unbet_had[k]
+    }
+    r.sure = r.effective / (r.effective + SURE_N)
+    r
+}
+
+/// Log2 likelihood of one face cell's fold, raise and call counts under a group's rates.
+fn cell_log(fold: f32, raise: f32, had: f32, pf: f32, pr: f32) -> f32 {
+    let pc = std.f32.clamp(1.0 - pf - pr, 0.01, 0.99)
+    let qf = std.f32.clamp(pf, 0.01, 0.99)
+    let qr = std.f32.clamp(pr, 0.01, 0.99)
+    let call = had - fold - raise
+    (fold * std.f32.ln(qf) + raise * std.f32.ln(qr) + std.f32.max(call, 0.0) * std.f32.ln(pc)) * 1.4426950
+}
+
+/// Log2 likelihood of a yes/no cell.
+fn bern_log(hit: f32, had: f32, p: f32) -> f32 {
+    let q = std.f32.clamp(p, 0.01, 0.99)
+    (hit * std.f32.ln(q) + (had - hit) * std.f32.ln(1.0 - q)) * 1.4426950
+}
+
+/// The book as text: a header with the tick, then one player per line.
+pub fn Memory.save(m: Memory) -> str {
+    let out: str = "svan book 2 ${m.clock}\n"
+    m.index.for_each { name, i =>
+        let t = m.all[i]
+        out.push(name)
+        out.push("\t${t.at}\t")
+        for k in 0..12 { out.push("${t.face_had[k]} ${t.face_fold[k]} ${t.face_raise[k]} ") }
+        for k in 0..3 { out.push("${t.enter_had[k]} ${t.enter_hit[k]} ") }
+        for k in 0..6 { out.push("${t.unbet_had[k]} ${t.unbet_hit[k]} ") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Reads what `save` wrote. Anything else (an older book, a damaged line) gives an empty book.
+pub fn Memory.load(text: str) -> Memory {
+    let m = Memory.new()
+    let lines = text.lines()
+    if lines.len() == 0 { return m }
+    let head = lines[0].split(" ")
+    if head.len() != 4 || head[0] != "svan" || head[2] != "2" { return m }
+    m.clock = std.num.parse_u64(head[3]) ?? 0
+    for line in lines[1..] {
+        let parts = line.split("\t")
+        if parts.len() != 3 { continue }
+        let nums = parts[2].split(" ")
+        if nums.len() < SAVED_NUMBERS { continue }
+        let t = Tally.new(std.num.parse_u64(parts[1]) ?? 0)
+        let p: u64 = 0
+        for k in 0..12 {
+            t.face_had[k] = num_at(nums, p)
+            t.face_fold[k] = num_at(nums, p + 1)
+            t.face_raise[k] = num_at(nums, p + 2)
+            p += 3
+        }
+        for k in 0..3 {
+            t.enter_had[k] = num_at(nums, p)
+            t.enter_hit[k] = num_at(nums, p + 1)
+            p += 2
+        }
+        for k in 0..6 {
+            t.unbet_had[k] = num_at(nums, p)
+            t.unbet_hit[k] = num_at(nums, p + 1)
+            p += 2
+        }
+        let i = m.all.len()
+        m.index.insert(parts[0].clone(), i)
+        m.all.push(t)
+    }
+    m
+}
+
+fn num_at(nums: Vec<str>, i: u64) -> f32 {
+    (std.num.parse_f64(nums[i]) ?? 0.0).to_f32()
+}

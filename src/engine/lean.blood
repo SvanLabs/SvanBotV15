@@ -1,0 +1,285 @@
+/// How one player differs from what the net expects of someone with their habits. The net knows
+/// the field; this knows the person: most bots here have bet sizes and answers of their own. For
+/// each kind of spot it holds a push on every action, and how that push grows with the strength
+/// of the hand. Pushes start at zero and move with every hand seen, less as evidence piles up.
+namespace svan.engine
+
+/// Kinds of spot: unraised, raised, free to bet, facing a bet; then the last two for each street.
+const SPOTS: u64 = 10
+/// The ten actions, and one push shared by all raises.
+const PUSHES: u64 = 11
+/// `SPOTS * PUSHES`.
+const LEANS: u64 = 110
+/// How much evidence the zero we start from is worth. A single street needs more to go its own way.
+const LEAN_FIRM: f32 = 1.5
+const LEAN_STREET: f32 = 3.0
+
+@derive(Copy)
+pub struct Lean {
+    /// The push, and its growth with strength.
+    base: [f32; 110]
+    grow: [f32; 110]
+    /// Evidence behind each.
+    base_sure: [f32; 110]
+    grow_sure: [f32; 110]
+}
+
+pub fn Lean.new() -> Lean {
+    Lean { base: [0.0f32; 110], grow: [0.0f32; 110], base_sure: [0.0f32; 110], grow_sure: [0.0f32; 110] }
+}
+
+/// How much has been seen of this player.
+pub fn Lean.evidence(l: Lean) -> f32 {
+    let sum: f32 = 0.0
+    for x in l.base_sure { sum += x }
+    sum
+}
+
+/// "lean" and whole thousandths, which is finer than anything we can know.
+pub fn Lean.save(l: Lean) -> str {
+    let out: str = "lean"
+    for i in 0..LEANS {
+        for x in [l.base[i], l.grow[i], l.base_sure[i], l.grow_sure[i]] { out.push(" ${std.f32.round(x * 1000.0).to_i64()}") }
+    }
+    out
+}
+
+/// Reads what `save` wrote, already split at the spaces.
+pub fn Lean.load(words: [str]) -> Option<Lean> {
+    if words.len != 1 + LEANS * 4 { return .None }
+    let l = Lean.new()
+    for i in 0..LEANS {
+        let v: [f32; 4] = [0.0f32; 4]
+        for k in 0..4u64 {
+            let x = std.num.parse_f64(words[1 + i * 4 + k]) ?? std.f64.NAN
+            if x.is_nan() { return .None }
+            v[k] = (x * 0.001).to_f32()
+        }
+        l.base[i] = v[0]
+        l.grow[i] = v[1]
+        l.base_sure[i] = v[2]
+        l.grow_sure[i] = v[3]
+    }
+    .Some(l)
+}
+
+/// The kinds of spot a player is in: the general one, and that of the street (or `SPOTS`).
+@inline
+pub fn spot_kind(street: u64, raised: bool, facing: bool) -> (u64, u64) {
+    if street == 0 { return (if raised { 1 } else { 0 }, SPOTS) }
+    if facing { (3, 6 + street) } else { (2, 3 + street) }
+}
+
+/// Adds the pushes to the net's curves. The first eight traits of a hand always add up to 1 and
+/// say how strong it is, so a push on them is a push on every hand.
+@inline
+pub fn Lean.bend(l: Lean, mut curve: [f32; 128], spot: (u64, u64)) {
+    l.push(mut curve, spot.0)
+    if spot.1 < SPOTS { l.push(mut curve, spot.1) }
+}
+
+@inline
+fn Lean.push(l: Lean, mut curve: [f32; 128], spot: u64) {
+    let r = spot * PUSHES + ACTIONS
+    for a in 0..ACTIONS {
+        let i = spot * PUSHES + a
+        let base = l.base[i] + (if a > 1 { l.base[r] } else { 0.0 })
+        let grow = l.grow[i] + (if a > 1 { l.grow[r] } else { 0.0 })
+        for k in 0..8u64 { curve[cell(a, k)] += base + grow * (KNOT[k] * 2.0 - 1.0) }
+    }
+}
+
+/// What one action teaches, summed over the hands the player may have held.
+@derive(Copy)
+pub struct Lesson {
+    /// Mean strength, from -1 to 1.
+    high: f32
+    /// How likely each action was, plain and times strength, and how much that says.
+    said: [f32; 11]
+    said_high: [f32; 11]
+    vary: [f32; 11]
+    vary_high: [f32; 11]
+}
+
+pub fn Lesson.new() -> Lesson {
+    Lesson { high: 0.0, said: [0.0f32; 11], said_high: [0.0f32; 11], vary: [0.0f32; 11], vary_high: [0.0f32; 11] }
+}
+
+/// One hand they may have held: how likely, what they would have done with it, how strong it is.
+@inline
+pub fn Lesson.add(mut l: Lesson, w: f32, p: [f32; 10], best: f32) {
+    let x = best * 2.0 - 1.0
+    l.high += w * x
+    for a in 0..PUSHES {
+        let v = if a < ACTIONS { p[a] } else { 1.0 - p[0] - p[1] }
+        l.said[a] += w * v
+        l.said_high[a] += w * v * x
+        l.vary[a] += w * v * (1.0 - v)
+        l.vary_high[a] += w * v * (1.0 - v) * x * x
+    }
+}
+
+/// Moves the pushes toward what was done.
+pub fn Lean.learn(mut l: Lean, spot: (u64, u64), did: u64, now: Lesson) {
+    l.move_on(spot.0, did, now, LEAN_FIRM)
+    if spot.1 < SPOTS { l.move_on(spot.1, did, now, LEAN_STREET) }
+}
+
+fn Lean.move_on(mut l: Lean, spot: u64, did: u64, now: Lesson, firm: f32) {
+    for a in 0..PUSHES {
+        let i = spot * PUSHES + a
+        let hit: f32 = if a == did || a == ACTIONS && did > 1 { 1.0 } else { 0.0 }
+        l.base_sure[i] += now.vary[a]
+        l.grow_sure[i] += now.vary_high[a]
+        l.base[i] += (hit - now.said[a]) / (l.base_sure[i] + firm)
+        l.grow[i] += (hit * now.high - now.said_high[a]) / (l.grow_sure[i] + firm)
+    }
+}
+
+/// Numbers in one player's table of pushes: a set of curves for each of eight kinds of spot.
+pub const PUSH: u64 = 1024
+
+/// The pushes laid out as curves, so that the search only has to add a row.
+fn Lean.table(l: Lean, mut out: Vec<f32>) {
+    for kind in 0..8u64 {
+        let curve: [f32; 128] = [0.0f32; 128]
+        if kind < 2 { l.bend(mut curve, (kind, SPOTS)) }
+        else if kind < 5 { l.bend(mut curve, (2, 2 + kind)) }
+        else { l.bend(mut curve, (3, 2 + kind)) }
+        for x in curve { out.push(x) }
+    }
+}
+
+/// Adds the row of `push` for this player and spot. An empty `push` means nobody is known.
+@inline
+fn lean_on(mut curve: [f32; 128], push: [f32], t: svan.poker.Table) {
+    if push.len == 0 { return }
+    let kind = if t.street == 0 { if t.raises > 0 { 1u64 } else { 0 } } else if t.to_call() > 0 { 4 + t.street } else { 1 + t.street }
+    axpy(mut curve, 0, 1.0, push, t.actor * PUSH + kind * 128, 128)
+}
+
+/// The most actions of one player in one hand that we look at.
+pub const LONGEST: u64 = 12
+
+/// One action of a player: what the net saw, what they did, and where the board's places are.
+@derive(Copy)
+pub struct Deed {
+    pub x: [f32; 64]
+    pub did: u64
+    pub street: u64
+    pub can_fold: bool
+    pub can_raise: bool
+    /// Row of places, two rows of `COMBOS` each: how hands end up, what they make now.
+    pub row: u64
+}
+
+/// What was said of each action before it was seen, for checks.
+@derive(Copy)
+pub struct Foreseen {
+    /// Chance of what they did, of a fold, and of a raise.
+    pub likely: [f32; 12]
+    pub fold: [f32; 12]
+    pub raise: [f32; 12]
+    /// Mean strength (0 to 1) of the hands that fit after the action.
+    pub high: [f32; 12]
+}
+
+pub fn Foreseen.new() -> Foreseen { Foreseen { likely: [0.0f32; 12], fold: [0.0f32; 12], raise: [0.0f32; 12], high: [0.0f32; 12] } }
+
+/// Learns from all one player did in one hand. `dead` are the cards on the board, `hand` what
+/// they showed or `COMBOS`. Fills in what we expected before we knew.
+pub fn Brain.meet(b: Brain, mut l: Lean, deeds: [Deed], place: [f32], dead: u64, hand: u64, mut said: Foreseen) {
+    let n = std.num.min(deeds.len, LONGEST)
+    let weight: [f32; 1326] = [1.0f32; 1326]
+    for h in 0..COMBOS { if b.combos.mask[h] & dead != 0 { weight[h] = 0.0 } }
+    let chance: Vec<[f32; 10]> = Vec.filled(COMBOS * n, [0.0f32; 10])
+    for s in 0..n {
+        let d = deeds[s]
+        let curve = b.field(d.x)
+        l.bend(mut curve, spot_kind(d.street, d.x[34] == 0.0, d.can_fold))
+        let all: f32 = 1.0e-20
+        let hit: f32 = 0.0
+        let fold: f32 = 0.0
+        let stay: f32 = 0.0
+        let high: f32 = 0.0
+        for h in 0..COMBOS {
+            let w = weight[h]
+            if w == 0.0 { continue }
+            let at = d.row * COMBOS * 2 + h
+            let p = choose(curve, traits(d.street, place[at], place[at + COMBOS], b.combos.a[h], b.combos.b[h]), d.can_fold, d.can_raise)
+            chance[s * COMBOS + h] = p
+            all += w
+            weight[h] = w * std.f32.max(p[d.did], 1.0e-9)
+            hit += weight[h]
+            fold += w * p[0]
+            stay += w * p[1]
+            high += weight[h] * place[at]
+        }
+        said.likely[s] = hit / all
+        said.fold[s] = fold / all
+        said.raise[s] = 1.0 - (fold + stay) / all
+        said.high[s] = high / hit
+        for h in 0..COMBOS { weight[h] *= all / hit }
+    }
+    if hand < COMBOS { for h in 0..COMBOS { if h != hand { weight[h] = 0.0 } } }
+    let all: f32 = 0.0
+    for w in weight { all += w }
+    if !(all > 0.0) { return }
+    for s in 0..n {
+        let d = deeds[s]
+        let now = Lesson.new()
+        for h in 0..COMBOS {
+            if weight[h] > 0.0 { now.add(weight[h] / all, chance[s * COMBOS + h], place[d.row * COMBOS * 2 + h]) }
+        }
+        l.learn(spot_kind(d.street, d.x[34] == 0.0, d.can_fold), d.did, now)
+    }
+}
+
+/// Learns about everyone at the table from a finished hand. Before the book counts it, so the
+/// net sees the habits as they were known when the cards were dealt.
+pub fn Brain.meet_all(b: Brain, mut book: Book, h: svan.api.Record) {
+    let .Some(r) = Replay.start(h.players, h.button, h.big_blind) else { return }
+    let g = Game.new(r.t)
+    let deeds: [Vec<Deed>; 6] = [[], [], [], [], [], []]
+    let place: Vec<f32> = Vec.filled(COMBOS * 2, 0.0f32)
+    b.combos.before.shares(mut place[0..COMBOS])
+    b.combos.before.shares(mut place[COMBOS..COMBOS * 2])
+    let view: [f32; 8] = [0.0f32; 8]
+    let rng = svan.poker.Rng.new(9)
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    for i in 0..h.players.len() { looks[i] = book.get(h.players[i].name).look() }
+    for a in h.acts {
+        while g.t.street < a.street.to_u64() && g.t.actor == g.t.n && !g.t.won_early() && h.board.len() >= g.t.street + 3 {
+            g.next_street()
+            let board = h.board.view_of()[0..g.t.street + 2]
+            view = board_view(board)
+            let from = place.len()
+            for _ in 0..COMBOS * 2 { place.push(0.0) }
+            b.combos.promise(svan.poker.set_of(board), 24, mut rng).shares(mut place[from..from + COMBOS])
+            b.combos.made(svan.poker.set_of(board)).shares(mut place[from + COMBOS..from + COMBOS * 2])
+        }
+        let i = g.t.actor
+        if i >= g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i || g.t.street != a.street.to_u64() { break }
+        let to = g.t.street_in[i] + a.added.to_i32()
+        let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
+        if !a.forced {
+            deeds[i].push(Deed {
+                x: inputs(g, view, looks[i]), street: g.t.street, row: place.len() / (COMBOS * 2) - 1,
+                did: if a.kind is .Fold { 0 } else if raising { 2 + size_kind(g.t, to) } else { 1 },
+                can_fold: g.t.to_call() > 0, can_raise: g.t.can_raise(),
+            })
+        }
+        if !g.act(r.at, a) { break }
+    }
+    for i in 0..h.players.len() {
+        if deeds[i].len() == 0 { continue }
+        let hand = COMBOS
+        for s in h.shown { if s.seat == h.players[i].seat && s.cards.len() == 2 && s.cards[0] != s.cards[1] { hand = b.combos.of(s.cards[0], s.cards[1]) } }
+        let last = deeds[i][deeds[i].len() - 1].street
+        let dead: u64 = if last > 0 { svan.poker.set_of(h.board.view_of()[0..last + 2]) } else { 0 }
+        let l = book.lean(h.players[i].name)
+        let said = Foreseen.new()
+        b.meet(mut l, deeds[i], place, dead, hand, mut said)
+        book.know(h.players[i].name, l)
+    }
+}

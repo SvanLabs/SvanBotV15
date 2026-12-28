@@ -1,0 +1,21 @@
+namespace svan.api
+
+test "Act default forced is false" {
+    let a = Act { seat: 0, street: 0, kind: Kind.Call, added: 10 }
+    assert !a.forced
+}
+
+test "Player default post is 0" {
+    let p = Player { seat: 1, name: "x", stack: 100 }
+    assert p.post == 0
+}
+
+test "Move round trip equality" {
+    assert Move.Fold == Move.Fold
+    assert Move.RaiseTo(5) == Move.RaiseTo(5)
+}
+
+test "Spot fields" {
+    let s = Spot { hero: 0, button: 0, big_blind: 20, players: [], hole: [], board: [], acts: [], call: 0, min_raise_to: 0, max_raise_to: 0 }
+    assert s.players.len() == 0
+}

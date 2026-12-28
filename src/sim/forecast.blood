@@ -1,0 +1,129 @@
+/// How well do we foresee what real players do? Only real hands, no simulator:
+/// `blood build --release svan.sim.forecast.main -o target/forecast`, then
+/// `target/forecast data/hands.jsonl models`. Before each action we say how likely it is, given
+/// the range that fits what the player did so far. Only the last seventh counts, which the nets
+/// have not seen; `all` at the end counts every hand, for a file of hands no net has seen.
+/// Once by habits alone, once with what we learned of the person before that hand.
+///
+/// With a folder as third argument, `target/forecast data/hands.jsonl models/a models/b`, it says
+/// how much better the first foresees the same actions, with a 95% interval: a gate for the
+/// opponents' nets that no simulator can flatter. Better forecasts still have to win chips.
+///
+/// `models/a@0.99` is that folder with a memory of players that fades at 0.99 instead of 0.997 a count.
+namespace svan.sim.forecast
+
+fn fade_of(spec: str) -> f32 {
+    let parts = spec.split("@")
+    if parts.len() < 2 { return svan.engine.FADE }
+    (std.num.parse_f64(parts[1]) ?? 0.997).to_f32()
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let all = args[args.len() - 1] == "all"
+    let alone = args.len() - (if all { 1u64 } else { 0u64 }) < 3
+    let from = if all { 0 } else { svan.sim.train.unseen_from(hands.len()) }
+    let b = svan.sim.arena.load_brain("${args[1].split("@")[0]}/policy.net")?
+    let data = svan.sim.people.sort_hands(b.combos, hands, fade_of(args[1]))
+    if !alone {
+        let rival = svan.sim.arena.load_brain("${args[2].split("@")[0]}/policy.net")?
+        let theirs = svan.sim.people.sort_hands(b.combos, hands, fade_of(args[2]))
+        for learn in [false, true] {
+            let a = svan.sim.people.meet(b, hands, data, from, learn)
+            let lead = ahead(a, svan.sim.people.meet(rival, hands, theirs, from, learn))
+            let (mean, error, _) = svan.sim.arena.sum_up(lead)
+            std.sys.Stdio.write_out("${if learn { "knowing the person" } else { "by habits alone" }}: ${args[1]} is ahead of ${args[2]} by $mean ± ${1.96 * error} nats a hand, ${lead.len()} hands\n")?
+        }
+        return
+    }
+    let kinds: [str; 4] = ["unraised", "raised", "free to bet", "facing a bet"]
+    for learn in [false, true] {
+        let got = svan.sim.people.meet(b, hands, data, from, learn)
+        let log: [f64; 4] = [0.0f64; 4]
+        let count: [f64; 4] = [0.0f64; 4]
+        for n in got.before {
+            for k in 0..4u64 {
+                log[k] += n.log[k]
+                count[k] += n.count[k]
+            }
+        }
+        let mean = (log[0] + log[1] + log[2] + log[3]) / got.before.len().to_f64()
+        std.sys.Stdio.write_out("${if learn { "knowing the person" } else { "by habits alone" }}: ${mean.to_f32()} nats a hand and player, ${got.before.len()} of them\n")?
+        for k in 0..4u64 { std.sys.Stdio.write_out("  ${kinds[k]}: ${(log[k] / count[k]).to_f32()} an action, ${count[k]}\n")? }
+        for flop in [false, true] { for all_in in [false, true] { shoves(got, flop, all_in)? } }
+        for flop in [false, true] { wars(got, flop)? }
+    }
+}
+
+/// How much likelier `a` found each hand than `b` did, in nats. A hand counts once with all its
+/// players, because their actions hang together.
+pub fn ahead(a: svan.sim.people.People, b: svan.sim.people.People) -> Vec<f32> {
+    let sums: Map<u64, f64> = Map.new<u64, f64>()
+    tally(mut sums, a, 1.0)
+    tally(mut sums, b, -1.0)
+    let out: Vec<f32> = []
+    for (_, x) in sums.entries() { out.push(x.to_f32()) }
+    out
+}
+
+fn tally(mut sums: Map<u64, f64>, p: svan.sim.people.People, sign: f64) {
+    for n in p.before {
+        let hand = n.who / 8
+        sums.insert(hand, (sums.lookup(hand) ?? 0.0) + sign * (n.log[0] + n.log[1] + n.log[2] + n.log[3]))
+    }
+}
+
+/// Answers to a raise before the flop, or to a bet after it, by price: said and seen. Behind the
+/// share of folds is its standard error.
+fn shoves(got: svan.sim.people.People, flop: bool, all_in: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let top: [f32; 9] = [2.5, 4.5, 8.0, 15.0, 30.0, 60.0, 120.0, 250.0, 1.0e9]
+    for b in 0..9u64 {
+        let low: f32 = if b == 0 { 0.0 } else { top[b - 1] }
+        let n: f32 = 0.0
+        let v: [f32; 7] = [0.0f32; 7]
+        for p in got.before { for a in p.answers {
+            if a.call < low || a.call >= top[b] || a.all_in != all_in || (a.street > 0) != flop { continue }
+            n += 1.0
+            v[0] += a.fold
+            v[1] += if a.did == 0 { 1.0 } else { 0.0 }
+            v[2] += a.raise
+            v[3] += if a.did > 1 { 1.0 } else { 0.0 }
+            if a.did == 1 && a.shown >= 0.0 {
+                v[4] += 1.0
+                v[5] += a.high
+                v[6] += a.shown
+            }
+        } }
+        if n < 20.0 { continue }
+        let seen = v[1] / n
+        std.sys.Stdio.write_out("  ${if flop { "after" } else { "before" }} the flop, to call ${low}-${top[b]} bb${if all_in { ", all they have" } else { "" }}: fold said ${v[0] / n} seen $seen ± ${std.f32.sqrt(seen * (1.0 - seen) / n)}, raise said ${v[2] / n} seen ${v[3] / n}, $n times; callers' strength said ${v[5] / v[4]} shown ${v[6] / v[4]}, ${v[4]}\n")?
+    }
+}
+
+/// The same by how often it was raised already, for bets of some weight.
+fn wars(got: svan.sim.people.People, flop: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let top: [f32; 6] = [10.0, 30.0, 60.0, 120.0, 250.0, 1.0e9]
+    for raises in 1..5u64 { for b in 1..6u64 {
+        let n: f32 = 0.0
+        let v: [f32; 5] = [0.0f32; 5]
+        for p in got.before { for a in p.answers {
+            if a.raises != raises || a.call < top[b - 1] || a.call >= top[b] || (a.street > 0) != flop { continue }
+            n += 1.0
+            v[0] += a.fold
+            v[1] += if a.did == 0 { 1.0 } else { 0.0 }
+            if a.did == 1 && a.shown >= 0.0 {
+                v[2] += 1.0
+                v[3] += a.high
+                v[4] += a.shown
+            }
+        } }
+        if n < 10.0 { continue }
+        let seen = v[1] / n
+        std.sys.Stdio.write_out("  ${if flop { "after" } else { "before" }} the flop, raised $raises times${if raises == 4 { " or more" } else { "" }}, to call ${top[b - 1]}-${top[b]} bb: fold said ${v[0] / n} seen $seen ± ${1.96 * std.f32.sqrt(seen * (1.0 - seen) / n)}, $n times; callers' strength said ${v[3] / v[2]} shown ${v[4] / v[2]}, ${v[2]}\n")?
+    } }
+}

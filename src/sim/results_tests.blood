@@ -1,0 +1,86 @@
+/// Made-up hands. Alfa is ours.
+namespace svan.sim.results
+
+const WIN: str = r#"{"deal":{"btn":0,"seats":[[0,"Alfa",1000,0],[1,"bravo",990,10],[2,"charlie",980,20]]},"bb":20,"b":"","a":[[0,"r",60],[1,"f",0],[2,"f",0]],"cuts":[],"sd":{},"won":[0],"id":"h1","v":"v1"}"#
+
+/// Bravo is all in for 100 on the turn with three sevens, alfa (aces) and charlie (kings) for 300:
+/// a main pot of 300 and a side pot of 400.
+priv fn side_pot(river: str, id: str, forced: str) -> str {
+    r#"{"deal":{"btn":0,"seats":[[0,"alfa",300,0],[1,"bravo",90,10],[2,"charlie",280,20]]},"bb":20,"b":"Kh7d4s2cRIVER","a":[[0,"c",20],[1,"c",10],[2,"x",0],[1,"x",0],[2,"x",0],[0,"x",0],[1,"r",80],[2,"r",280],[0,"c",280]],"cuts":[3,6,9],"forced":[FORCED],"sd":{"0":"AhAs","1":"7c7h","2":"KdQd"},"won":[],"v":"v1","id":"ID"}"#
+        .replace("RIVER", river).replace("FORCED", forced).replace("ID", id)
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-6 }
+
+test "a plain win is the blinds, and no luck is taken out" {
+    let log = read(WIN, ["alfa"])
+    assert log.hands.len() == 1 && log.bad == 0
+    let h = log.hands[0]
+    assert h.net == 30 && h.fair == 30.0 && !h.allin && h.turns == 1
+    assert h.id == "h1" && h.version == "v1"
+    // 30 chips are 1.5 big blinds.
+    assert row("all", log.hands, .None).starts_with("all: 1 hands, 30 chips, 150.0 ± 0.0 bb/100")
+}
+
+test "an all-in with a side pot is worth the same whichever river came" {
+    // 42 rivers are left. Alfa wins the side pot on all but two kings and three queens, and the
+    // main pot on two aces: (37 * 400 + 2 * 300) / 42 back for the 300 put in.
+    let fair = 15400.0 / 42.0 - 300.0
+    let rivers: [(str, i64); 3] = [("9c", 100), ("Ac", 400), ("Kc", -300)]
+    for r in rivers {
+        let log = read(side_pot(r.0, "h2", ""), ["alfa"])
+        assert log.hands.len() == 1
+        assert log.hands[0].net == r.1 && log.hands[0].allin
+        assert near(log.hands[0].fair, fair)
+    }
+}
+
+test "an all-in that an old log wrote as 0 chips counts as the whole stack" {
+    let whole = side_pot("9c", "h2", "")
+    let lost = whole.replace("[0,\"c\",280]", "[0,\"c\",0]")
+    assert lost != whole
+    let log = read(lost, ["alfa"])
+    assert log.bad == 0 && log.hands.len() == 1
+    assert log.hands[0].net == 100 && log.hands[0].mended
+}
+
+test "all boards for two cards, a fixed sample above that" {
+    let .Some(cards) = svan.poker.parse_cards("AhAsKdQd7d4s2c") else { fail std.NotFound {} }
+    let known = svan.poker.set_of(cards)
+    assert runouts(known, 1).len() == 45
+    assert runouts(known, 2).len() == 990
+    let some = runouts(known, 5)
+    assert some.len() == 2000 && some == runouts(known, 5)
+    for b in some { assert b.popcount() == 5 && b & known == 0 }
+}
+
+test "turns without thought: not the forced ones, and a null thought is none" {
+    // Alfa acts three times in each: h2 has two decisions, h3 two and a forced turn.
+    let text = "$WIN\n${side_pot("9c", "h2", "")}\n${side_pot("9c", "h3", "8")}"
+    let thought = thoughts(r#"{"hand":"h2","think":{"move":"call"}}
+{"hand":"h2","think":null}
+{"hand":"h2","think":{"move":"check"}}
+{"hand":"h3","think":{"move":"call"}}
+{"hand":"h3","think":{"move":"check"}}
+{"hand":"h3","thi"#)
+    let log = read(text, ["other", "alfa"])
+    // h1, the first hand of its version, has no decision at all.
+    assert thoughtless(log.hands, thought) == Thoughtless { hands: 2, turns: 2, first: 1 }
+    assert report(log, thought).contains("turns without thought: 2 in 2 of 3 hands with a number, 1 of them")
+}
+
+test "lines that can't be used are counted, not guessed at" {
+    let text = "$WIN\n{\"deal\"\n${WIN.replace("Alfa", "delta")}"
+    let log = read(text, ["alfa"])
+    assert log.hands.len() == 1 && log.bad == 1 && log.absent == 1
+}
+
+test "one decimal, rounded away from zero" {
+    assert tenths(-0.04) == "0.0" && tenths(-12.36) == "-12.4" && tenths(3.0) == "3.0"
+}
+
+test "turns played without thinking are counted by the reason the bot gave" {
+    let log = "{\"hand\":\"h1\",\"safe\":\"no cards\"}\n{\"hand\":\"h2\",\"think\":{\"move\":\"fold\"}}\nbroken\n{\"hand\":\"h3\",\"safe\":\"no cards\"}\n"
+    assert excuses(log) == "played safe, no cards: 2 times\n"
+    assert thoughts(log).len() == 1
+}

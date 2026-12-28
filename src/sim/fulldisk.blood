@@ -1,0 +1,17 @@
+/// Our side of `tools/full_disk.sh`: appends lines until the disk is full, makes room, appends one more.
+namespace svan.sim.fulldisk
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.os.args()[0]
+    let row = "x".repeat(700)
+    let n: u64 = 0
+    let failed: u64 = 0
+    for i in 0..200u64 {
+        try {
+            svan.client.append_line("$dir/hands.jsonl", "{\"n\":$i,\"row\":\"$row\"}")?
+            n += 1
+        } catch { std.sys.IoError { .. } => failed += 1 }
+    }
+    std.sys.Stdio.write_out("written $n, refused $failed\n")?
+    std.sys.Fs.remove("$dir/ballast")?
+    svan.client.append_line("$dir/hands.jsonl", "{\"n\":999}")?
+}

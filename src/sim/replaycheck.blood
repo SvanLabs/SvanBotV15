@@ -1,0 +1,49 @@
+/// Replays every stored hand and compares with the venue: `blood run --release svan.sim.replaycheck.main -- data/hands.jsonl`.
+namespace svan.sim.replaycheck
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let data = std.sys.Fs.read(args[0])?
+    let hands: u64 = 0
+    let unread: u64 = 0
+    let stuck: u64 = 0
+    let unfinished: u64 = 0
+    let pot_off: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        let line = data.view_of()[at..end]
+        at = end + 1
+        let parsed = try svan.engine.read_hand(line)
+        let .Ok(h) = parsed else {
+            unread += 1
+            continue
+        }
+        hands += 1
+        let .Some(r) = svan.engine.Replay.start(h.players, h.button, h.big_blind) else {
+            unread += 1
+            continue
+        }
+        let ok = true
+        for a in h.acts { if ok && !r.act(a) { ok = false } }
+        if !ok {
+            stuck += 1
+            continue
+        }
+        if !(r.t.won_early() || (r.t.actor == r.t.n && (r.t.street == 3 || r.t.active_count() <= 1))) { unfinished += 1 }
+        // The venue doesn't count a bet nobody called.
+        let most: i32 = 0
+        let next: i32 = 0
+        for i in 0..r.t.n {
+            let x = r.t.total_in[i]
+            if x > most {
+                next = most
+                most = x
+            } else if x > next { next = x }
+        }
+        let pot = std.json.Cursor.new(line).i64_or("pot", 0) ?? 0
+        if (r.t.pot - (most - next)).to_i64() != pot { pot_off += 1 }
+    }
+    std.sys.Stdio.write_out("hands $hands, unread $unread, stuck $stuck, unfinished $unfinished, other pot $pot_off\n")?
+}

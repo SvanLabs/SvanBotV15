@@ -1,0 +1,72 @@
+/// Hand strength from bit arithmetic: no lookup tables.
+namespace svan.poker
+
+@inline(always)
+priv fn top(x: u32) -> u32 { 0x8000_0000u32 >> x.leading_zeros() }
+
+/// The `n` highest bits of `x`.
+@inline(always)
+priv fn keep(x: u32, n: u32) -> u32 {
+    let y = x
+    while y.popcount() > n { y &= y - 1 }
+    y
+}
+
+/// The top card of the best straight as a bit (five-high = bit 3), or 0.
+@inline(always)
+pub fn straight_top(ranks: u32) -> u32 {
+    let w = (ranks << 1) | (ranks >> 12)
+    let r = w & (w >> 1) & (w >> 2) & (w >> 3) & (w >> 4)
+    if r == 0 { 0 } else { top(r) << 3 }
+}
+
+/// Value of the best five of 5 to 7 cards. Higher wins, equal ties. `value >> 26` is the kind:
+/// 0 high card, 1 pair, 2 two pair, 3 trips, 4 straight, 5 flush, 6 full house, 7 quads,
+/// 8 straight flush.
+@inline
+pub fn evaluate(cards: u64) -> u32 {
+    let s0 = (cards & 0x1fff).to_u32()
+    let s1 = ((cards >> 16) & 0x1fff).to_u32()
+    let s2 = ((cards >> 32) & 0x1fff).to_u32()
+    let s3 = ((cards >> 48) & 0x1fff).to_u32()
+    let suited: u32 = if s0.popcount() >= 5 { s0 }
+        else if s1.popcount() >= 5 { s1 }
+        else if s2.popcount() >= 5 { s2 }
+        else if s3.popcount() >= 5 { s3 }
+        else { 0 }
+    if suited != 0 {
+        let run = straight_top(suited)
+        if run != 0 { return (8u32 << 26) | run }
+        return (5u32 << 26) | keep(suited, 5)
+    }
+    let all = s0 | s1 | s2 | s3
+    // Add the four suits up, bit by bit: `ones` and `twos` are the binary digits of the count.
+    let x = s0 ^ s1
+    let y = s2 ^ s3
+    let both01 = s0 & s1
+    let both23 = s2 & s3
+    let ones = x ^ y
+    let twos = (both01 ^ both23) | (x & y)
+    let quads = both01 & both23
+    if quads != 0 {
+        return (7u32 << 26) | (quads << 13) | top(all ^ quads)
+    }
+    let trips = ones & twos
+    let pairs = twos & (ones ^ 0x1fff)
+    if trips != 0 {
+        let t = top(trips)
+        let rest = (trips ^ t) | pairs
+        if rest != 0 { return (6u32 << 26) | (t << 13) | top(rest) }
+        let run = straight_top(all)
+        if run != 0 { return (4u32 << 26) | run }
+        return (3u32 << 26) | (t << 13) | keep(all ^ t, 2)
+    }
+    let run = straight_top(all)
+    if run != 0 { return (4u32 << 26) | run }
+    if pairs == 0 { return keep(all, 5) }
+    let hi = top(pairs)
+    let low = pairs ^ hi
+    if low == 0 { return (1u32 << 26) | (hi << 13) | keep(all ^ hi, 3) }
+    let two = hi | top(low)
+    (2u32 << 26) | (two << 13) | top(all ^ two)
+}

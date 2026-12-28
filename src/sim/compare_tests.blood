@@ -1,0 +1,63 @@
+namespace svan.sim.compare
+
+fn same(n: u64, x: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push(x) }
+    out
+}
+
+test "equal results are not better or worse" {
+    let v = judge(same(100, 0.0))
+    assert v.tables == 100 && v.mean == 0.0 && v.error == 0.0
+    assert v.outcome == Outcome.Unclear && !passed(v)
+}
+
+test "a build that wins every table is better and passes" {
+    let v = judge(same(100, 5.0))
+    assert v.mean == 5.0 && v.error == 0.0
+    assert v.outcome == Outcome.Better && passed(v)
+}
+
+test "a build that loses every table is worse and fails" {
+    let v = judge(same(100, -5.0))
+    assert v.outcome == Outcome.Worse && !passed(v)
+}
+
+test "alternating wins and losses cancel and stay unclear" {
+    let d: Vec<f32> = []
+    for i in 0..100u64 { d.push(if i % 2 == 0 { 10.0 } else { -10.0 }) }
+    let v = judge(d)
+    assert v.mean == 0.0 && v.outcome == Outcome.Unclear
+}
+
+test "the error bar matches the sample spread" {
+    // Values of +100 and -100 give mean 0 and sample variance 10000 * 100 / 99, so error sqrt(10000 / 99).
+    let d: Vec<f32> = []
+    for i in 0..100u64 { d.push(if i % 2 == 0 { 100.0 } else { -100.0 }) }
+    let v = judge(d)
+    let want = std.f64.sqrt(10000.0 * 100.0 / 99.0 / 100.0)
+    assert std.f64.abs(v.error - want) < 1e-9
+    assert v.low < 0.0 && v.high > 0.0
+}
+
+test "too few tables give no verdict" {
+    let v = judge(same(MIN_TABLES - 1, 50.0))
+    assert v.outcome == Outcome.Unclear && !passed(v)
+    assert judge(same(MIN_TABLES, 50.0)).outcome == Outcome.Better
+}
+
+test "a true gain as large as the gate says it sees passes four times out of five" {
+    let v = judge(same(100, 0.0))
+    assert sees(v) == 0.0
+    // Error 1 a mean: draws of a mean 2.8 errors above zero pass when they land above 1.96.
+    let one = Verdict { tables: 100, mean: 0.0, error: 1.0, low: 0.0, high: 0.0, outcome: Outcome.Unclear }
+    let r = svan.poker.Rng.new(3)
+    let hit: f64 = 0.0
+    for _ in 0..20000u64 {
+        // Twelve even draws added up are close to a normal one.
+        let x: f64 = -6.0
+        for _ in 0..12u64 { x += r.unit().to_f64() }
+        if sees(one) + x > 1.96 { hit += 1.0 }
+    }
+    assert std.f64.abs(hit / 20000.0 - 0.8) < 0.02
+}

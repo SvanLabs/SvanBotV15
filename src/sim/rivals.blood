@@ -1,0 +1,339 @@
+/// Opponents that share nothing with the engine but the rules and the evaluator: no nets, no
+/// ranges, no `Track`. Each one judges only its own cards, by playing the board out against
+/// random hands. The engine sits in through its front door, as it does live.
+/// `blood run --release svan.sim.rivals.main -- 4000 1`: hands per field, and seed. A third word,
+/// `maniacs`, plays that field alone and shows every sitting, to pair two builds by sitting. With
+/// `hunters` the engine meets players who each go for one of its known weaknesses.
+///
+/// Every field is played twice on the same deals, once with the engine in seat 0 and once with
+/// the plain `Solid` player there, so the difference says what the engine adds.
+namespace svan.sim.rivals
+
+const BB: i32 = 20
+const STACK: i32 = 2000
+/// Hands at one table before it starts afresh. The engine's memory lasts this long.
+const SITTING: u64 = 250
+/// Deals played out to judge a hand.
+const TRIALS: u64 = 120
+
+@derive(Copy, Eq, Show)
+pub enum Style {
+    /// Plays by equity and price, and bets when well ahead.
+    Solid
+    /// Only good hands.
+    Rock
+    /// Calls with almost anything and seldom raises.
+    Caller
+    /// Raises and shoves far too often.
+    Maniac
+    /// Solid, and raises big with half of all hands when somebody only limped in.
+    Punisher
+    /// Solid, and bets most of the time when it was checked to, on every street.
+    Barreler
+    /// Solid, and hides good hands: checks and calls with them, and raises on the river.
+    Trapper
+    /// Solid, with bets and raises of the smallest size there is, and many of them.
+    Nibbler
+    /// Solid for the first half of a sitting, then a maniac.
+    Shifter
+}
+
+/// Who sits in seat 0.
+@derive(Copy, Eq, Show)
+pub enum Pilot {
+    Engine
+    Plain
+}
+
+/// How often `cards` wins against `others` random hands, ties shared.
+fn equity(cards: u64, board: u64, others: u64, mut r: svan.poker.Rng) -> f32 {
+    let won: f32 = 0.0
+    for _ in 0..TRIALS {
+        let used = cards | board
+        let full = board
+        while full.popcount() < 5 { full |= fresh(mut used, mut r) }
+        let mine = svan.poker.evaluate(full | cards)
+        let best = true
+        let shared: f32 = 1.0
+        for _ in 0..others {
+            let theirs = svan.poker.evaluate(full | fresh(mut used, mut r) | fresh(mut used, mut r))
+            if theirs > mine { best = false }
+            if theirs == mine { shared += 1.0 }
+        }
+        if best { won += 1.0 / shared }
+    }
+    won / TRIALS.to_f32()
+}
+
+fn fresh(mut used: u64, mut r: svan.poker.Rng) -> u64 {
+    loop {
+        let m = svan.poker.card_bit(r.below(52).to_u8())
+        if used & m == 0 {
+            used |= m
+            return m
+        }
+    }
+}
+
+/// A rule player's move: the act and, for a raise, the total.
+fn rule(style: Style, t: svan.poker.Table, cards: u64, board: u64, mut r: svan.poker.Rng) -> (svan.api.Kind, i32) {
+    let others = t.live_count() - 1
+    let eq = equity(cards, board, others, mut r)
+    // Strength against an even share: 1 is average, 2 is twice as good.
+    let strong = eq * (others + 1).to_f32()
+    let call = t.to_call().to_f32()
+    let price = call / (t.pot.to_f32() + call)
+    let x = r.unit()
+    let checked = t.to_call() == 0
+    let limped = t.street == 0 && t.raises == 0 && t.limpers > 0
+    let (value, stay, bluff, size): (f32, f32, f32, f32) = match style {
+        .Solid => (1.55, 1.05, 0.08, 0.66)
+        .Rock => (1.80, 1.35, 0.0, 0.75)
+        .Caller => (2.60, 0.55, 0.0, 0.50)
+        .Maniac => (1.05, 0.70, 0.35, 1.20)
+        .Punisher => if limped { (1.00, 1.05, 0.10, 1.50) } else { (1.55, 1.05, 0.08, 0.66) }
+        .Barreler => (1.55, 1.05, if checked { 0.60 } else { 0.08 }, 0.75)
+        .Trapper => (if t.street < 3 { 9.0 } else { 1.45 }, 1.05, 0.0, 1.00)
+        .Nibbler => (1.35, 1.00, 0.35, 0.0)
+        .Shifter => (1.55, 1.05, 0.08, 0.66)
+    }
+    // Every raise already made says the others have more.
+    let again = t.raises.to_f32() * (if style is .Maniac { 0.05 } else { 0.25 })
+    if t.can_raise() && (strong > value + again || x < bluff && t.raises < 2) {
+        let shove = style is .Maniac && x < 0.08
+        let to = if shove { t.max_to() } else { t.high + std.num.max((size * (t.pot + t.to_call()).to_f32()).to_i32(), BB) }
+        return (.Raise, to)
+    }
+    if t.to_call() == 0 { return (.Check, 0) }
+    let enough = if style is .Caller { eq > price * 0.6 || strong > stay } else { strong > stay + again && eq > price }
+    if enough { (.Call, 0) } else { (.Fold, 0) }
+}
+
+/// One hand being played.
+struct Hand {
+    t: svan.poker.Table
+    deck: [u8; 52]
+    acts: Vec<svan.api.Act>
+}
+
+fn Hand.hole(h: Hand, i: u64) -> Vec<u8> {
+    [h.deck[5 + i * 2], h.deck[6 + i * 2]]
+}
+
+fn Hand.board(h: Hand) -> Vec<u8> {
+    let shown: u64 = if h.t.street == 0 { 0 } else { h.t.street + 2 }
+    let out: Vec<u8> = []
+    for c in 0..shown { out.push(h.deck[c]) }
+    out
+}
+
+fn players(names: [str; 6], posts: [i32; 6]) -> Vec<svan.api.Player> {
+    let out: Vec<svan.api.Player> = []
+    for i in 0..6u64 {
+        out.push(svan.api.Player { seat: i.to_u8(), name: names[i].clone(), stack: STACK.to_i64(), post: posts[i].to_i64() })
+    }
+    out
+}
+
+/// What the engine sees when it is its turn.
+fn spot(h: Hand, names: [str; 6], posts: [i32; 6]) -> svan.api.Spot {
+    let t = h.t
+    let acts: Vec<svan.api.Act> = []
+    for a in h.acts { acts.push(a) }
+    svan.api.Spot {
+        hero: 0, button: t.button.to_u8(), big_blind: BB.to_i64(), players: players(names, posts),
+        hole: h.hole(0), board: h.board(), acts, call: t.to_call().to_i64(),
+        min_raise_to: if t.can_raise() { t.min_to().to_i64() } else { 0 },
+        max_raise_to: if t.can_raise() { t.max_to().to_i64() } else { 0 },
+    }
+}
+
+fn apply(mut h: Hand, kind: svan.api.Kind, to: i32) {
+    let i = h.t.actor
+    let before = h.t.stack[i]
+    let street = h.t.street.to_u8()
+    let kind = if kind is .Fold && h.t.to_call() == 0 { svan.api.Kind.Check } else { kind }
+    if kind is .Fold { h.t.fold() }
+    else if kind is .Raise { h.t.raise_to(to) }
+    else { h.t.call() }
+    h.acts.push(svan.api.Act { seat: i.to_u8(), street, kind, added: (before - h.t.stack[i]).to_i64() })
+}
+
+/// Chips each seat ends the hand with beyond what it kept, averaged over the cards still to
+/// come once nobody can bet.
+fn settle(h: Hand, mut r: svan.poker.Rng) -> [f32; 6] {
+    let t = h.t
+    let known = h.board()
+    let out: [f32; 6] = [0.0f32; 6]
+    let runs: u64 = if known.len() == 5 || t.won_early() { 1 } else { 200 }
+    for _ in 0..runs {
+        let board = svan.poker.set_of(known)
+        let used = board
+        for i in 0..6u64 { used |= svan.poker.set_of(h.hole(i)) }
+        while !t.won_early() && board.popcount() < 5 { board |= fresh(mut used, mut r) }
+        let value: [u32; 6] = [0u32; 6]
+        for i in 0..6u64 { if t.live(i) && !t.won_early() { value[i] = svan.poker.evaluate(board | svan.poker.set_of(h.hole(i))) } }
+        let paid = t.payout(value)
+        for i in 0..6u64 { out[i] += paid[i].to_f32() / runs.to_f32() }
+    }
+    out
+}
+
+/// What everyone at the table saw, for the engine to learn from.
+fn record(h: Hand, names: [str; 6], posts: [i32; 6], paid: [f32; 6]) -> svan.api.Record {
+    let shown: Vec<svan.api.Shown> = []
+    let winners: Vec<u8> = []
+    let acts: Vec<svan.api.Act> = []
+    for a in h.acts { acts.push(a) }
+    for i in 0..6u64 {
+        if h.t.live(i) && !h.t.won_early() { shown.push(svan.api.Shown { seat: i.to_u8(), cards: h.hole(i) }) }
+        if h.t.live(i) && paid[i] > 0.0 { winners.push(i.to_u8()) }
+    }
+    svan.api.Record {
+        button: h.t.button.to_u8(), big_blind: BB.to_i64(), players: players(names, posts),
+        board: h.board(), acts, shown, winners,
+    }
+}
+
+/// Who sits in seats 1 to 5. An empty list means one of each and a second `Solid`.
+fn seats(field: Option<Style>) -> [Style; 6] {
+    if field is .Some(s) { return [s; 6] }
+    [Style.Solid, Style.Solid, Style.Rock, Style.Caller, Style.Maniac, Style.Solid]
+}
+
+/// One table's sitting. Returns seat 0's big blinds won per hand.
+fn sitting(field: Option<Style>, who: Pilot, seed: u64) -> f32 {
+    let (early, late) = halves(field, who, seed)
+    (early + late) / 2.0
+}
+
+/// Big blinds won a hand in the first and in the second half of a sitting.
+fn halves(field: Option<Style>, who: Pilot, seed: u64) -> (f32, f32) {
+    let engine = svan.engine.Engine.new()
+    // One round of thinking a move, or a run takes hours. At the table it gets up to ten.
+    engine.patience_ms = 0
+    let styles = seats(field)
+    let names: [str; 6] = ["v15", "rival-1", "rival-2", "rival-3", "rival-4", "rival-5"]
+    let deals = svan.poker.Rng.new(seed)
+    let early: f64 = 0.0
+    let late: f64 = 0.0
+    for n in 0..SITTING {
+        // Cards and dice come from the deal alone, so both pilots meet the same ones.
+        let r = svan.poker.Rng.new(deals.next())
+        let deck: [u8; 52] = [0u8; 52]
+        for i in 0..52u64 { deck[i] = i.to_u8() }
+        for i in 0..17u64 {
+            let j = i + r.below(52 - i)
+            let c = deck[i]
+            deck[i] = deck[j]
+            deck[j] = c
+        }
+        let button = n % 6
+        let posts: [i32; 6] = [0i32; 6]
+        posts[(button + 1) % 6] = BB / 2
+        posts[(button + 2) % 6] = BB
+        let stacks: [i32; 6] = [STACK; 6]
+        let h = Hand { t: svan.poker.Table.deal(stacks[0..6], posts[0..6], button, BB), deck, acts: [] }
+        let dice: [svan.poker.Rng; 6] = [r; 6]
+        for i in 0..6u64 { dice[i] = svan.poker.Rng.new(r.next()) }
+        loop {
+            if h.t.won_early() { break }
+            let i = h.t.actor
+            if i == h.t.n {
+                if h.t.street == 3 || h.t.active_count() <= 1 { break }
+                h.t.next_street()
+                continue
+            }
+            if i == 0 && who is .Engine {
+                match engine.decide(spot(h, names, posts)) {
+                    .Fold => apply(mut h, .Fold, 0)
+                    .Check => apply(mut h, .Check, 0)
+                    .Call => apply(mut h, .Call, 0)
+                    .RaiseTo(to) => apply(mut h, .Raise, to.to_i32())
+                }
+            } else {
+                let cards = svan.poker.set_of(h.hole(i))
+                let board = svan.poker.set_of(h.board())
+                let style = if i == 0 { Style.Solid } else if styles[i] is .Shifter && n * 2 >= SITTING { Style.Maniac } else { styles[i] }
+                let (kind, to) = rule(style, h.t, cards, board, mut dice[i])
+                apply(mut h, kind, to)
+            }
+        }
+        let paid = settle(h, mut r)
+        let won = (paid[0] - h.t.total_in[0].to_f32()).to_f64()
+        if n * 2 >= SITTING { late += won } else { early += won }
+        if who is .Engine { engine.learn(record(h, names, posts, paid)) }
+    }
+    let half = SITTING.to_f64() * BB.to_f64() / 2.0
+    ((early / half).to_f32(), (late / half).to_f32())
+}
+
+/// bb/100 and its 95% interval, taking each sitting as one sample.
+fn rate(v: [f32]) -> str {
+    let n = v.len().to_f64()
+    let mean: f64 = 0.0
+    for x in v { mean += x.to_f64() / n }
+    let spread: f64 = 0.0
+    for x in v { spread += (x.to_f64() - mean) * (x.to_f64() - mean) }
+    // Two-sided 95% t values, for 2 to 16 sittings.
+    let t: [f64; 15] = [12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.20, 2.18, 2.16, 2.14, 2.13]
+    let k = if v.len() >= 2 && v.len() <= 16 { t[v.len() - 2] } else { 2.0 }
+    let half = k * std.f64.sqrt(spread / std.f64.max(n - 1.0, 1.0) / n)
+    "${(mean * 100.0).to_i64()} ± ${(half * 100.0).to_i64()} bb/100"
+}
+
+fn play_field(label: str, field: Option<Style>, sittings: u64, seed: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let jobs: Vec<u64> = []
+    for i in 0..sittings { jobs.push(seed * 1000 + i) }
+    let again = jobs.clone()
+    let engine = std.tasks.par_map_dynamic(jobs, 1, { s => sitting(field, Pilot.Engine, s) })
+    let plain = std.tasks.par_map_dynamic(again, 1, { s => sitting(field, Pilot.Plain, s) })
+    let more: Vec<f32> = []
+    for i in 0..engine.len() { more.push(engine[i] - plain[i]) }
+    std.sys.Stdio.write_out("$label: engine ${rate(engine)}, plain player ${rate(plain)}, difference ${rate(more)}\n")?
+}
+
+fn work() needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 4000 } else { 4000 }
+    let seed = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+    let sittings = std.num.max(hands / SITTING, 2)
+    std.sys.Stdio.write_out("${sittings * SITTING} hands a field in $sittings sittings, seed $seed, 100 big blinds\n")?
+    if args.len() > 2 && args[2] == "maniacs" {
+        let jobs: Vec<u64> = []
+        for i in 0..sittings { jobs.push(seed * 1000 + i) }
+        let won = std.tasks.par_map_dynamic(jobs, 1, { s => sitting(.Some(.Maniac), Pilot.Engine, s) })
+        for i in 0..won.len() { std.sys.Stdio.write_out("sitting $i: ${won[i] * 100.0} bb/100\n")? }
+        std.sys.Stdio.write_out("maniacs: engine ${rate(won)}\n")?
+        return
+    }
+    if args.len() > 2 && args[2] == "halves" {
+        for (label, field) in [("solid all along", Style.Solid), ("maniacs all along", Style.Maniac), ("change halfway", Style.Shifter)] {
+            let jobs: Vec<u64> = []
+            for i in 0..sittings { jobs.push(seed * 1000 + i) }
+            let won = std.tasks.par_map_dynamic(jobs, 1, { s => halves(.Some(field), Pilot.Engine, s) })
+            let early: Vec<f32> = []
+            let late: Vec<f32> = []
+            for w in won { early.push(w.0); late.push(w.1) }
+            std.sys.Stdio.write_out("$label: first half ${rate(early)}, second half ${rate(late)}\n")?
+        }
+        return
+    }
+    if args.len() > 2 && args[2] == "hunters" {
+        play_field("raise every limp", .Some(.Punisher), sittings, seed)?
+        play_field("bet when checked to", .Some(.Barreler), sittings, seed)?
+        play_field("hide good hands", .Some(.Trapper), sittings, seed)?
+        play_field("smallest sizes", .Some(.Nibbler), sittings, seed)?
+        play_field("change halfway", .Some(.Shifter), sittings, seed)?
+        return
+    }
+    play_field("mixed", .None, sittings, seed)?
+    play_field("solid", .Some(.Solid), sittings, seed)?
+    play_field("rocks", .Some(.Rock), sittings, seed)?
+    play_field("callers", .Some(.Caller), sittings, seed)?
+    play_field("maniacs", .Some(.Maniac), sittings, seed)?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}

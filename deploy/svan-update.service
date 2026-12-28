@@ -1,0 +1,32 @@
+# The updater (src/update). Runs as `bots` and needs no other rights: it moves the link `current`
+# and asks the bots to stop, and systemd starts them again from there.
+[Unit]
+Description=SvanBot V15 updater
+StartLimitIntervalSec=0
+
+[Service]
+User=bots
+StateDirectory=svan-update
+StateDirectoryMode=0700
+Environment=SVAN_NEXT=/srv/svan/next SVAN_DESK=/var/lib/svan-update
+ExecStart=/bin/sh -c 'cd ~/svanbot-v15 && SVAN_HOME=$HOME/svanbot-v15 SVAN_DATA=$HOME/svanbot-v15/data exec ./current/svan-update'
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+# A leak or a runaway loop ends this program and systemd starts it again, before it can take the
+# computer with it. It uses about 3 MB.
+MemoryMax=512M
+TasksMax=256
+LimitCORE=0
+# It never needs to change the system, only its own folder.
+ProtectSystem=full
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

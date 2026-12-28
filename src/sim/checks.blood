@@ -1,0 +1,202 @@
+/// Checks from outside the engine:
+/// `blood run --release svan.sim.checks.main -- data/hands.jsonl models`.
+///
+/// - the evaluator, over all 133,784,560 seven-card hands, must find each kind of hand exactly
+///   as often as it exists, and value seven cards like the best five of them (by the same evaluator:
+///   an opinion from outside is `tools/referee.py`);
+/// - random hands of betting must end, and their payouts must keep every rule below;
+/// - on the held-back real hands, a player's tracked range is scored against the cards they
+///   then showed.
+namespace svan.sim.checks
+
+/// Seven-card hands of each kind, high card to straight flush.
+const EXPECTED: [u64; 9] = [23294460, 58627800, 31433400, 6461620, 6180020, 4047644, 3473184, 224848, 41584]
+
+fn count_kinds() -> [u64; 9] {
+    let cards: [u64; 52] = [0u64; 52]
+    for i in 0..52u64 { cards[i] = svan.poker.card_bit(i.to_u8()) }
+    let n: [u64; 9] = [0u64; 9]
+    for a in 0..46u64 { for b in a + 1..47 { for c in b + 1..48 {
+        let three = cards[a] | cards[b] | cards[c]
+        for d in c + 1..49 { for e in d + 1..50 {
+            let five = three | cards[d] | cards[e]
+            for f in e + 1..51 { for g in f + 1..52 {
+                n[(svan.poker.evaluate(five | cards[f] | cards[g]) >> 26).to_u64()] += 1
+            } }
+        } }
+    } } }
+    n
+}
+
+/// The best five of seven the slow way: all 21 choices of five.
+fn slow(seven: [u64; 7]) -> u32 {
+    let best: u32 = 0
+    for a in 0..6u64 {
+        for b in a + 1..7 {
+            let m: u64 = 0
+            for k in 0..7u64 { if k != a && k != b { m |= seven[k] } }
+            best = std.num.max(best, svan.poker.evaluate(m))
+        }
+    }
+    best
+}
+
+fn draw(mut used: u64, mut r: svan.poker.Rng) -> u64 {
+    loop {
+        let m = svan.poker.card_bit(r.below(52).to_u8())
+        if used & m == 0 {
+            used |= m
+            return m
+        }
+    }
+}
+
+/// Deals in which seven cards at once and best-of-21 disagree.
+fn disagreements(deals: u64) -> u64 {
+    let r = svan.poker.Rng.new(5)
+    let wrong: u64 = 0
+    for _ in 0..deals {
+        let used: u64 = 0
+        let seven: [u64; 7] = [0u64; 7]
+        for k in 0..7u64 { seven[k] = draw(mut used, mut r) }
+        if svan.poker.evaluate(used) != slow(seven) { wrong += 1 }
+    }
+    wrong
+}
+
+/// What is wrong with the payouts of this finished hand, or nothing.
+fn broken(t: svan.poker.Table, value: [u32; 6], out: [i32; 6]) -> str {
+    let paid: i32 = 0
+    let top: u32 = 0
+    for i in 0..t.n {
+        paid += out[i]
+        if t.live(i) { top = std.num.max(top, value[i]) }
+    }
+    if paid != t.pot { return "chips made or lost" }
+    for i in 0..t.n {
+        if out[i] < 0 { return "negative payout" }
+        if !t.live(i) && out[i] != 0 { return "a folded player was paid" }
+        // Nobody can win more from another player than they put in themselves, apart from
+        // chips folded above the biggest live stake.
+        let most: i32 = 0
+        let live_top: i32 = 0
+        for j in 0..t.n { if t.live(j) { live_top = std.num.max(live_top, t.total_in[j]) } }
+        for j in 0..t.n {
+            most += std.num.min(t.total_in[j], t.total_in[i])
+            if t.total_in[i] == live_top && !t.live(j) { most += std.num.max(t.total_in[j] - live_top, 0) }
+        }
+        if out[i] > most { return "won more than was covered" }
+        if t.live(i) && value[i] == top && t.live_count() > 1 && out[i] == 0 && t.total_in[i] > 0 { return "a best hand got nothing" }
+    }
+    ""
+}
+
+/// Plays random legal betting to the end of many hands. Returns how many broke a rule.
+fn betting(hands: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = svan.poker.Rng.new(9)
+    let bad: u64 = 0
+    for _ in 0..hands {
+        let n = 2 + r.below(5)
+        let stacks: [i32; 6] = [0i32; 6]
+        let posts: [i32; 6] = [0i32; 6]
+        for i in 0..n { stacks[i] = 1 + r.below(if r.below(3) == 0 { 40 } else { 4000 }).to_i32() }
+        let button = r.below(n)
+        let small = if n == 2 { button } else { (button + 1) % n }
+        posts[small] = 10
+        posts[(small + 1) % n] = 20
+        let t = svan.poker.Table.deal(stacks[0..n], posts[0..n], button, 20)
+        let steps: u64 = 0
+        loop {
+            steps += 1
+            if t.won_early() || steps > 500 { break }
+            if t.actor == t.n {
+                if t.street == 3 { break }
+                t.next_street()
+                continue
+            }
+            let x = r.below(10)
+            if x == 0 && t.to_call() > 0 { t.fold() }
+            else if x < 7 || !t.can_raise() { t.call() }
+            else { t.raise_to(t.min_to() + r.below(400).to_i32() + (if x == 9 { 100000 } else { 0 })) }
+        }
+        let value: [u32; 6] = [0u32; 6]
+        for i in 0..n { value[i] = 1 + r.below(3).to_u32() }
+        let why = if steps > 500 { "never ended" } else { broken(t, value, t.payout(value)) }
+        if why.len() > 0 {
+            bad += 1
+            if bad <= 5 { std.sys.Stdio.write_out("broken: $why, ${t.n} players, button ${t.button}\n")? }
+        }
+    }
+    bad
+}
+
+/// How much likelier the tracked range made the shown cards than any live hand, in nats, and
+/// how often the range gave them less than a twentieth of an even share.
+struct Read {
+    n: [u64; 4]
+    gain: [f64; 4]
+    missed: [u64; 4]
+}
+
+fn score(b: svan.engine.Brain, book: svan.engine.Book, h: svan.api.Record, mut out: Read) {
+    let .Some(r) = svan.engine.Replay.start(h.players, h.button, h.big_blind) else { return }
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    for i in 0..h.players.len() { looks[i] = book.get(h.players[i].name).look() }
+    let k = svan.engine.Track.new(b, r.t, looks, 1)
+    let last: u64 = 0
+    for a in h.acts {
+        while k.g.t.street < a.street.to_u64() {
+            if k.g.t.actor != k.g.t.n || k.g.t.street + 3 > h.board.len() { return }
+            k.street(b, h.board.view_of()[0..k.g.t.street + 3], 24)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || r.at[a.seat.to_u64()].to_u64() != i { return }
+        let to = k.g.t.street_in[i] + a.added.to_i32()
+        let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
+        k.act(b, did, to)
+        last = a.street.to_u64()
+    }
+    let board = svan.poker.set_of(h.board)
+    for s in h.shown {
+        if s.seat > 15 || s.cards.len() != 2 || svan.sim.train.ours(h.players[r.at[s.seat.to_u64()].to_u64()].name) { continue }
+        let i = r.at[s.seat.to_u64()].to_u64()
+        let hand = b.combos.of(s.cards[0], s.cards[1])
+        let sum: f64 = 0.0
+        let live: f64 = 0.0
+        // Judged on the cards out at the last action, as the engine would be.
+        for c in 0..svan.engine.COMBOS {
+            if b.combos.mask[c] & k.seen == 0 {
+                sum += k.weight[i * svan.engine.COMBOS + c].to_f64()
+                live += 1.0
+            }
+        }
+        if sum <= 0.0 { continue }
+        let q = k.weight[i * svan.engine.COMBOS + hand].to_f64() / sum
+        out.n[last] += 1
+        out.gain[last] += std.f64.ln(std.f64.max(q, 1.0e-9) * live)
+        if q * live < 0.05 { out.missed[last] += 1 }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let kinds = count_kinds()
+    let wrong: u64 = 0
+    for k in 0..9u64 { if kinds[k] != EXPECTED[k] { wrong += 1 } }
+    std.sys.Stdio.write_out("seven-card hands: $wrong of 9 kinds counted wrong\n")?
+    std.sys.Stdio.write_out("best of seven against best of 21: ${disagreements(2000000)} of 2000000 differ\n")?
+    std.sys.Stdio.write_out("random betting: ${betting(2000000)?} of 2000000 hands broke a rule\n")?
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let book = svan.engine.Book.new()
+    let cut = svan.sim.train.unseen_from(hands.len())
+    let out = Read { n: [0u64; 4], gain: [0.0f64; 4], missed: [0u64; 4] }
+    for x in 0..hands.len() {
+        if x >= cut { score(b, book, hands[x], mut out) }
+        book.learn(hands[x])
+    }
+    for s in 0..4u64 {
+        let n = std.num.max(out.n[s], 1).to_f64()
+        std.sys.Stdio.write_out("range on street $s: ${out.n[s]} shown hands, ${(out.gain[s] / n).to_f32()} nats over even, ${out.missed[s]} nearly ruled out\n")?
+    }
+}

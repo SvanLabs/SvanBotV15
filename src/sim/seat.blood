@@ -1,0 +1,113 @@
+/// `svan.sim.seat`: our engine as one player at somebody else's table, a line at a time, so that a
+/// dealer we did not write can hold it against players we did not write.
+///
+///     new HERO BUTTON BIGBLIND CARD CARD SEAT:STACK:POST:NAME ...   stacks before the blinds
+///     act SEAT fold|check|call|raise CHIPS                          chips that left the stack
+///     board CARD CARD CARD ...                                      every card so far
+///     turn CALL MIN MAX                                             answered: fold, check, call or raise TO
+///     end WINNER,WINNER SEAT:CARD:CARD ...                          who won, and what was shown
+///
+/// Cards are numbers as in `svan.api`. The first argument is how many milliseconds it may think on (0: one round), the second caps large bets,
+/// and `quick` as the third thinks with a sixth of the samples, as `svan.sim.compare` does, to play more hands.
+namespace svan.sim.seat
+
+pub struct Seat {
+    engine: svan.engine.Engine
+    spot: svan.api.Spot
+    street: u8
+}
+
+/// `reach` above 0 caps bets after the flop as `Brain.reach` does, in big blinds.
+pub fn Seat.new(patience_ms: u64, reach: i32 = 0) -> Seat {
+    let engine = svan.engine.Engine.new()
+    engine.patience_ms = patience_ms
+    engine.limit(reach)
+    let spot = svan.api.Spot {
+        hero: 0, button: 0, big_blind: 0, players: [], hole: [], board: [], acts: [], call: 0, min_raise_to: 0, max_raise_to: 0,
+    }
+    Seat { engine: move engine, spot, street: 0 }
+}
+
+fn number(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
+
+fn kind_of(s: str) -> Option<svan.api.Kind> {
+    match s {
+        "fold" => .Some(.Fold)
+        "check" => .Some(.Check)
+        "call" => .Some(.Call)
+        "raise" => .Some(.Raise)
+        _ => .None
+    }
+}
+
+/// Takes one line in. Only `turn` has an answer; a line it does not know is answered with "what".
+pub fn Seat.hear(mut s: Seat, line: str) -> Option<str> {
+    let w = line.trim().split(" ")
+    match w[0] {
+        "new" if w.len() > 7 => {
+            let players: Vec<svan.api.Player> = []
+            for i in 6..w.len() {
+                let p = w[i].split(":")
+                if p.len() < 4 { return .Some("what") }
+                players.push(svan.api.Player { seat: number(p[0]).to_u8(), name: p[3].clone(), stack: number(p[1]), post: number(p[2]) })
+            }
+            s.street = 0
+            s.spot = svan.api.Spot {
+                hero: number(w[1]).to_u8(), button: number(w[2]).to_u8(), big_blind: number(w[3]), players,
+                hole: [number(w[4]).to_u8(), number(w[5]).to_u8()], board: [], acts: [], call: 0, min_raise_to: 0, max_raise_to: 0,
+            }
+            .None
+        }
+        "act" if w.len() == 4 => {
+            let .Some(kind) = kind_of(w[2]) else { return .Some("what") }
+            s.spot.acts.push(svan.api.Act { seat: number(w[1]).to_u8(), street: s.street, kind, added: number(w[3]) })
+            .None
+        }
+        "board" if w.len() > 3 => {
+            let board: Vec<u8> = []
+            for i in 1..w.len() { board.push(number(w[i]).to_u8()) }
+            s.street = (board.len() - 2).to_u8()
+            s.spot.board = board
+            .None
+        }
+        "turn" if w.len() == 4 => {
+            s.spot.call = number(w[1])
+            s.spot.min_raise_to = number(w[2])
+            s.spot.max_raise_to = number(w[3])
+            let answer = match s.engine.decide(s.spot) {
+                .Fold => "fold"
+                .Check => "check"
+                .Call => "call"
+                .RaiseTo(to) => "raise $to"
+            }
+            // A turn it could not follow is played safe. The dealer must be able to count those.
+            if s.engine.samples() == 0 { return .Some("$answer blind") }
+            .Some(answer)
+        }
+        "end" if w.len() > 1 => {
+            let winners: Vec<u8> = []
+            for x in w[1].split(",") { winners.push(number(x).to_u8()) }
+            let shown: Vec<svan.api.Shown> = []
+            for i in 2..w.len() {
+                let p = w[i].split(":")
+                if p.len() == 3 { shown.push(svan.api.Shown { seat: number(p[0]).to_u8(), cards: [number(p[1]).to_u8(), number(p[2]).to_u8()] }) }
+            }
+            s.engine.learn(svan.api.Record {
+                button: s.spot.button, big_blind: s.spot.big_blind, players: s.spot.players.clone(),
+                board: s.spot.board.clone(), acts: s.spot.acts.clone(), shown, winners,
+            })
+            .None
+        }
+        _ => .Some("what")
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let args = std.os.args()
+    let seat = Seat.new(if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }, if args.len() > 1 { number(args[1]).to_i32() } else { 0 })
+    if args.len() > 2 && args[2] == "quick" { seat.engine.round = svan.engine.Effort { boards: 24, samples: 192, runs: 4 } }
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    while lines.next_line()? is .Some(line) {
+        if seat.hear(line) is .Some(answer) { std.sys.Stdio.write_out("$answer\n")? }
+    }
+}

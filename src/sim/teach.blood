@@ -1,0 +1,340 @@
+/// Teaches the policy net what the field does with which hands, from all hands at once:
+/// `blood run --release svan.sim.teach.main -- data/hands.jsonl models/policy.net 8 1 0`.
+/// Arguments: passes, seed, which half of the hands to learn from (0 all, 1 or 2 a half),
+/// and `keep` to build the result into the engine. Instead of a half, `1245/6` cuts the hands
+/// into six parts, 500 in a row to each in turn, and learns from the parts named (from 0).
+///
+/// Cards shown at the end teach directly. For everyone else the cards are a hidden variable: we
+/// weigh possible hands by how well the net so far explains all the player did, and learn from
+/// that mix. All live hands are shown at showdown on this venue, so together the two are the
+/// full likelihood of what we saw, without favouring hands that get shown.
+///
+/// To teach a net the newest season: `data.jsonl out.net 6 1 on models/policy.net 0.0003 3000` goes on from
+/// that net at that rate, and learns from the last 3,000 hands only. The hands before them fill the memory of
+/// players. Nothing is kept back for an exam: hold the result against hands that are not in the file.
+namespace svan.sim.teach
+
+@derive(Copy)
+pub struct Move {
+    pub x: [f32; 64]
+    pub did: u64
+    pub can_fold: bool
+    pub can_raise: bool
+    pub street: u64
+    /// Which row of `Places` holds this board.
+    pub row: u64
+}
+
+/// Everything one player did in one hand.
+@derive(Copy)
+pub struct Line {
+    pub from: u64
+    pub to: u64
+    pub dead: u64
+    /// What they showed, or 9999.
+    pub hand: u64
+    /// Record number times 8, plus the player's number in it.
+    pub who: u64
+}
+
+/// Some players' actions.
+pub struct Part {
+    pub moves: Vec<Move>
+    pub lines: Vec<Line>
+}
+
+/// Everyone's actions, and the boards they saw.
+pub struct Lessons {
+    pub parts: Vec<Part>
+    pub places: svan.sim.places.Places
+}
+
+@derive(Copy)
+pub struct Job {
+    pub record: u64
+    pub looks: [[f32; 19]; 6]
+}
+
+pub fn read(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.api.Record], jobs: [Job]) -> Part {
+    let p = Part { moves: [], lines: [] }
+    for j in jobs {
+        let h = hands[j.record]
+        let .Some(r) = svan.engine.Replay.start(h.players, h.button, h.big_blind) else { continue }
+        let g = svan.engine.Game.new(r.t)
+        let mine: [Vec<Move>; 6] = [[], [], [], [], [], []]
+        let view: [f32; 8] = [0.0f32; 8]
+        let row: u64 = 0
+        for a in h.acts {
+            while g.t.street < a.street.to_u64() && g.t.actor == g.t.n && !g.t.won_early() {
+                g.next_street()
+                if h.board.len() < g.t.street + 2 { break }
+                let board = h.board.view_of()[0..g.t.street + 2]
+                view = svan.engine.board_view(board)
+                row = places.row(j.record, g.t.street)
+            }
+            let i = g.t.actor
+            if i >= g.t.n || h.board.len() + 1 < g.t.street + 2 && g.t.street > 0 || r.at[a.seat.to_u64()].to_u64() != i { break }
+            let to = g.t.street_in[i] + a.added.to_i32()
+            let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
+            if !a.forced && !svan.sim.train.ours(h.players[i].name) {
+                mine[i].push(Move {
+                    x: svan.engine.inputs(g, view, j.looks[i]), street: g.t.street, row,
+                    did: if a.kind is .Fold { 0 } else if raising { 2 + svan.engine.size_kind(g.t, to) } else { 1 },
+                    can_fold: g.t.to_call() > 0, can_raise: g.t.can_raise(),
+                })
+            }
+            if !g.act(r.at, a) { break }
+        }
+        for i in 0..h.players.len() {
+            if mine[i].len() == 0 { continue }
+            let hand: u64 = 9999
+            for s in h.shown { if s.seat == h.players[i].seat && s.cards[0] != s.cards[1] { hand = c.of(s.cards[0], s.cards[1]) } }
+            let from = p.moves.len()
+            for m in mine[i] { p.moves.push(m) }
+            // The board as far as this player saw it.
+            let dead: u64 = 0
+            let last = p.moves[p.moves.len() - 1].street
+            if last > 0 { dead = svan.poker.set_of(h.board.view_of()[0..last + 2]) }
+            p.lines.push(Line { from, to: p.moves.len(), dead, hand, who: j.record * 8 + i })
+        }
+    }
+    p
+}
+
+const GUESSES: u64 = 48
+/// Steps don't get smaller than this.
+const LEAST: f32 = 0.0005
+/// Lines per worker in one step.
+const EACH: u64 = 32
+/// Pieces of a step. The same on any machine, so that a seed always gives the same net.
+const WORKERS: u64 = 8
+
+@inline
+pub fn traits(c: svan.engine.Combos, places: svan.sim.places.Places, m: Move, hand: u64) -> [f32; 12] {
+    let (best, now) = places.at(m.row, hand)
+    svan.engine.traits(m.street, best, now, c.a[hand], c.b[hand])
+}
+
+/// Adds the gradient of some lines to `g`. Returns the log-likelihood per line, summed.
+priv fn study(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part, net: svan.engine.Policy, picks: [u64], mut g: Vec<f32>, mut rng: svan.poker.Rng) -> f64 {
+    let sum: f64 = 0.0
+    let h1: [[f32; 64]; 12] = [[0.0f32; 64]; 12]
+    let h2: [[f32; 48]; 12] = [[0.0f32; 48]; 12]
+    let curve: [[f32; 128]; 12] = [[0.0f32; 128]; 12]
+    let trait: [[[f32; 12]; 48]; 12] = [[[0.0f32; 12]; 48]; 12]
+    let chance: [[[f32; 10]; 48]; 12] = [[[0.0f32; 10]; 48]; 12]
+    for q in picks {
+        let l = p.lines[q]
+        let n = std.num.min(l.to - l.from, 12)
+        for s in 0..n { curve[s] = net.run(p.moves[l.from + s].x, mut h1[s], mut h2[s]) }
+        let hands: [u64; 48] = [0u64; 48]
+        let weight: [f32; 48] = [0.0f32; 48]
+        let count: u64 = 0
+        let logs: [f32; 48] = [0.0f32; 48]
+        if l.hand != 9999 {
+            hands[0] = l.hand
+            count = 1
+        } else {
+            // Spread evenly over the hands, starting anywhere.
+            let step = svan.engine.COMBOS / GUESSES
+            let start = rng.below(svan.engine.COMBOS)
+            for k in 0..GUESSES {
+                let h = (start + k * step + rng.below(step)) % svan.engine.COMBOS
+                if c.mask[h] & l.dead == 0 {
+                    hands[count] = h
+                    count += 1
+                }
+            }
+        }
+        if count == 0 { continue }
+        let top: f32 = -1.0e9
+        for k in 0..count {
+            let v: f64 = 1.0
+            for s in 0..n {
+                let m = p.moves[l.from + s]
+                trait[s][k] = traits(c, places, m, hands[k])
+                chance[s][k] = svan.engine.choose(curve[s], trait[s][k], m.can_fold, m.can_raise)
+                v *= std.f64.max(chance[s][k][m.did].to_f64(), 1.0e-9)
+            }
+            logs[k] = std.f64.ln(v).to_f32()
+            top = std.f32.max(top, logs[k])
+        }
+        let all: f32 = 0.0
+        for k in 0..count {
+            weight[k] = std.f32.exp(logs[k] - top)
+            all += weight[k]
+        }
+        sum += (std.f32.ln(all / count.to_f32()) + top).to_f64()
+        for s in 0..n {
+            let m = p.moves[l.from + s]
+            let d: [f32; 128] = [0.0f32; 128]
+            for k in 0..count {
+                let w = weight[k] / all
+                if w < 0.0005 { continue }
+                for y in 0..svan.engine.TRAITS {
+                    let t = trait[s][k][y] * w
+                    if t == 0.0 { continue }
+                    for a in 0..svan.engine.ACTIONS { d[svan.engine.cell(a, y)] += chance[s][k][a] * t }
+                    d[svan.engine.cell(m.did, y)] -= t
+                }
+            }
+            net.learn(m.x, h1[s], h2[s], d, mut g)
+        }
+    }
+    sum
+}
+
+/// Whether record `x` is one to learn from. See the top of the file for `part`.
+pub fn picked(part: str, x: u64) -> bool {
+    let cut = part.split("/")
+    if cut.len() < 2 {
+        let half = std.num.parse_u64(part) ?? 0
+        return half == 0 || x / 500 % 2 + 1 == half
+    }
+    let of = std.num.max(std.num.parse_u64(cut[1]) ?? 1, 1)
+    cut[0].contains("${x / 500 % of}")
+}
+
+/// On unseen hands: log-likelihood per line, nats gained on the shown hand over a blind guess.
+fn check(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part, from: u64, to: u64, net: svan.engine.Policy) -> (f64, f64, f64, f64) {
+    let sum: f64 = 0.0
+    let gain: f64 = 0.0
+    let shown: f64 = 0.0
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let logs: [f32; 1326] = [0.0f32; 1326]
+    for l in p.lines.view_of()[from..to] {
+        logs = [0.0f32; 1326]
+        for s in l.from..l.to {
+            let m = p.moves[s]
+            let curve = net.run(m.x, mut h1, mut h2)
+            for h in 0..svan.engine.COMBOS {
+                if c.mask[h] & l.dead != 0 { continue }
+                logs[h] += std.f32.ln(std.f32.max(svan.engine.choose(curve, traits(c, places, m, h), m.can_fold, m.can_raise)[m.did], 1.0e-9))
+            }
+        }
+        let all: f64 = 0.0
+        let live: f64 = 0.0
+        for h in 0..svan.engine.COMBOS {
+            if c.mask[h] & l.dead != 0 { continue }
+            all += std.f64.exp(logs[h].to_f64())
+            live += 1.0
+        }
+        sum += std.f64.ln(all / live)
+        if l.hand != 9999 && c.mask[l.hand] & l.dead == 0 {
+            shown += 1.0
+            gain += logs[l.hand].to_f64() - std.f64.ln(all / live)
+        }
+    }
+    (sum, (to - from).to_f64(), gain, shown)
+}
+
+/// `read` on all cores, as one part.
+fn gather(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.api.Record], jobs: [Job]) -> Part needs { std.tasks.Tasks } {
+    let cuts: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < jobs.len {
+        cuts.push((at, std.num.min(at + 250, jobs.len)))
+        at += 250
+    }
+    let got = std.tasks.par_map_dynamic(cuts, 1, { r => read(c, places, hands, jobs[r.0..r.1]) })
+    let all = Part { moves: [], lines: [] }
+    for p in move got {
+        let before = all.moves.len()
+        for l in p.lines { all.lines.push(Line { from: l.from + before, to: l.to + before, dead: l.dead, hand: l.hand, who: l.who }) }
+        all.moves.append_move(move p.moves)
+    }
+    all
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let bytes = std.sys.Fs.read(args[0])?
+    let hands = svan.sim.train.load_hands(bytes)
+    let passes = std.num.parse_u64(args[2]) ?? 8
+    let seed = std.num.parse_u64(args[3]) ?? 1
+    let part = if args.len() > 4 { args[4].clone() } else { "0" }
+    let c = svan.engine.Combos.new()
+    let book = svan.engine.Book.new()
+    let on = part == "on"
+    let recent = if on { std.num.parse_u64(args[7]) ?? 0 } else { hands.len() }
+    let cut = if on { hands.len() } else { svan.sim.train.unseen_from(hands.len()) }
+    // To learn from, and the last seventh to be examined on.
+    let jobs: [Vec<Job>; 2] = [[], []]
+    for x in 0..hands.len() {
+        let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+        for i in 0..std.num.min(hands[x].players.len(), 6) { looks[i] = book.get(hands[x].players[i].name).look() }
+        let j = Job { record: x, looks }
+        if x >= cut { jobs[1].push(j) } else if (on && x + recent >= hands.len()) || (!on && picked(part, x)) { jobs[0].push(j) }
+        book.learn(hands[x])
+    }
+    let began = std.perf.now_ns()
+    let places = svan.sim.places.Places.kept(c, hands, "${args[0]}.places")
+    let data = gather(c, places, hands, jobs[0])
+    let unseen = gather(c, places, hands, jobs[1])
+    let lines = data.lines.len()
+    std.sys.Stdio.write_out("$lines lines to learn from, read in ${(std.perf.now_ns() - began) / 1000000} ms\n")?
+    let net = svan.engine.Policy.new(seed)
+    if on { net = svan.sim.arena.load_net(args[5])? }
+    let adam = svan.engine.Adam.sized(svan.engine.POLICY_WEIGHTS)
+    let rng = svan.poker.Rng.new(seed + 100)
+
+    let ranges: Vec<(u64, u64)> = []
+    for i in 0..64u64 { ranges.push((unseen.lines.len() * i / 64, unseen.lines.len() * (i + 1) / 64)) }
+    let steps = lines / (EACH * WORKERS)
+    for pass in 0..passes {
+        let far = pass.to_f32() / passes.to_f32()
+        let rate = if on { (std.num.parse_f64(args[6]) ?? 0.0003).to_f32() * (1.0 - far) } else { std.f32.max(0.002 * (1.0 - far) * (1.0 - far), LEAST) }
+        let sum: f64 = 0.0
+        for _ in 0..steps {
+            let seeds: Vec<u64> = []
+            for _ in 0..WORKERS { seeds.push(rng.next()) }
+            let got = std.tasks.par_map_dynamic(seeds, 1, { s =>
+                let r = svan.poker.Rng.new(s)
+                let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+                let picks: [u64; 32] = [0u64; 32]
+                for k in 0..EACH { picks[k] = r.below(lines) }
+                let v = study(c, places, data, net, picks, mut g, mut r)
+                (v, g)
+            })
+            let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+            for q in got {
+                sum += q.0
+                for i in 0..svan.engine.POLICY_WEIGHTS { g[i] += q.1[i] }
+            }
+            adam.move_on(mut net.w, mut g, rate, 1.0 / (EACH * WORKERS).to_f32())
+        }
+        std.sys.Stdio.write_out("pass $pass: ${(sum / (steps * EACH * WORKERS).to_f64()).to_f32()}, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
+        if pass % 4 == 3 || pass + 1 == passes {
+            let v = std.tasks.par_map_dynamic(ranges, 1, { r => if on { (0.0f64, 1.0f64, 0.0f64, 1.0f64) } else { check(c, places, unseen, r.0, r.1, net) } })
+            let t: [f64; 4] = [0.0f64; 4]
+            for q in v {
+                t[0] += q.0
+                t[1] += q.1
+                t[2] += q.2
+                t[3] += q.3
+            }
+            std.sys.Stdio.write_out("   unseen: ${(t[0] / t[1]).to_f32()} a line, shown hands ${(t[2] / t[3]).to_f32()} nats over a guess (${t[3]})\n")?
+            // The weights as they are: their mean over the last passes foresaw real players worse
+            // on four sets of unseen hands out of four.
+            let text = net.save()
+            std.sys.write_text(args[1], text)?
+            std.sys.write_text("${args[1]}.from", svan.sim.train.origin(text, bytes, hands.len(), jobs[0].len(), pass + 1, seed))?
+        }
+    }
+    if !on && args.len() > 5 && args[5] == "keep" {
+        // Built into the program, so the bot can't start without it.
+        let code: str = "/// Written by `svan.sim.teach`. Don't edit.\nnamespace svan.engine\n\npub const FIELD_POLICY: str = \""
+        for line in net.save().lines() {
+            code.push(line)
+            code.push("\\n")
+        }
+        code.push("\"\n")
+        std.sys.write_text("src/engine/learned.blood", code)?
+               std.sys.write_text("models/players.book", book.save())?
+    }
+}

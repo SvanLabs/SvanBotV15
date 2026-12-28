@@ -1,0 +1,105 @@
+/// The website's half of updating. The updater (`src/update`) says in `<desk>/status.json` where
+/// it stands; the owner's buttons leave an order beside it. This program never replaces or
+/// restarts anything itself.
+namespace svan.web
+
+pub struct Updates {
+    /// Folder with the version waiting to be installed. Empty: no updates over the web.
+    pub next: str = "",
+    /// Folder shared with the updater.
+    pub desk: str = "",
+}
+
+/// What the page shows about versions. Each is one line: the commit and what it does.
+@derive(std.Json, Eq, Show)
+pub struct Version {
+    pub live: str = "",
+    /// Empty when nothing newer is ready.
+    pub ready: str = "",
+    /// The ready one was tried before and did not play.
+    pub failed: bool = false,
+    /// "idle", "asked", "waiting", "trial" or "back".
+    pub phase: str = "idle",
+    /// When that began, in Unix milliseconds. 0: not known.
+    pub since: i64 = 0,
+    /// The version going in, and the one a trial goes back to. Empty when nothing is going on.
+    pub to: str = "",
+    pub from: str = "",
+    /// Bots connected before the restart, and the most the new version got back. 0 when they play on.
+    pub before: u64 = 0,
+    pub reached: u64 = 0,
+    /// When the version that runs was put in, and when a version last passed. 0: not known.
+    pub running_since: i64 = 0,
+    pub updated: i64 = 0,
+    pub installed: u64 = 0,
+    pub undone: u64 = 0,
+    pub refused: u64 = 0,
+    /// The version that last changed the bots. Older than `live` when only the website changed since.
+    pub bots: str = "",
+    /// Installs new versions without being asked.
+    pub auto: bool = false,
+    /// Versions to go back to.
+    pub kept: Vec<str> = [],
+    /// What happened, newest first.
+    pub log: Vec<svan.update.Event> = [],
+}
+
+pub fn Updates.look(u: Updates) -> Version needs { std.sys.Fs } {
+    if u.next.is_empty() { return Version {} }
+    let s = try { std.json.decode<svan.update.Status>(std.sys.Fs.read_text("${u.desk}/status.json")?)? } catch { _ => svan.update.Status {} }
+    s.count_old()
+    let next = svan.update.first_line("${u.next}/version")
+    let busy = s.phase != "idle"
+    let order = u.waiting_order() ?? svan.update.Order { act: "" }
+    // Turning the switch is no update: it only shows the new setting early.
+    let flip = order.act == "auto" || order.act == "manual"
+    let asked = !busy && !flip && !order.act.is_empty()
+    let known = s.kept.clone()
+    known.push(s.live.clone())
+    known.push(next.clone())
+    let kept: Vec<str> = []
+    for line in s.kept { if line != s.live { kept.push(line.clone()) } }
+    Version {
+        ready: if next == s.live || kept.contains(next) { "" } else { next.clone() },
+        failed: s.bad.contains(svan.update.id_of(next) ?? ""),
+        phase: if asked { "asked" } else { s.phase.clone() },
+        since: if asked { u.order_time() } else if busy { s.since } else { 0 },
+        to: if asked { line_of(known, order.id) } else if busy { line_of(known, s.to) } else { "" },
+        from: if busy { line_of(known, s.from) } else { "" },
+        before: s.before, reached: s.reached,
+        running_since: s.running_since, updated: s.updated,
+        installed: s.installed, undone: s.undone, refused: s.refused, bots: s.bots,
+        live: s.live, auto: if flip { order.act == "auto" } else { s.auto }, kept, log: s.log,
+    }
+}
+
+/// The order the updater has not taken yet.
+priv fn Updates.waiting_order(u: Updates) -> Option<svan.update.Order> needs { std.sys.Fs } {
+    try { .Some(std.json.decode<svan.update.Order>(std.sys.Fs.read_text("${u.desk}/order.json")?)?) } catch { _ => .None }
+}
+
+/// When that order was given.
+priv fn Updates.order_time(u: Updates) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat("${u.desk}/order.json")?.modified.ns / 1_000_000 } catch { _ => 0 }
+}
+
+/// The whole line of version `id`, or just the id when nothing says more.
+priv fn line_of(lines: Vec<str>, id: str) -> str {
+    for line in lines { if (svan.update.id_of(line) ?? "") == id { return line.clone() } }
+    id.clone()
+}
+
+/// Leaves an order for the updater. False when it makes no sense now.
+pub fn Updates.order(u: Updates, act: str, id: str) -> bool needs { std.sys.Fs } {
+    if u.next.is_empty() { return false }
+    let v = u.look()
+    let known = act == "auto" || act == "manual"
+        || act == "install" && !v.ready.is_empty() && (svan.update.id_of(v.ready) ?? "") == id
+    if act == "back" { for line in v.kept { if (svan.update.id_of(line) ?? "") == id { known = true } } }
+    if !known || v.phase != "idle" || u.waiting_order().is_some() { return false }
+    let text = std.json.encode(svan.update.Order { act: act.clone(), id: id.clone() })
+    try {
+        std.sys.Fs.write_atomic("${u.desk}/order.json", text)?
+        true
+    } catch { _ => false }
+}

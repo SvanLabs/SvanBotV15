@@ -1,0 +1,160 @@
+/// Staying seated: a small state machine that always knows what to send next to get back to
+/// a table, whatever the venue answered last. A timer is always running, so a missing or
+/// unknown reply cannot leave the bot sitting out. Times are milliseconds.
+namespace svan.client
+
+pub enum Ask {
+    Join,
+    Leave,
+    Resync { table: str, seq: i64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum SeatState {
+    /// Not at a table and not queued: ask to join when the timer fires.
+    Out,
+    Queued,
+    Seated,
+}
+
+pub struct Seat {
+    pub state: SeatState = .Out,
+    /// Empty when not at a table.
+    pub table: str = "",
+    /// Newest event number seen at this table, for resyncs.
+    pub seq: i64 = 0,
+    pub due: u64 = 0,
+    /// Joins sent since we last sat down.
+    tries: u64 = 0,
+    /// A resync was sent and no play has been seen since.
+    probed: bool = false,
+    last_seen: u64 = 0,
+}
+
+/// No hand activity for this long at a table: check that it is alive. A player has 45 seconds
+/// to act, so a table in play is never this quiet.
+pub const QUIET_MS: u64 = 90_000
+/// Still nothing after that resync: leave and queue again.
+pub const PROBE_MS: u64 = 50_000
+/// Wait this long for the answer to a resync; a waiting turn still leaves us time to act.
+const ANSWER_MS: u64 = 20_000
+/// The venue keeps a dropped player's seat for two minutes.
+pub const HOLD_MS: u64 = 120_000
+/// In the queue this long: ask again. A repeat join is answered `already_in_lobby` at no cost.
+pub const QUEUE_MS: u64 = 60_000
+
+pub fn Seat.held(s: Seat, now: u64) -> bool {
+    s.state == SeatState.Seated && now - s.last_seen < HOLD_MS
+}
+
+fn Seat.resync(s: Seat) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    if !s.table.is_empty() {
+        out.push(Ask.Resync { table: s.table.clone(), seq: s.seq })
+    }
+    out
+}
+
+priv fn Seat.join(mut s: Seat, now: u64) -> Vec<Ask> {
+    s.unseat(now, 0)
+    // 10, 20, 40 ... 300 seconds until the next attempt.
+    let wait: u64 = if s.tries >= 5 { 300 } else { 10u64 << s.tries }
+    s.due = now + wait * 1000
+    s.tries += 1
+    [Ask.Join]
+}
+
+/// Asks how our table stands. The timer fires if no answer comes.
+fn Seat.ask(mut s: Seat, now: u64) -> Vec<Ask> {
+    s.probed = true
+    s.due = now + ANSWER_MS
+    s.resync()
+}
+
+/// A fresh connection: take the held seat back if it can still be ours.
+pub fn Seat.connected(mut s: Seat, now: u64) -> Vec<Ask> {
+    if s.held(now) && !s.table.is_empty() { return s.ask(now) }
+    s.tries = 0
+    s.join(now)
+}
+
+/// The timer fired.
+pub fn Seat.wake(mut s: Seat, now: u64) -> Vec<Ask> {
+    if now < s.due { return [] }
+    if s.state != SeatState.Seated { return s.join(now) }
+    if !s.probed {
+        s.probed = true
+        s.due = now + PROBE_MS
+        return s.resync()
+    }
+    s.closed(now)
+}
+
+pub fn Seat.queued(mut s: Seat, now: u64) {
+    s.unseat(now, QUEUE_MS)
+    s.state = .Queued
+}
+
+pub fn Seat.joined(mut s: Seat, table: str, now: u64) {
+    if s.table != table { s.seq = 0 }
+    s.table = table.clone()
+    s.state = .Seated
+    s.tries = 0
+    s.played(now)
+}
+
+/// Any message from a table: remember where a resync should start.
+pub fn Seat.seen(mut s: Seat, table: str, seq: i64, now: u64) {
+    if table.is_empty() { return }
+    s.last_seen = now
+    if table == s.table { s.seq = std.num.max(s.seq, seq) }
+}
+
+/// A hand is being played at our table.
+pub fn Seat.played(mut s: Seat, now: u64) {
+    if s.state != SeatState.Seated { return }
+    s.probed = false
+    s.due = now + QUIET_MS
+}
+
+/// The venue answered a resync: give the table a last chance to show play.
+pub fn Seat.answered(mut s: Seat, now: u64) {
+    s.probed = true
+    s.due = now + PROBE_MS
+}
+
+/// The table is gone or stuck: leave it cleanly, then queue again.
+pub fn Seat.closed(mut s: Seat, now: u64) -> Vec<Ask> {
+    s.unseat(now, 2_000)
+    [Ask.Leave]
+}
+
+/// We are not at a table (any more): join after `wait` milliseconds.
+pub fn Seat.unseat(mut s: Seat, now: u64, wait: u64) {
+    s.state = .Out
+    s.table = ""
+    s.seq = 0
+    s.due = now + wait
+}
+
+/// The venue refused a lobby or table request.
+pub fn Seat.refused(mut s: Seat, code: str, table: str, now: u64) -> Vec<Ask> {
+    if code == "already_seated" {
+        // Stop asking to join; find out what that seat is doing.
+        let at = if table.is_empty() { s.table.clone() } else { table.clone() }
+        s.joined(at, now)
+        return s.ask(now)
+    }
+    if code == "already_in_lobby" {
+        s.queued(now)
+    } else if code == "not_at_table" || code == "table_not_found" {
+        // Normal once after leaving. Refused again and again, back off.
+        let wait: u64 = if s.tries <= 1 { 3 } else if s.tries >= 6 { 300 } else { 5u64 << s.tries }
+        s.unseat(now, wait * 1000)
+    } else if code == "rate_limited" {
+        s.due = std.num.max(s.due, now + 60_000)
+    } else if code == "season_error" || code == "no_active_season" || code == "lobby_full" || code == "server_draining" || code == "not_registered_for_season" {
+        s.unseat(now, 60_000)
+    }
+    []
+}

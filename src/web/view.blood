@@ -1,0 +1,231 @@
+/// What the website may say. The client's files hold our hole cards and thoughts, so a page
+/// is built from the fields named here and nothing else: a new field stays private until
+/// someone adds it. Guests never get `hole`, `think`, our reads or `rivals`, also not after the hand.
+namespace svan.web
+
+/// How one player plays, counted from our own hand logs.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Read {
+    pub hands: u64 = 0,
+    /// Hands with chips put in by choice before the flop.
+    pub plays: u64 = 0,
+    /// Hands raised before the flop.
+    pub raises: u64 = 0,
+    /// Bets faced after the flop, and folds to them.
+    pub faced: u64 = 0,
+    pub folds: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Seat {
+    pub seat: i64,
+    pub name: str,
+    pub stack: i64,
+    pub bet: i64,
+    @std.Json(rename: "in") pub active: bool,
+    @std.Json(omit_empty: true) pub read: Option<Read> = .None,
+    /// Season rank, 0 when unknown.
+    pub rank: u64 = 0,
+}
+
+/// A finished hand of ours.
+@derive(std.Json)
+pub struct Past {
+    pub id: str,
+    pub at: i64,
+    pub net: i64,
+    pub hole: str,
+    pub board: str,
+    pub pot: i64,
+    pub end: str,
+}
+
+/// One bot: `<data>/live/<bot>.json`, written by the client (`src/client/view.blood`).
+@derive(std.Json)
+pub struct Bot {
+    pub bot: str,
+    pub at: i64,
+    pub state: str,
+    /// Why it is not playing, in the venue's words.
+    pub trouble: str = "",
+    pub hand: str = "",
+    pub bb: i64 = 0,
+    pub button: i64 = -1,
+    pub hero: i64 = -1,
+    pub street: i64 = 0,
+    pub pot: i64 = 0,
+    pub board: str = "",
+    pub hole: str = "",
+    pub turn: i64 = -1,
+    pub seats: Vec<Seat> = [],
+    /// Actions and the result are what the whole table saw: passed on as they are.
+    @std.Json(raw: true) pub acts: str = "[]",
+    @std.Json(raw: true) pub result: str = "null",
+    @std.Json(raw: true) pub think: str = "null",
+    pub score: Option<i64> = .None,
+    /// Season chips not at a table.
+    pub bank: Option<i64> = .None,
+    /// At the table it sits at now.
+    pub here_hands: i64 = 0,
+    pub here_net: i64 = 0,
+    /// How it plays, for the owner only.
+    @std.Json(omit_empty: true) pub read: Option<Read> = .None,
+    pub hands: i64 = 0,
+    pub net: i64 = 0,
+    pub recent: Vec<Past> = [],
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Rank {
+    pub rank: u64,
+    pub name: str,
+    pub score: i64,
+    /// This season, as the venue counts.
+    pub hands: u64 = 0,
+    pub rebuys: u64 = 0,
+    /// Chips won or lost at the tables: the score without what everyone is given.
+    pub won: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct Season {
+    pub n: u64,
+    /// Unix milliseconds.
+    pub ends: i64,
+    pub starts: i64 = 0,
+    /// When the venue gave these standings.
+    pub at: i64 = 0,
+    /// Everyone who joined the season, 0 when unknown.
+    pub players: u64 = 0,
+    /// The one right above the best of our bots.
+    pub next: Option<Rank> = .None,
+    pub top: Vec<Rank>,
+}
+
+/// This season so far, a point every half hour: `[unix ms, first place's score]` and then
+/// `score, hands, won` for each of `names`. A bot that was not ranked has -1 three times or,
+/// when it joined later, nothing.
+@derive(std.Json)
+pub struct Race {
+    pub names: Vec<str> = [],
+    pub points: Vec<Vec<i64>> = [],
+}
+
+/// Someone we have played, and how that player plays. For the owner only.
+@derive(std.Json)
+pub struct Rival {
+    pub name: str,
+    pub read: Read,
+    pub rank: u64 = 0,
+}
+
+/// What the keeper finds out: the season, how it went so far, and the other players.
+@derive(std.Json)
+pub struct Known {
+    pub season: Option<Season> = .None,
+    pub race: Race = Race {},
+    /// By lower-case name.
+    pub reads: Map<str, Read> = Map.new<str, Read>(),
+    pub ranks: Map<str, u64> = Map.new<str, u64>(),
+    /// How our own bots play, by lower-case name.
+    pub own: Map<str, Read> = Map.new<str, Read>(),
+    /// Those we have seen most, most hands first.
+    pub rivals: Vec<Rival> = [],
+}
+
+@derive(std.Json)
+struct Page {
+    now: i64,
+    owner: bool,
+    /// When the owner's sign-in ends, 0 for a guest.
+    until: i64,
+    /// This visitor was signed in and no longer is.
+    ended: bool,
+    bots: Vec<Bot>,
+    season: Option<Season>,
+    race: Race,
+    rivals: Vec<Rival>,
+    version: Version,
+}
+
+/// A client writes at least every five seconds; this much silence means it is gone.
+const SILENT_MS: i64 = 30_000
+/// Silent for this long, a bot is switched off: what its file says is history.
+const AWAY_MS: i64 = 600_000
+
+/// Its chips by the venue's standings, if it is on them.
+priv fn standing(known: Known, name: str) -> Option<i64> {
+    let .Some(season) = known.season else { return .None }
+    for r in season.top { if std.text.lower(r.name) == std.text.lower(name) { return .Some(r.score) } }
+    .None
+}
+
+/// Makes one bot fit to show: marks a silent one, adds what we know of its opponents, and
+/// for a guest takes out what only we may see.
+pub fn Bot.show(mut b: Bot, known: Known, now: i64, owner: bool) {
+    if now - b.at > SILENT_MS {
+        b.state = "offline"
+        b.seats = []
+        b.hand = ""
+        b.board = ""
+        b.hole = ""
+        b.acts = "[]"
+        b.result = "null"
+        b.think = "null"
+        b.pot = 0
+        b.here_hands = 0
+        b.here_net = 0
+    }
+    if now - b.at > AWAY_MS {
+        b.trouble = ""
+        b.score = standing(known, b.bot)
+        b.bank = .None
+        b.hands = 0
+        b.net = 0
+    }
+    for s in mut b.seats {
+        let name = std.text.lower(s.name)
+        if owner { s.read = known.reads.lookup(name) }
+        s.rank = known.ranks.lookup(name) ?? 0
+    }
+    b.read = if owner { known.own.lookup(std.text.lower(b.bot)) } else { .None }
+    if owner { return }
+    b.hole = ""
+    b.think = "null"
+    for r in mut b.recent { r.hole = "" }
+}
+
+/// One bot as this visitor may see it. `None` for a damaged file.
+fn bot_json(text: str, known: Known, now: i64, owner: bool) -> Option<str> {
+    let b = try { std.json.decode<Bot>(text)? } catch { _ => return .None }
+    b.show(known, now, owner)
+    .Some(std.json.encode(b))
+}
+
+/// Everything on the page that is not one of our bots.
+@derive(std.Json)
+struct Rest {
+    owner: bool,
+    season: Option<Season>,
+    race: Race,
+    rivals: Vec<Rival>,
+    version: Version,
+}
+
+fn rest_json(known: Known, owner: bool, version: Version) -> str {
+    let rivals: Vec<Rival> = if owner { known.rivals.clone() } else { [] }
+    std.json.encode(Rest { owner, season: known.season.clone(), race: known.race.clone(), rivals, version: version.clone() })
+}
+
+/// The answer to `/api/state`. `files` are the client's files; a damaged one is left out. `until`
+/// and `ended` are as in `Page`.
+pub fn state_json(files: Vec<str>, known: Known, now: i64, owner: bool, version: Version, until: i64 = 0, ended: bool = false) -> str {
+    let bots: Vec<Bot> = []
+    for text in files {
+        let b = try { std.json.decode<Bot>(text)? } catch { _ => continue }
+        b.show(known, now, owner)
+        bots.push(b)
+    }
+    let rivals: Vec<Rival> = if owner { known.rivals.clone() } else { [] }
+    std.json.encode(Page { now, owner, until, ended, bots, season: known.season.clone(), race: known.race.clone(), rivals, version: version.clone() })
+}

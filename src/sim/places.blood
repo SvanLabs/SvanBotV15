@@ -1,0 +1,105 @@
+/// Every hand's place among all hands on every board that was dealt. Working one board out takes
+/// longer than learning from it, so it is done once on all cores and kept in a file beside the hands.
+namespace svan.sim.places
+
+pub struct Places {
+    /// The row of each record's flop. Its turn and river follow. Row 0 is before the flop.
+    priv flop: Vec<u32>
+    /// Rows of `ROW` bytes in 1/250ths, after `HEAD` bytes: by how a hand may end up, then by
+    /// what it makes already.
+    priv bytes: Vec<u8>
+}
+
+const ROW: u64 = 2652
+const HEAD: u64 = 16
+/// Records one core takes at a time.
+const SOME: u64 = 100
+/// Goes up when the ranking or the file changes, so that old files are not used.
+const VERSION: u64 = 1
+
+fn push_row(c: svan.engine.Combos, mut to: Vec<u8>, board: u64) {
+    let a: [f32; 1326] = [0.0f32; 1326]
+    let b: [f32; 1326] = [0.0f32; 1326]
+    if board == 0 {
+        c.before.shares(mut a)
+        b = a
+    } else {
+        // The dice depend on the board alone: the same board always gives the same row.
+        let rng = svan.poker.Rng.new(board)
+        c.promise(board, 24, mut rng).shares(mut a)
+        c.made(board).shares(mut b)
+    }
+    for x in a { to.push((x * 250.0 + 0.5).to_u8()) }
+    for x in b { to.push((x * 250.0 + 0.5).to_u8()) }
+}
+
+/// Which row is whose, how many there are, and a number that changes with any board.
+fn plan(hands: [svan.api.Record]) -> (Vec<u32>, u64, u64) {
+    let flop: Vec<u32> = Vec.with_capacity<u32>(hands.len)
+    let rows: u64 = 1
+    let mark = svan.poker.Rng.new(VERSION)
+    let sum: u64 = 0
+    for h in hands {
+        flop.push(rows.to_u32())
+        rows += if h.board.len() < 3 { 0 } else { std.num.min(h.board.len(), 5) - 2 }
+        let more: u64 = 0
+        for card in h.board { more = more << 6 | (card.to_u64() + 1) }
+        let dice = svan.poker.Rng.new(more ^ mark.next())
+        sum = sum ^ dice.next()
+    }
+    (move flop, rows, sum)
+}
+
+priv fn number(bytes: [u8], at: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..8u64 { x = x << 8 | bytes[at + i].to_u64() }
+    x
+}
+
+/// Works out all rows on all cores.
+pub fn Places.of(c: svan.engine.Combos, hands: [svan.api.Record]) -> Places needs { std.tasks.Tasks } {
+    let (flop, rows, sum) = plan(hands)
+    let jobs: Vec<u64> = []
+    for i in 0..(hands.len + SOME - 1) / SOME { jobs.push(i * SOME) }
+    let got = std.tasks.par_map_dynamic(jobs, 1, { from =>
+        let part: Vec<u8> = []
+        for h in hands[from..std.num.min(from + SOME, hands.len)] {
+            for n in 3..std.num.min(h.board.len(), 5) + 1 { push_row(c, mut part, svan.poker.set_of(h.board.view_of()[0..n])) }
+        }
+        part
+    })
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(HEAD + rows * ROW)
+    for x in [rows, sum] { for i in 0..8u64 { bytes.push((x >> (56 - i * 8) & 255).to_u8()) } }
+    push_row(c, mut bytes, 0)
+    for g in move got { bytes.append_move(move g) }
+    Places { flop, bytes }
+}
+
+/// The same from the file at `path`. If that isn't about these very hands, works them out and
+/// writes it. A file that can't be written only costs time.
+pub fn Places.kept(c: svan.engine.Combos, hands: [svan.api.Record], path: str) -> Places needs { std.sys.Fs, std.tasks.Tasks } {
+    let (flop, rows, sum) = plan(hands)
+    let found = std.sys.Fs.read(path) ?? []
+    if found.len() == HEAD + rows * ROW && number(found, 0) == rows && number(found, 8) == sum { return Places { flop, bytes: found } }
+    let p = Places.of(c, hands)
+    // Several programs may do this at once: each writes its own file and puts it in place whole.
+    let own = "$path.${std.perf.now_ns()}"
+    try {
+        std.sys.Fs.write(own, p.bytes.clone())?
+        std.sys.Fs.rename(own, path)?
+    } catch { _ => {} }
+    p
+}
+
+/// The row for a record's board on a street, 0 being before the flop.
+@inline
+pub fn Places.row(p: Places, record: u64, street: u64) -> u64 {
+    if street == 0 { 0 } else { p.flop[record].to_u64() + street - 1 }
+}
+
+/// A hand's place on the board of `row`: by how it may end up, and by what it makes already.
+@inline
+pub fn Places.at(p: Places, row: u64, hand: u64) -> (f32, f32) {
+    let at = HEAD + row * ROW + hand
+    (p.bytes[at].to_f32() * 0.004, p.bytes[at + svan.engine.COMBOS].to_f32() * 0.004)
+}

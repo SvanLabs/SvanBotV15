@@ -1,0 +1,419 @@
+/// The updater: puts a new version in place, watches it play, and goes back by itself when it
+/// does worse than the one before. It is one `step` that runs every two seconds. What it is doing
+/// is on disk before it does it, so after a crash or power cut the next start carries on.
+///
+///   idle -> waiting (for a moment between hands) -> trial -> idle
+///                                                     \-> back -> idle
+///
+/// When everything the bots use is the same in both versions, they are left alone: no wait, and
+/// only the website is restarted and tried.
+namespace svan.update
+
+/// What the updater needs from the computer. The real one is in `main.blood`.
+pub service Machine {
+    /// The process of a systemd unit, 0 when it is stopped.
+    fn pid(unit: str) -> u64
+    /// Asks a process to stop, or makes it. systemd then starts what `current` points to.
+    fn stop(pid: u64, hard: bool)
+    /// Whether the website answers.
+    fn site_answers() -> bool
+    /// Lets the programs in a folder test themselves. Empty when all is well, else what isn't.
+    fn self_test(dir: str) -> str
+}
+
+const BOTS: str = "svan-bot"
+const SITE: str = "svan-web"
+const SECOND: i64 = 1000
+const MINUTE: i64 = 60_000
+
+/// Wait this long for every bot to be between hands. After that we go anyway: the venue holds
+/// the seats and the bots pick up a running hand.
+const PATIENCE: i64 = 10 * MINUTE
+/// No restarts from this long before a season ends until this long after.
+const SEASON_BEFORE: i64 = 30 * MINUTE
+const SEASON_AFTER: i64 = 30 * MINUTE
+/// A new version must play this long without a stop to pass,
+const PROVEN: i64 = 60 * SECOND
+/// and has this long to get there. A bot that is refused waits up to two minutes to try again.
+const TRIAL: i64 = 5 * MINUTE
+/// Saving takes a second or two. A program that is still there after this is stuck.
+const STOP_TIME: i64 = 60 * SECOND
+/// While an update runs we note at least this often that we looked,
+const NOTED: i64 = 10 * SECOND
+/// and after a longer silence than this the computer was off: the clock ran on, the bots did not.
+const AWAY: i64 = MINUTE
+/// Wait this long for bots that were connected when the update was asked for and are not now.
+const RETURN: i64 = 2 * MINUTE
+/// A picture of the table older than this comes from a bot that is gone.
+const FRESH: i64 = 20 * SECOND
+const HISTORY: u64 = 30
+
+pub struct Places {
+    /// Holds `releases`, `current`, and the bots' data and keys.
+    pub home: str
+    pub data: str
+    /// Where a tested version waits.
+    pub next: str
+    /// Shared with the website: orders come in, `status.json` goes out.
+    pub desk: str
+}
+
+/// What the owner asked for on the website: `<desk>/order.json`.
+@derive(std.Json, Eq, Show)
+pub struct Order {
+    /// "install", "back", "auto" or "manual".
+    pub act: str,
+    /// The version meant, as its first word.
+    pub id: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Event {
+    /// Unix milliseconds.
+    pub at: i64,
+    pub text: str,
+    pub good: bool,
+    /// "installed", "undone", "refused" or "note".
+    pub kind: str = "",
+}
+
+/// What happened, for an entry from before entries said so themselves.
+fn Event.guess(e: Event) -> str {
+    if e.text.starts_with("Installed ") { "installed" }
+        else if e.text.starts_with("Went back, ") { "undone" }
+        else if e.text.contains(" was not installed: ") { "refused" }
+        else { "note" }
+}
+
+/// Where the updater stands: `<desk>/status.json`. The website shows it, and it is the journal.
+@derive(std.Json, Eq, Show)
+pub struct Status {
+    /// "idle", "waiting", "trial" or "back".
+    pub phase: str = "idle",
+    /// Version lines: the one that runs, and those we can go back to.
+    pub live: str = "",
+    /// The version that last changed anything the bots use, as a line. Their hands name it, or a
+    /// later one if they have started again since. Empty in a file from before we kept it.
+    pub bots: str = "",
+    pub kept: Vec<str> = [],
+    /// Install what is offered without being asked.
+    pub auto: bool = false,
+    pub from: str = "",
+    pub to: str = "",
+    /// When this phase began, or the computer came back during it.
+    pub since: i64 = 0,
+    /// When we last looked while an update ran.
+    pub looked: i64 = 0,
+    /// Bots connected before we touched anything, and the most the new version reached. Both 0
+    /// when the bots are left alone.
+    pub before: u64 = 0,
+    pub reached: u64 = 0,
+    /// The processes that must make way, 0 when there is none.
+    pub old_bots: u64 = 0,
+    pub old_site: u64 = 0,
+    /// The bots' new process and when we first saw it.
+    pub seen: u64 = 0,
+    pub seen_at: i64 = 0,
+    pub crashes: u64 = 0,
+    /// Versions that did not play. Never installed automatically again.
+    pub bad: Vec<str> = [],
+    /// Newest first.
+    pub log: Vec<Event> = [],
+    /// How often each happened, also what the log no longer holds. `counted` is false in a
+    /// file from before there were counters.
+    pub counted: bool = false,
+    pub installed: u64 = 0,
+    pub undone: u64 = 0,
+    pub refused: u64 = 0,
+    /// When the last version passed, and when the one that runs was put in. 0: not known.
+    pub updated: i64 = 0,
+    pub running_since: i64 = 0,
+}
+
+/// Fills the counters of an older file from its log.
+pub fn Status.count_old(mut s: Status) {
+    if s.counted { return }
+    s.counted = true
+    let latest = s.log.len()
+    for i in 0u64..s.log.len() {
+        s.log[i].kind = s.log[i].guess()
+        s.tally(s.log[i].kind.clone())
+        if s.log[i].kind == "installed" && latest == s.log.len() { latest = i }
+    }
+    if latest == s.log.len() { return }
+    s.updated = s.log[latest].at
+    if s.log[latest].text == "Installed ${s.live}" { s.running_since = s.updated }
+}
+
+priv fn Status.tally(mut s: Status, kind: str) {
+    if kind == "installed" { s.installed += 1 }
+    if kind == "undone" { s.undone += 1 }
+    if kind == "refused" { s.refused += 1 }
+}
+
+/// The parts of the client's and the keeper's files that matter here.
+@derive(std.Json)
+struct Live { at: i64, state: str }
+@derive(std.Json)
+struct Season { ends: i64 = 0 }
+@derive(std.Json)
+struct Known { season: Option<Season> = .None }
+
+pub struct Updater {
+    pub at: Places
+    pub s: Status
+}
+
+/// Carries on from the journal. One we can't read now is no reason to begin a new one: that would forget
+/// which versions are bad. One that makes no sense is kept beside the new one.
+pub fn Updater.open(at: Places) -> Updater needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${at.desk}/status.json"
+    let s = Status {}
+    if std.sys.Fs.exists(path)? {
+        s = try { std.json.decode<Status>(std.sys.Fs.read_text(path)?)? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            _ => {
+                std.sys.Fs.rename(path, "$path.damaged")?
+                Status {}
+            },
+        }
+    }
+    s.count_old()
+    Updater { at: at.clone(), s }
+}
+
+/// On disk for good before anything else happens.
+fn Updater.save(u: Updater) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("${u.at.desk}/status.json", std.bytes.of_str(std.json.encode(u.s)))?
+}
+
+fn Updater.note(mut u: Updater, now: i64, kind: str, text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    u.s.tally(kind)
+    if kind == "installed" { u.s.updated = now }
+    let log: Vec<Event> = [Event { at: now, text: text.clone(), good: kind == "installed", kind: kind.clone() }]
+    for e in u.s.log { if log.len() < HISTORY { log.push(e.clone()) } }
+    u.s.log = log
+}
+
+fn Updater.enter(mut u: Updater, phase: str, now: i64) {
+    u.s.phase = phase.clone()
+    u.s.since = now
+    u.s.looked = now
+}
+
+/// How many bots are connected, and how many of those are in a hand.
+fn Updater.table(u: Updater, now: i64) -> (u64, u64) needs { std.sys.Fs } {
+    let on: u64 = 0
+    let busy: u64 = 0
+    let entries = try { std.sys.Fs.list("${u.at.data}/live")? } catch { _ => return (0, 0) }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let b = try { std.json.decode<Live>(std.sys.Fs.read_text("${u.at.data}/live/${e.name}")?)? } catch { _ => continue }
+        if now - b.at > FRESH || b.state == "offline" { continue }
+        on += 1
+        if b.state == "playing" { busy += 1 }
+    }
+    (on, busy)
+}
+
+fn Updater.season_change(u: Updater, now: i64) -> bool needs { std.sys.Fs } {
+    let known = try { std.json.decode<Known>(std.sys.Fs.read_text("${u.at.data}/web/known.json")?)? } catch { _ => return false }
+    let .Some(season) = known.season else { return false }
+    season.ends > 0 && now > season.ends - SEASON_BEFORE && now < season.ends + SEASON_AFTER
+}
+
+/// Takes the owner's order off the desk.
+fn Updater.order(u: Updater) -> Option<Order> needs { std.sys.Fs } {
+    let path = "${u.at.desk}/order.json"
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    try { std.sys.Fs.remove(path)? } catch { _ => return .None }
+    try { .Some(std.json.decode<Order>(text)?) } catch { _ => .None }
+}
+
+/// One look at the world, and at most one thing done about it.
+pub fn Updater.step(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    if u.s.phase != "waiting" && u.s.phase != "trial" && u.s.phase != "back" { return u.rest(now)? }
+    u.look(now)?
+    if u.s.phase == "waiting" { u.wait(now)? } else { u.watch(now)? }
+}
+
+/// Notes that we looked. After a time without the computer the phase starts over: nobody could play
+/// then, so it says nothing about a version.
+priv fn Updater.look(mut u: Updater, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A file from before we noted this has 0, and a clock can be set back.
+    let away = u.s.looked != 0 && now - u.s.looked > AWAY || now < u.s.looked
+    if !away && now - u.s.looked < NOTED { return }
+    if away {
+        u.s.since = now
+        u.s.seen = 0
+    }
+    u.s.looked = now
+    u.save()?
+}
+
+priv fn Updater.rest(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let live = first_line("${u.at.home}/current/version")
+    let kept = kept(u.at.home)
+    // An updater from before we kept `bots` restarted them with every version.
+    let bots = if u.s.bots.is_empty() { live.clone() } else { u.s.bots.clone() }
+    if live != u.s.live || kept != u.s.kept || bots != u.s.bots {
+        u.s.live = live
+        u.s.bots = bots
+        u.s.kept = kept
+        u.save()?
+    }
+    let offer = id_of(first_line("${u.at.next}/version")) ?? ""
+    if u.order() is .Some(o) {
+        if o.act == "auto" || o.act == "manual" {
+            u.s.auto = o.act == "auto"
+            return u.save()?
+        }
+        if o.act == "install" && o.id == offer || o.act == "back" { return u.prepare(o.id, o.act == "back", now)? }
+        u.note(now, "note", "Nothing was installed: that version is not offered any more.")
+        return u.save()?
+    }
+    if u.s.auto && !offer.is_empty() && offer != running(u.at.home) && !u.s.bad.contains(offer) && !u.s.kept_id(offer) {
+        u.prepare(offer, false, now)?
+    }
+}
+
+/// A version we had before is only put back when asked: the owner may have left it on purpose.
+priv fn Status.kept_id(s: Status, id: str) -> bool {
+    for line in s.kept { if (id_of(line) ?? "") == id { return true } }
+    false
+}
+
+/// Gets a version ready beside the running one. Nothing live changes here.
+priv fn Updater.prepare(mut u: Updater, id: str, back: bool, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let live = running(u.at.home)
+    let why = if id_of(id).is_none() || id == live { "it is running already" }
+        else if intact(u.at.home, id) { "" }
+        else if back { "it is not kept any more" }
+        else { try { let _ = fetch(u.at.next, u.at.home, id)?; "" } catch { Refused { why } => why, std.sys.IoError { kind, path } => "$kind $path" } }
+    if why.is_empty() { why = Machine.self_test("${u.at.home}/releases/$id") }
+    if !why.is_empty() {
+        if id_of(id).is_some() && !u.s.bad.contains(id) && id != live { u.s.bad.push(id.clone()) }
+        u.note(now, "refused", "$id was not installed: $why.")
+        return u.save()?
+    }
+    u.s.from = live
+    u.s.to = id.clone()
+    u.s.before = if u.spares_bots() { 0 } else { u.table(now).0 }
+    u.enter("waiting", now)
+    u.save()?
+}
+
+/// Whether the version going in leaves the bots as they are. The same on the way back.
+priv fn Updater.spares_bots(u: Updater) -> bool needs { std.sys.Fs } { same_bots(u.at.home, u.s.from, u.s.to) }
+
+/// Between hands, and not around a season change, unless the bots don't notice.
+priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let spared = u.spares_bots()
+    if !spared && u.season_change(now) {
+        u.s.since = now
+        return
+    }
+    let (on, busy) = if spared { (0u64, 0u64) } else { u.table(now) }
+    if busy > 0 && now - u.s.since < PATIENCE { return }
+    // Fewer than before, as after a power cut: too few to hold the new version against.
+    if on < u.s.before && now - u.s.since < RETURN { return }
+    u.s.before = on
+    u.s.reached = 0
+    if !spared { u.keep_books() }
+    u.switch(u.s.to.clone(), "trial", now)?
+}
+
+/// What the bots know about players, as it was before this version could write to it.
+priv fn Updater.keep_books(u: Updater) needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = "${u.at.desk}/books"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for e in std.sys.Fs.list(u.at.data)? {
+            if e.name.ends_with(".book") { std.sys.Fs.write("$dir/${e.name}", std.sys.Fs.read("${u.at.data}/${e.name}")?)? }
+        }
+    } catch { e => std.sys.Stdio.eprintln("copying what we know about players: $e") }
+}
+
+/// Journal first, then the link, then the programs. Whatever is cut short here, `watch` finishes.
+priv fn Updater.switch(mut u: Updater, id: str, phase: str, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let spared = u.spares_bots()
+    if !spared { u.s.bots = first_line("${u.at.home}/releases/$id/version") }
+    u.s.old_bots = if spared { 0 } else { Machine.pid(BOTS) }
+    u.s.old_site = Machine.pid(SITE)
+    u.s.seen = 0
+    u.s.seen_at = 0
+    u.s.crashes = 0
+    u.s.running_since = now
+    u.enter(phase, now)
+    u.save()?
+    point_at(u.at.home, id)?
+    for pid in [u.s.old_bots, u.s.old_site] { if pid != 0 { Machine.stop(pid, false) } }
+}
+
+priv fn Updater.watch(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let target = if u.s.phase == "trial" { u.s.to.clone() } else { u.s.from.clone() }
+    // Cut off between the journal and the link.
+    if running(u.at.home) != target { point_at(u.at.home, target)? }
+    let age = now - u.s.since
+    let bots = Machine.pid(BOTS)
+    let site = Machine.pid(SITE)
+    if bots != 0 && bots == u.s.old_bots || site != 0 && site == u.s.old_site {
+        // Asked again, in case the first time was lost.
+        if bots != 0 && bots == u.s.old_bots { Machine.stop(bots, age > STOP_TIME) }
+        if site != 0 && site == u.s.old_site { Machine.stop(site, age > STOP_TIME) }
+        if age > 2 * STOP_TIME { return u.verdict(false, "the old programs would not stop", now)? }
+        return
+    }
+    // The bots are left alone, or the owner had them stopped: only the site can be tried.
+    let resting = u.s.old_bots == 0
+    if !resting && bots != 0 && bots != u.s.seen {
+        if u.s.seen != 0 { u.s.crashes += 1 }
+        u.s.seen = bots
+        u.s.seen_at = now
+        u.save()?
+    }
+    if u.s.crashes >= 3 { return u.verdict(false, "it kept crashing", now)? }
+    let (on, _) = if resting || now - u.s.seen_at < FRESH { (0u64, 0u64) } else { u.table(now) }
+    if on > u.s.reached && u.s.phase == "trial" {
+        u.s.reached = on
+        // The website shows how many are back.
+        u.save()?
+    }
+    let plays = resting || bots != 0 && now - u.s.seen_at >= PROVEN && on >= u.s.before
+    if plays && age >= PROVEN && Machine.site_answers() { return u.verdict(true, "", now)? }
+    if age < TRIAL { return }
+    let why = if !plays { "only $on of ${u.s.before} bots came back" } else { "the website did not answer" }
+    u.verdict(false, why, now)?
+}
+
+priv fn Updater.verdict(mut u: Updater, good: bool, why: str, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let to = first_line("${u.at.home}/releases/${u.s.to}/version")
+    if u.s.phase == "trial" && !good && !u.s.from.is_empty() && intact(u.at.home, u.s.from) {
+        if !u.s.bad.contains(u.s.to) { u.s.bad.push(u.s.to.clone()) }
+        u.note(now, "undone", "Went back, $why. The version that did not work: $to")
+        return u.switch(u.s.from.clone(), "back", now)?
+    }
+    if u.s.phase == "trial" {
+        if good {
+            u.s.bad.retain { id => id != u.s.to }
+            u.note(now, "installed", "Installed $to")
+        } else {
+            u.note(now, "note", "$to has trouble, $why, and there is no version to go back to.")
+        }
+    } else if !good && u.s.reached > 0 && u.table(now).0 <= u.s.reached {
+        // The version before does no better, so the new one was not to blame.
+        u.s.bad.retain { id => id != u.s.to }
+        u.note(now, "note", "The version before has the same trouble, so it is not the update. Look at the venue or the account.")
+    }
+    u.s.live = first_line("${u.at.home}/current/version")
+    // What did not play is nothing to go back to.
+    for id in u.s.bad {
+        // An empty name would be the folder of all versions, and a path could lead anywhere.
+        if id_of(id) == .Some(id.clone()) && id != running(u.at.home) { std.sys.Fs.remove_tree("${u.at.home}/releases/$id")? }
+    }
+    prune(u.at.home, running(u.at.home), u.s.from)?
+    u.s.kept = kept(u.at.home)
+    u.enter("idle", now)
+    u.save()?
+}

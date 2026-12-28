@@ -1,0 +1,208 @@
+/// Teaches our own net to play, from what the search finds:
+/// `blood run --release svan.sim.improve.main -- data/hands.jsonl models 8 3000 12`.
+/// Every round plays tables against the opponents' net. At each of our turns the search weighs
+/// all ten actions with the present net playing our later moves, and the net then learns to put
+/// its weight on the actions that bring the most chips. A better net makes a better search.
+/// The folder may have several nets for the opponents; `models,apart` then plays every imagined
+/// hand against one of them in turn (see `Brain.apart`), so ours can't lean on one net's mistakes.
+/// After the passes: `mix=0.25` fills that share of the tables with rule players instead, mostly
+/// maniacs. The search still takes them for the field, as it does live. `keep` builds the net in.
+namespace svan.sim.improve
+
+/// One of our turns: what the net sees, and what each action was worth.
+@derive(Copy)
+struct Lesson {
+    x: [f32; 64]
+    t: [f32; 12]
+    /// Worth of each action against the best one, as a share of the pot. At most 0.
+    worth: [f32; 10]
+    can_fold: bool
+    can_raise: bool
+}
+
+/// The rule players' kinds (see `svan.sim.arena.by_rule`), as often as they are drawn.
+const KINDS: [u64; 5] = [0, 1, 2, 2, 3]
+
+/// The share of tables with rule players, from a word like `mix=0.25`. None if it is no share.
+pub fn share(word: str) -> Option<f32> {
+    if !word.starts_with("mix=") { return .None }
+    let v = (std.num.parse_f64(word[4..]) ?? -1.0).to_f32()
+    if v >= 0.0 && v <= 1.0 { .Some(v) } else { .None }
+}
+
+/// Plays one table and writes down every turn of ours.
+fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effort, mix: f32, seed: u64) -> Vec<Lesson> {
+    let out: Vec<Lesson> = []
+    let rng = svan.poker.Rng.new(seed)
+    let deck: [u8; 52] = [0u8; 52]
+    for i in 0..52u64 { deck[i] = i.to_u8() }
+    for i in 0..17u64 {
+        let j = i + rng.below(52 - i)
+        let c = deck[i]
+        deck[i] = deck[j]
+        deck[j] = c
+    }
+    let hands: [u64; 6] = [0u64; 6]
+    for i in 0..s.t.n { hands[i] = b.combos.of(deck[5 + i * 2], deck[6 + i * 2]) }
+    // No dice for this without a mix, so the plain run stays as it was.
+    let ruled = mix > 0.0 && rng.unit() < mix
+    let kinds: [u64; 6] = [0u64; 6]
+    let looks = s.looks
+    if ruled {
+        for i in 0..6u64 { kinds[i] = KINDS[rng.below(5)] }
+        // Strangers: the habits on record belong to the people whose seats they took.
+        looks = [[0.0f32; 19]; 6]
+    }
+    let k = svan.engine.Track.new(b, s.t, looks, rng.next())
+    if b.personal { k.know(s.leans) }
+    loop {
+        if k.g.t.won_early() || !k.g.t.live(s.hero) || !k.g.t.can_act(s.hero) { break }
+        let i = k.g.t.actor
+        if i == k.g.t.n {
+            if k.g.t.street == 3 || k.g.t.active_count() <= 1 { break }
+            k.street(b, deck[0..k.g.t.street + 3], effort.runs)
+            continue
+        }
+        if i != s.hero {
+            let did = if ruled { svan.sim.arena.by_rule(b, k, hands[i], kinds[i], mut rng) }
+                else { svan.sim.arena.stand_in(b, k, hands[i], k.push, mut rng) }
+            k.act(b, did.0, did.1)
+            continue
+        }
+        let t = b.think(k, hands[i], effort, rng.next())
+        if t.samples == 0 { break }
+        let l = Lesson {
+            x: svan.engine.inputs(k.g, k.view, svan.engine.company(k.g.t, k.looks, i)),
+            t: svan.engine.traits(k.g.t.street, k.best[hands[i]], k.now[hands[i]], b.combos.a[hands[i]], b.combos.b[hands[i]]),
+            worth: [0.0f32; 10], can_fold: t.facing, can_raise: t.count > 2,
+        }
+        let pot = std.f32.max(k.g.t.pot.to_f32(), 1.0)
+        l.worth[1] = t.chips[1]
+        if l.can_raise {
+            for a in 2..svan.engine.ACTIONS {
+                let to = svan.engine.size_to(k.g.t, a - 2)
+                for m in 2..t.count { if t.to[m] <= to { l.worth[a] = t.chips[m] } }
+            }
+        }
+        let top = t.chips[t.best]
+        for a in 0..svan.engine.ACTIONS { l.worth[a] = std.f32.max((l.worth[a] - top) / pot, -3.0) }
+        out.push(l)
+        // Mostly the best move, sometimes any, so the net also learns odd corners.
+        let pick = if rng.unit() < 0.2 { 1 + rng.below(t.count - 1) } else { t.best }
+        k.act(b, if pick > 1 { 2 } else { pick }, t.to[pick])
+    }
+    out
+}
+
+/// Adds the gradient for one lesson. Returns what the net loses against the best action.
+fn study(net: svan.engine.Policy, l: Lesson, mut g: Vec<f32>) -> f32 {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let p = svan.engine.choose(net.run(l.x, mut h1, mut h2), l.t, l.can_fold, l.can_raise)
+    let mean: f32 = 0.0
+    let calm: f32 = 0.0
+    for a in 0..svan.engine.ACTIONS {
+        mean += p[a] * l.worth[a]
+        calm += p[a] * std.f32.ln(p[a] + 1.0e-6)
+    }
+    let d: [f32; 128] = [0.0f32; 128]
+    for a in 0..svan.engine.ACTIONS {
+        // Down the loss: chips given up, and a little for being too sure too early.
+        let e = p[a] * (CALM * (std.f32.ln(p[a] + 1.0e-6) - calm) - (l.worth[a] - mean))
+        for k in 0..svan.engine.TRAITS { d[svan.engine.cell(a, k)] = e * l.t[k] }
+    }
+    net.learn(l.x, h1, h2, d, mut g)
+    -mean
+}
+
+const CALM: f32 = 0.004
+const BATCH: u64 = 512
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = svan.sim.compare.build(args[1])?
+    let folder = args[1].split(",")[0].clone()
+    let rounds = std.num.parse_u64(args[2]) ?? 4
+    let count = std.num.parse_u64(args[3]) ?? 1000
+    let passes = std.num.parse_u64(args[4]) ?? 8
+    let mix: f32 = 0.0
+    let keep_it = false
+    for i in 5..args.len() {
+        if args[i] == "keep" { keep_it = true }
+        else if share(args[i]) is .Some(v) { mix = v }
+        else { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
+    }
+    let all = svan.sim.arena.setups(hands[0..svan.sim.train.unseen_from(hands.len())], hands.len() / 7)
+    if b.own.is_none() {
+        // Start from how the field plays, blind to who it is.
+        let net = svan.engine.Policy { w: b.policy.w.clone() }
+        for i in 2880u64..4096 { net.w[i] = 0.0 }
+        b.own = .Some(move net)
+    }
+    let effort = svan.engine.Effort { boards: 16, samples: 160, runs: 4 }
+    let began = std.perf.now_ns()
+    let rng = svan.poker.Rng.new(began)
+    let lessons: Vec<Lesson> = []
+    for round in 0..rounds {
+        let jobs: Vec<u64> = []
+        for _ in 0..count { jobs.push(rng.next()) }
+        let got = std.tasks.par_map_dynamic(jobs, 8, { seed => table(b, all[seed % all.len()], effort, mix, seed) })
+        // The last three rounds count: older ones were weighed with a worse net.
+        let old = lessons.len()
+        let fresh: Vec<Lesson> = []
+        let keep = if old > LAST { old - LAST } else { 0 }
+        for i in keep..old { fresh.push(lessons[i]) }
+        let first_new = fresh.len()
+        for q in got { for l in q { fresh.push(l) } }
+        lessons = move fresh
+        let net = svan.engine.Policy { w: [] }
+        if b.own is .Some(o) { net = svan.engine.Policy { w: o.w.clone() } }
+        let before: f64 = 0.0
+        let waste: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+        for i in first_new..lessons.len() { before += study(net, lessons[i], mut waste).to_f64() }
+        let adam = svan.engine.Adam.sized(svan.engine.POLICY_WEIGHTS)
+        let steps = lessons.len() * passes / BATCH + 1
+        let after: f64 = 0.0
+        for step in 0..steps {
+            let far = step.to_f32() / steps.to_f32()
+            let picks: Vec<(u64, u64)> = [(0, rng.next()), (1, rng.next()), (2, rng.next()), (3, rng.next())]
+            let parts = std.tasks.par_map_dynamic(picks, 1, { s =>
+                let r = svan.poker.Rng.new(s.1)
+                let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+                let lost: f32 = 0.0
+                for _ in 0..BATCH / 4 { lost += study(net, lessons[r.below(lessons.len())], mut g) }
+                (lost, g)
+            })
+            let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+            for q in parts {
+                if step * 5 >= steps * 4 { after += q.0.to_f64() }
+                for i in 0..svan.engine.POLICY_WEIGHTS { g[i] += q.1[i] }
+            }
+            adam.move_on(mut net.w, mut g, 0.0015 * (1.0 - far) + 0.0001, 1.0 / BATCH.to_f32())
+        }
+        std.sys.write_text("$folder/own.net", net.save())?
+        b.own = .Some(move net)
+        let late = (steps - (steps * 4 + 4) / 5).to_f64() * BATCH.to_f64()
+        std.sys.Stdio.write_out("round $round: ${lessons.len() - first_new} new turns, loses ${(before / (lessons.len() - first_new).to_f64()).to_f32()} of the pot a turn, ${(after / late).to_f32()} after learning, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
+    }
+    if keep_it {
+        // Built into the program, like the opponents' net.
+        let code: str = "/// Written by `svan.sim.improve`. Don't edit.\nnamespace svan.engine\n\npub const OWN_POLICY: str = \""
+        if b.own is .Some(o) {
+            for line in o.save().lines() {
+                code.push(line)
+                code.push("\\n")
+            }
+        }
+        code.push("\"\n")
+        std.sys.write_text("src/engine/instinct.blood", code)?
+    }
+}
+
+/// Lessons kept from earlier rounds.
+const LAST: u64 = 60000

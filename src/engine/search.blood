@@ -1,0 +1,499 @@
+/// Decides by playing the hand out. For every option we deal the opponents cards that fit what
+/// they have done, deal the rest of the board, and let everyone play to the end: the opponents
+/// as the net says they do, us by weighing each option one step ahead. The option that brings
+/// the most chips on average wins. All options meet the same cards.
+namespace svan.engine
+
+pub const OPTIONS: u64 = 11
+
+/// What came of thinking. `chips` counts from now on: folding is 0.
+@derive(Copy)
+pub struct Thought {
+    /// 0 fold, 1 check or call, 2 and up raise to `to`.
+    pub to: [i32; 11]
+    pub chips: [f32; 11]
+    pub spread: [f32; 11]
+    pub count: u64
+    pub samples: u64
+    pub best: u64
+    /// Our share of the pot if all cards came now.
+    pub win: f32
+    /// There is a bet to face, so folding is an option.
+    pub facing: bool
+}
+
+/// How much work to put in.
+@derive(Copy)
+pub struct Effort {
+    pub boards: u64
+    pub samples: u64
+    /// Boards tried per hand when ranking hands on a later street.
+    pub runs: u64
+    /// Also weigh this raise-to total. 0 for none.
+    pub also: i32 = 0
+}
+
+/// One way the board can fall, with every hand's place on each street.
+struct Runout {
+    cards: u64
+    board: [u8; 5]
+    views: [[f32; 8]; 4]
+    /// A row per street for how hands end up, then a row per street for what they make by then.
+    place: Vec<f32>
+}
+
+/// Hands that stand for an opponent's range inside an imagined hand. The opponent plays one
+/// they were dealt; we only get to see these, weighed by what the opponent has done.
+const WITNESSES: u64 = 10
+
+@derive(Copy)
+struct Witness {
+    hand: [u16; 10]
+    weight: [f32; 10]
+}
+
+/// For when we play by our own net and look at nobody's range.
+const NOBODY: [Witness; 6] = [Witness { hand: [0u16; 10], weight: [0.0; 10] }; 6]
+
+struct Scene {
+    hero: u64
+    hand: u64
+    start: Game
+    /// What we know of each person, see `lean.blood`.
+    push: Vec<f32>
+    outs: Vec<Runout>
+    /// Which net speaks for the opponents in the deal at hand.
+    voice: u64
+}
+
+/// How surely a lead in place on a street wins in the end.
+const FIRM: [f32; 4] = [2.0, 4.0, 6.5, 0.0]
+
+/// The traits of a hand on a street of a runout.
+@inline
+fn Scene.traits(s: Scene, b: Brain, out: u64, street: u64, hand: u64) -> [f32; 12] {
+    let at = street * COMBOS + hand
+    traits(street, s.outs[out].place[at], s.outs[out].place[at + COMBOS * 4], b.combos.a[hand], b.combos.b[hand])
+}
+
+/// Our chance against one hand, as far as this street tells.
+@inline
+fn Scene.beats(s: Scene, out: u64, street: u64, hand: u64) -> f32 {
+    let row = street * COMBOS
+    let d = s.outs[out].place[row + s.hand] - s.outs[out].place[row + hand]
+    if street == 3 { return if d > 0.0 { 1.0 } else if d < 0.0 { 0.0 } else { 0.5 } }
+    let x = d * FIRM[street]
+    // Close enough to 1 / (1 + exp(-x)).
+    0.5 + 0.5 * x / (1.0 + std.f32.abs(x))
+}
+
+/// Our own move inside an imagined hand: 0 fold, 1 passive, else a raise-to total.
+fn Scene.ours(s: Scene, b: Brain, looks: [[f32; 19]; 6], g: Game, out: u64, seen: [Witness; 6]) -> i32 {
+    let street = g.t.street
+    let pot = g.t.pot.to_f32()
+    let call = g.t.to_call().to_f32()
+    let beats: [[f32; 10]; 6] = [[0.5f32; 10]; 6]
+    let edge: f32 = 1.0
+    let rivals: f32 = 0.0
+    for j in 0..g.t.n {
+        if j == s.hero || !g.t.live(j) { continue }
+        rivals += 1.0
+        let up: f32 = 0.0
+        let all: f32 = 1.0e-12
+        for w in 0..WITNESSES {
+            beats[j][w] = s.beats(out, street, seen[j].hand[w].to_u64())
+            up += seen[j].weight[w] * beats[j][w]
+            all += seen[j].weight[w]
+        }
+        edge *= up / all
+    }
+    let best = edge * (pot + call) - call
+    let pick: i32 = 1
+    if call > 0.0 && best < 0.0 {
+        best = 0.0
+        pick = 0
+    }
+    if !g.t.can_raise() { return pick }
+    let deep = g.t.stack[g.t.actor].to_f32() / (pot + call)
+    for t in 0..3u64 {
+        let kind: u64 = if t == 0 { 1 } else if t == 1 { 3 } else if deep < 1.6 { 7 } else { 5 }
+        let to = size_to(g.t, kind)
+        let after = g
+        after.raise_to(to)
+        let j = after.t.actor
+        if j >= after.t.n { continue }
+        // The first to answer stands for how everyone answers.
+        let curve = b.curve(after, s.outs[out].views[street], looks[j], s.push)
+        let can_raise = after.t.can_raise()
+        let folds: f32 = 1.0
+        let e: f32 = 1.0
+        let back: f32 = 0.0
+        for k in 0..g.t.n {
+            if k == s.hero || !g.t.live(k) { continue }
+            if !g.t.can_act(k) {
+                folds = 0.0
+                continue
+            }
+            let all: f32 = 1.0e-12
+            let fold: f32 = 0.0
+            let raise: f32 = 0.0
+            let stay: f32 = 1.0e-12
+            let up: f32 = 0.0
+            for w in 0..WITNESSES {
+                let v = seen[k].weight[w]
+                if v == 0.0 { continue }
+                let p = choose(curve, s.traits(b, out, street, seen[k].hand[w].to_u64()), true, can_raise)
+                all += v
+                fold += v * p[0]
+                stay += v * p[1]
+                up += v * p[1] * beats[k][w]
+                raise += v * (1.0 - p[0] - p[1])
+            }
+            folds *= fold / all
+            back = std.f32.max(back, raise / all)
+            e = std.f32.min(e, up / stay)
+        }
+        let cost = (to - g.t.street_in[g.t.actor]).to_f32()
+        let more = (to - g.t.high).to_f32()
+        let met = e * (pot + cost + more) - cost
+        // A raise back mostly means we are beaten.
+        let value = folds * pot + (1.0 - folds) * (met * (1.0 - back) - back * cost * 0.7)
+        if value > best {
+            best = value
+            pick = to
+        }
+    }
+    pick
+}
+
+/// Picks an action by its chance, `x` in 0..1.
+@inline
+pub fn draw(p: [f32; 10], x: f32) -> u64 {
+    let left = x
+    for a in 0..ACTIONS {
+        left -= p[a]
+        if left < 0.0 { return a }
+    }
+    1
+}
+
+/// The table after our first move.
+fn Scene.after(s: Scene, first: i32) -> Game {
+    let g = s.start
+    if first <= 1 { g.call() } else { g.raise_to(first) }
+    g
+}
+
+/// Plays one imagined hand to the end from `from`. Returns our chips from here on.
+fn Scene.finish(s: Scene, b: Brain, looks: [[f32; 19]; 6], from: Game, dice: svan.poker.Rng, hands: [u64; 6], seen: [Witness; 6], out: u64) -> f32 {
+    let g = from
+    let rng = dice
+    let known = seen
+    let plain = b.own.is_some()
+    let before = s.start.t.stack[s.hero]
+    loop {
+        if g.t.won_early() { break }
+        let i = g.t.actor
+        if i == g.t.n {
+            if g.t.street == 3 { break }
+            g.next_street()
+            // The new card rules some hands out.
+            let new = svan.poker.card_bit(s.outs[out].board[g.t.street + 1])
+            if g.t.street == 1 { new |= svan.poker.card_bit(s.outs[out].board[0]) | svan.poker.card_bit(s.outs[out].board[1]) }
+            for j in 0..(if plain { 0 } else { g.t.n }) {
+                for w in 0..WITNESSES { if b.combos.mask[known[j].hand[w].to_u64()] & new != 0 { known[j].weight[w] *= 0.001 } }
+            }
+            continue
+        }
+        if i == s.hero {
+            if b.own is .Some(own) {
+                let h1: [f32; 64] = [0.0f32; 64]
+                let h2: [f32; 48] = [0.0f32; 48]
+                let street = g.t.street
+                let curve = own.run(inputs(g, s.outs[out].views[street], company(g.t, looks, i)), mut h1, mut h2)
+                let act = draw(choose(curve, s.traits(b, out, street, s.hand), g.t.to_call() > 0, g.t.can_raise()), rng.unit())
+                if act == 0 { return (g.t.stack[i] - before).to_f32() }
+                if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
+                continue
+            }
+            let to = s.ours(b, looks, g, out, known)
+            if to == 0 { return (g.t.stack[i] - before).to_f32() }
+            if to == 1 { g.call() } else { g.raise_to(to) }
+            continue
+        }
+        let street = g.t.street
+        let facing = g.t.to_call() > 0
+        let can_raise = g.t.can_raise()
+        let curve = b.heard(s.voice, g, s.outs[out].views[street], looks[i], s.push)
+        let p = choose(curve, s.traits(b, out, street, hands[i]), facing, can_raise)
+        let act = draw(p, rng.unit())
+        if act == 0 {
+            g.fold()
+            continue
+        }
+        for w in 0..(if plain { 0 } else { WITNESSES }) {
+            if known[i].weight[w] == 0.0 { continue }
+            known[i].weight[w] *= choose(curve, s.traits(b, out, street, known[i].hand[w].to_u64()), facing, can_raise)[act] + 0.003
+        }
+        if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
+    }
+    let value: [u32; 6] = [0u32; 6]
+    if !g.t.won_early() {
+        for j in 0..g.t.n {
+            if g.t.live(j) { value[j] = svan.poker.evaluate(s.outs[out].cards | b.combos.mask[hands[j]]) }
+        }
+    }
+    (g.t.stack[s.hero] + g.t.payout(value)[s.hero] - before).to_f32()
+}
+
+/// Whether a raise to `to` plays for more than `reach` big blinds and for more than four pots. What
+/// counts is what an opponent can be made to call, not what we have. A `reach` of 0 is no limit.
+fn beyond(t: svan.poker.Table, to: i32, reach: i32) -> bool {
+    if reach <= 0 { return false }
+    let most: i32 = 0
+    for j in 0..t.n {
+        if j == t.actor || !t.live(j) { continue }
+        most = std.num.max(most, std.num.min(to - t.street_in[j], t.stack[j]))
+    }
+    most > reach * t.big_blind && most > 4 * t.pot
+}
+
+/// All options, not weighed yet. `also` is one more raise to look at, 0 for none.
+fn Thought.open(table: svan.poker.Table, also: i32, reach: i32) -> Thought {
+    let t = Thought {
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], count: 2, samples: 0, best: 1, win: 0.0,
+        facing: table.to_call() > 0,
+    }
+    t.to[1] = 1
+    if t.facing { t.best = 0 }
+    if table.can_raise() {
+        let last: i32 = 0
+        for kind in 0..SIZES {
+            let to = size_to(table, kind)
+            if to > last && !beyond(table, to, reach) {
+                t.to[t.count] = to
+                t.count += 1
+                last = to
+            }
+        }
+        if also > 0 {
+            t.to[t.count] = also
+            t.count += 1
+        }
+    }
+    t
+}
+
+/// Thinks about the spot where it is `k`'s actor's turn, holding `hand`.
+pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> Thought {
+    if b.count && k.g.t.street == 3 && k.g.t.live_count() == 2 {
+        let t = Thought.open(k.g.t, effort.also, b.reach)
+        if b.count_river(k, hand, mut t) { return t }
+    }
+    let rng = svan.poker.Rng.new(seed)
+    let hero = k.g.t.actor
+    let n = k.g.t.n
+    let mine = b.combos.mask[hand]
+    // Ranges without our cards or the board, and running sums to draw from.
+    let weight: Vec<f32> = Vec.with_capacity<f32>(COMBOS * 6)
+    let sums: Vec<f32> = Vec.with_capacity<f32>(COMBOS * 6)
+    for j in 0..n {
+        let sum: f32 = 0.0
+        for c in 0..COMBOS {
+            let w: f32 = if b.combos.mask[c] & (mine | k.seen) == 0 { k.weight[j * COMBOS + c] } else { 0.0 }
+            sum += w
+            weight.push(w)
+            sums.push(sum)
+        }
+    }
+    let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [], voice: ALL }
+    let missing = 5 - k.seen.popcount()
+    let boards = if missing == 0 { 1 } else if missing == 1 { std.num.min(effort.boards, 44) } else { effort.boards }
+    let dealt: u64 = 0
+    for _ in 0..boards {
+        let o = Runout { cards: k.seen, board: [0u8; 5], views: [[0.0f32; 8]; 4], place: Vec.filled(COMBOS * 8, 0.0f32) }
+        for c in 0..k.board.len() { o.board[c] = k.board[c] }
+        let have = k.board.len()
+        while have < 5 {
+            let c = rng.below(52).to_u8()
+            let m = svan.poker.card_bit(c)
+            // The next card is different on every board while that is possible.
+            if (o.cards | mine) & m != 0 || (missing == 1 && dealt & m != 0) { continue }
+            if missing == 1 { dealt |= m }
+            o.cards |= m
+            o.board[have] = c
+            have += 1
+        }
+        for street in k.g.t.street..4 {
+            if street > 0 { o.views[street] = board_view(o.board[0..street + 2]) }
+            let row = street * COMBOS
+            if street == k.g.t.street {
+                for h in 0..COMBOS {
+                    o.place[row + h] = k.best[h]
+                    o.place[row + COMBOS * 4 + h] = k.now[h]
+                }
+            } else if b.atlas is .Some(a) {
+                let set = svan.poker.set_of(o.board[0..street + 2])
+                a.shares(set, true, mut o.place[row..row + COMBOS])
+                a.shares(set, false, mut o.place[row + COMBOS * 4..row + COMBOS * 5])
+            } else {
+                let set = svan.poker.set_of(o.board[0..street + 2])
+                let now = b.combos.made(set)
+                now.shares(mut o.place[row + COMBOS * 4..row + COMBOS * 5])
+                // On the river how hands end up is what they make.
+                if street == 3 { now.shares(mut o.place[row..row + COMBOS]) }
+                else { b.combos.promise(set, effort.runs, mut rng).shares(mut o.place[row..row + COMBOS]) }
+            }
+        }
+        scene.outs.push(o)
+    }
+    let t = Thought.open(k.g.t, effort.also, b.reach)
+    let sum: [f64; 11] = [0.0f64; 11]
+    let square: [f64; 11] = [0.0f64; 11]
+    let won: f64 = 0.0
+    // One net per deal needs a tree per net.
+    let voices = if b.apart { b.voices() } else { 1 }
+    let trees: Vec<Tree> = []
+    for _ in 0..voices { trees.push(Tree.new()) }
+    let roots: [[u32; 11]; 10] = [[NOWHERE; 11]; 10]
+    let split: [Tally; 10] = [Tally { sum: [0.0f64; 11], count: 0.0 }; 10]
+    for x in 0..effort.samples {
+        let out = x % scene.outs.len()
+        // The next net after every round of the boards, so that each meets all of them.
+        let v = x / scene.outs.len() % voices
+        if voices > 1 { scene.voice = v }
+        let used = scene.outs[out].cards | mine
+        let hands: [u64; 6] = [hand; 6]
+        let seen = NOBODY
+        let ok = true
+        for j in 0..n {
+            if j == hero || !k.g.t.live(j) { continue }
+            let row = j * COMBOS
+            let all = sums[row + COMBOS - 1]
+            let found = false
+            for _ in 0..30u64 {
+                let lo = pick_hand(sums, row, rng.unit() * all)
+                if b.combos.mask[lo] & used == 0 {
+                    hands[j] = lo
+                    used |= b.combos.mask[lo]
+                    found = true
+                    break
+                }
+            }
+            if !found { ok = false }
+            for w in 0..(if b.own.is_some() { 0 } else { WITNESSES }) {
+                seen[j].hand[w] = pick_hand(sums, row, rng.unit() * all).to_u16()
+                seen[j].weight[w] = 1.0
+            }
+        }
+        if !ok { continue }
+        let dice = svan.poker.Rng.new(rng.next())
+        let made: [u32; 6] = [0u32; 6]
+        for j in 0..n { if k.g.t.live(j) { made[j] = svan.poker.evaluate(scene.outs[out].cards | b.combos.mask[hands[j]]) } }
+        for m in 1..t.count {
+            let won = if b.own is .Some(own) {
+                if roots[v][m] == NOWHERE { roots[v][m] = trees[v].note(scene, b, own, k.looks, scene.after(t.to[m]), out) }
+                trees[v].play(scene, b, own, k.looks, roots[v][m], hands, made, out, dice).to_f64()
+            } else { scene.finish(b, k.looks, scene.after(t.to[m]), dice, hands, seen, out).to_f64() }
+            sum[m] += won
+            square[m] += won * won
+            split[v].sum[m] += won
+        }
+        split[v].count += 1.0
+        let top = true
+        let ties: f64 = 1.0
+        for j in 0..n {
+            if j == hero || !k.g.t.live(j) { continue }
+            if made[j] > made[hero] { top = false }
+            if made[j] == made[hero] { ties += 1.0 }
+        }
+        if top { won += 1.0 / ties }
+        t.samples += 1
+    }
+    if t.samples == 0 {
+        // Nothing to go on: take the free or the safe way out.
+        t.best = if k.g.t.to_call() == 0 { 1 } else { 0 }
+        return t
+    }
+    let count = t.samples.to_f64()
+    for m in 1..t.count {
+        t.chips[m] = (sum[m] / count).to_f32()
+        t.spread[m] = std.f64.sqrt((square[m] / count - (sum[m] / count) * (sum[m] / count)) / count).to_f32()
+    }
+    if voices > 1 && b.doubt > 0.0 {
+        for m in 1..t.count { t.chips[m] -= b.doubt * dispute(split[0..voices], m, t.spread[m]) }
+    }
+    t.win = (won / count).to_f32()
+    t.best = if k.g.t.to_call() > 0 { 0 } else { 1 }
+    for m in 1..t.count { if t.chips[m] > t.chips[t.best] { t.best = m } }
+    t
+}
+
+/// What one net's deals brought.
+@derive(Copy)
+struct Tally {
+    sum: [f64; 11]
+    count: f64
+}
+
+/// How far the nets lie apart on what option `m` brings, in chips: their standard deviation, less
+/// what the luck of so few deals explains. `spread` is the standard error over all deals.
+fn dispute(split: [Tally], m: u64, spread: f32) -> f32 {
+    let n = split.len.to_f64()
+    let sum: f64 = 0.0
+    let square: f64 = 0.0
+    for q in split {
+        if q.count == 0.0 { return 0.0 }
+        let x = q.sum[m] / q.count
+        sum += x
+        square += x * x
+    }
+    let mean = sum / n
+    let luck = spread.to_f64() * spread.to_f64() * n
+    std.f64.sqrt(std.f64.max((square / n - mean * mean) * n / (n - 1.0) - luck, 0.0)).to_f32()
+}
+
+/// The hand where the running sum in this row passes `goal`.
+@inline
+fn pick_hand(sums: [f32], row: u64, goal: f32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = COMBOS - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sums[row + mid] > goal { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// Joins two rounds of thinking about the same spot.
+pub fn Thought.add(mut t: Thought, o: Thought) {
+    let a = t.samples.to_f32()
+    let b = o.samples.to_f32()
+    if b == 0.0 { return }
+    if a == 0.0 {
+        t = o
+        return
+    }
+    let all = a + b
+    for m in 1..t.count {
+        // Variance of the joint sample: that within the rounds, and that between them.
+        let gap = t.chips[m] - o.chips[m]
+        let v = (t.spread[m] * t.spread[m] * a * a + o.spread[m] * o.spread[m] * b * b + gap * gap * a * b / all) / (all * all)
+        t.chips[m] = (t.chips[m] * a + o.chips[m] * b) / all
+        t.spread[m] = std.f32.sqrt(v)
+    }
+    t.win = (t.win * a + o.win * b) / all
+    t.samples += o.samples
+    t.best = if t.facing { 0 } else { 1 }
+    for m in 1..t.count { if t.chips[m] > t.chips[t.best] { t.best = m } }
+}
+
+/// Whether the best option leads the next by more than chance explains.
+pub fn Thought.sure(t: Thought) -> bool {
+    for m in 0..t.count {
+        if m == t.best || (m == 0 && !t.facing) { continue }
+        let d = t.chips[t.best] - t.chips[m]
+        if d * d < 9.0 * (t.spread[m] * t.spread[m] + t.spread[t.best] * t.spread[t.best]) { return false }
+    }
+    true
+}

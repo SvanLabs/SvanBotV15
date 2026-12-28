@@ -1,0 +1,77 @@
+/// What the venue lets us do on a turn, and how a `Move` is said on the wire.
+namespace svan.client
+
+pub struct Offer {
+    pub can_check: bool = false,
+    pub can_call: bool = false,
+    pub call: i64 = 0,
+    pub can_raise: bool = false,
+    pub min_to: i64 = 0,
+    pub max_to: i64 = 0,
+    /// Raise-to total of an all-in, 0 when not offered.
+    pub all_in: i64 = 0,
+}
+
+/// An action and the amount to send with it.
+pub struct Wire {
+    pub action: str,
+    pub amount: Option<i64> = .None,
+}
+
+pub fn Offer.read(valid_actions: Vec<std.json.Value>) -> Offer {
+    let o = Offer {}
+    for a in valid_actions {
+        let action = str_of(a, "action")
+        if action == "check" {
+            o.can_check = true
+        } else if action == "call" {
+            o.can_call = true
+            o.call = chips_of(a, "amount") ?? 0
+        } else if action == "raise" || action == "bet" {
+            let lo = chips_of(a, "min") ?? 0
+            let hi = chips_of(a, "max") ?? 0
+            if lo > 0 && lo <= hi {
+                o.can_raise = true
+                o.min_to = lo
+                o.max_to = hi
+            }
+        } else if action == "all_in" {
+            o.all_in = chips_of(a, "amount") ?? 0
+        }
+    }
+    // Seen 15 times on 27 December: an amount to call beside a free check. A check costs nothing.
+    if o.can_check { o.call = 0 }
+    o
+}
+
+/// The raise-to range the engine may use. A lone all-in above the call is a raise of one size.
+pub fn Offer.range(o: Offer, hero_bet: i64) -> (i64, i64) {
+    if o.can_raise { return (o.min_to, o.max_to) }
+    if o.all_in > hero_bet + o.call { return (o.all_in, o.all_in) }
+    (0, 0)
+}
+
+/// Never sends an action that was not offered.
+pub fn Offer.wire(o: Offer, move_: svan.api.Move) -> Wire {
+    match move_ {
+        .Fold => o.passive(),
+        .Check => o.passive(),
+        .Call => if o.can_call { Wire { action: "call" } } else { o.passive() },
+        .RaiseTo(to) => o.raise_wire(to),
+    }
+}
+
+/// Check when it is free, fold when it is not.
+pub fn Offer.passive(o: Offer) -> Wire {
+    if o.can_check { Wire { action: "check" } } else { Wire { action: "fold" } }
+}
+
+priv fn Offer.raise_wire(o: Offer, to: i64) -> Wire {
+    if o.can_raise {
+        let size = std.num.clamp(to, o.min_to, o.max_to)
+        if o.all_in > 0 && size >= o.all_in { return Wire { action: "all_in" } }
+        return Wire { action: "raise", amount: .Some(size) }
+    }
+    if o.all_in > 0 && to >= o.all_in { return Wire { action: "all_in" } }
+    if o.can_call { Wire { action: "call" } } else { o.passive() }
+}

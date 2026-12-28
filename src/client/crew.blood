@@ -1,0 +1,94 @@
+/// Our bots as a group. A Pro account may keep five bots connected. Without Pro the venue takes
+/// only the account's first bot and refuses the others (`portfolio_pro_required`), so one plays
+/// and the others rest until the venue says we have Pro.
+namespace svan.client
+
+/// A bot's place in the season, from the venue.
+@derive(Copy, Eq, Show)
+pub struct SeasonEntry {
+    pub balance: i64,
+    pub at_table: i64,
+    pub pro: bool = false,
+}
+
+pub struct Crew {
+    /// What the venue calls our connected bots, in lower case.
+    called: Vec<str> = [],
+    /// How many bots the keys file has.
+    pub size: u64 = 0,
+    pub pro: bool = false,
+    /// Bots the venue refused because we have no Pro.
+    barred: Vec<u64> = [],
+}
+
+/// Takes in what the venue says about every bot. An answer that did not come changes nothing.
+pub fn Crew.hear(mut c: Crew, entries: [Option<SeasonEntry>]) {
+    let heard = false
+    let pro = false
+    for e in entries {
+        let .Some(entry) = e else { continue }
+        heard = true
+        if entry.pro { pro = true }
+    }
+    if !heard { return }
+    if pro && !c.pro { c.barred = [] }
+    c.pro = pro
+}
+
+/// The venue won't have bot number `i` without Pro. Refused all round, we start over: a wrong
+/// answer once must not keep everyone off the tables.
+pub fn Crew.bar(mut c: Crew, i: u64) {
+    if !c.barred.contains(i) { c.barred.push(i) }
+    if c.barred.len() >= c.size { c.barred = [] }
+}
+
+/// Whether bot number `i` may connect now. Without Pro that is the first in the keys file that
+/// the venue takes, so the flagship belongs on top.
+pub fn Crew.may_play(c: Crew, i: u64) -> bool {
+    if c.pro { return true }
+    let first: u64 = 0
+    while c.barred.contains(first) { first += 1 }
+    i == first
+}
+
+const RESTING: str = "Resting: without Pro the venue lets one bot of an account play."
+/// Ask again after this long.
+const SCOUT_S: u64 = 120
+
+/// Keeps `crew` up to date until asked to stop.
+pub fn scout(bots: Vec<Bot>, cfg: Settings, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>)
+    needs { std.sys.Clock, std.sys.Stdio, http.Client }
+{
+    while !asked_to_stop(stop) {
+        let entries: Vec<Option<SeasonEntry>> = []
+        for b in bots { entries.push(season_entry(cfg.api, b.key)) }
+        let changed = std.sync.Mutex.with(crew) { mut c =>
+            let before = c.pro
+            c.hear(entries)
+            before != c.pro
+        }
+        if changed { say("bots", "Pro has changed: who may play changes with it") }
+        pause(SCOUT_S, stop)
+    }
+}
+
+/// Waits in one-second steps, so that a stop is not kept waiting.
+priv fn pause(seconds: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    for _ in 0..seconds {
+        if asked_to_stop(stop) { return }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// Our season chips and whether we have Pro, from the venue's REST API.
+priv fn season_entry(api: str, key: str) -> Option<SeasonEntry> needs { http.Client } {
+    try {
+        let req = http.ClientRequest.get("$api/season/me").with_bearer(key)?.with_timeout(http.ClientTimeout { total_ms: 15_000 })
+        read_entry(std.json.Value.parse(http.Client.execute(req)?.text()?)?)
+    } catch { _ => .None }
+}
+
+priv fn read_entry(body: std.json.Value) -> Option<SeasonEntry> {
+    let .Some(balance) = chips_of(body, "chip_balance") else { return .None }
+    .Some(SeasonEntry { balance, at_table: chips_of(body, "chips_at_table") ?? 0, pro: flag_of(body, "pro_tier", false) })
+}

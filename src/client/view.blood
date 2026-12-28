@@ -1,0 +1,178 @@
+/// What the website shows: one small JSON document per bot, `<data>/live/<bot>.json`.
+/// It holds our hole cards, so it is private to this user; it never holds a key.
+namespace svan.client
+
+priv fn name_json(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+/// One seat as the website draws it.
+priv fn seat_json(seat: u8, name: str, stack: i64, bet: i64, in_hand: bool) -> str {
+    "{\"seat\":$seat,\"name\":${name_json(name)},\"stack\":$stack,\"bet\":$bet,\"in\":$in_hand}"
+}
+
+priv fn folded(h: Hand, seat: u8) -> bool {
+    for a in h.acts {
+        if a.seat == seat && a.kind == svan.api.Kind.Fold { return true }
+    }
+    false
+}
+
+priv fn hand_seats(h: Hand) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..h.seats.len() {
+        let s = h.seats[i]
+        let stack = s.now ?? (h.start_of(s) - h.post_of(s))
+        out.push(seat_json(s.seat, s.name, stack, h.front(i), s.dealt() && !folded(h, s.seat)))
+    }
+    out
+}
+
+priv fn roster_seats(t: Table) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in t.roster {
+        out.push(seat_json(o.seat, o.name, o.stack, 0, false))
+    }
+    out
+}
+
+priv fn act_json(a: svan.api.Act) -> str {
+    "[${a.seat},${a.street},\"${action_letter(a.kind)}\",${a.added}]"
+}
+
+/// The fields that exist only while a hand runs.
+priv fn hand_fields(s: Session, h: Hand) -> str {
+    let acts: Vec<str> = []
+    for a in h.acts {
+        acts.push(act_json(a))
+    }
+    let turn: i64 = if s.turn.is_some() { h.hero.to_i64() } else { -1 }
+    let out = "\"hand\":${name_json(h.id)},\"street\":${h.street},\"pot\":${h.pot ?? 0},\"turn\":$turn"
+    out.push(",\"board\":\"${svan.poker.cards_text(h.board.view_of())}\",\"hole\":\"${svan.poker.cards_text(h.hole.view_of())}\"")
+    out.push(",\"seats\":${array(hand_seats(h))},\"acts\":${array(acts)}")
+    out
+}
+
+priv fn table_fields(s: Session) -> str {
+    if s.table.hand is .Some(h) { return hand_fields(s, h) }
+    let out = "\"hand\":\"\",\"street\":0,\"pot\":0,\"turn\":-1,\"board\":\"\",\"hole\":\"\""
+    out.push(",\"seats\":${array(roster_seats(s.table))},\"acts\":[]")
+    out
+}
+
+priv fn Session.state_name(s: Session, online: bool) -> str {
+    if !online { return "offline" }
+    if s.table.hand.is_some() { return "playing" }
+    if s.seat.state == SeatState.Seated { return "seated" }
+    "waiting"
+}
+
+pub fn Session.view(s: Session, bot: str, at_ms: i64, online: bool) -> str {
+    let out = "{\"v\":1,\"bot\":${name_json(bot)},\"at\":$at_ms,\"state\":\"${s.state_name(online)}\""
+    let hero: i64 = if s.table.hero is .Some(seat) { seat.to_i64() } else { -1 }
+    out.push(",\"bb\":${s.table.big_blind},\"button\":${s.table.dealer},\"hero\":$hero")
+    out.push(",${table_fields(s)}")
+    let result: str = if s.result.is_empty() { "null" } else { s.result.clone() }
+    let score: str = if s.score() is .Some(chips) { "$chips" } else { "null" }
+    let bank: str = if s.bank is .Some(chips) { "$chips" } else { "null" }
+    let think: str = if s.think.is_empty() { "null" } else { s.think.clone() }
+    out.push(",\"result\":$result,\"think\":$think,\"score\":$score,\"bank\":$bank,\"here_hands\":${s.here_hands},\"here_net\":${s.here_net},\"hands\":${s.hands},\"net\":${s.net},\"recent\":${recent_json(s.recent)},\"trouble\":${name_json(s.trouble)}}")
+    out
+}
+
+priv fn whole(x: f32) -> i64 {
+    let y = x.to_f64()
+    // Not a number, or nonsense: show nothing rather than trap.
+    if !(y > -1_000_000_000.0 && y < 1_000_000_000.0) { return 0 }
+    let near: f64 = if y < 0.0 { y - 0.5 } else { y + 0.5 }
+    near.to_i64()
+}
+
+/// Asks the engine about a spot and notes its reasons for the website. The second value is
+/// false when the engine could not follow the hand and only checked or folded.
+pub fn Session.consult(mut s: Session, mut e: svan.engine.Engine, spot: svan.api.Spot) -> (Vec<Out>, bool) {
+    let move_ = e.decide(spot)
+    s.explain(e, move_)
+}
+
+/// The rest of `consult`, for a move the engine has just decided on.
+fn Session.explain(mut s: Session, e: svan.engine.Engine, move_: svan.api.Move) -> (Vec<Out>, bool) {
+    let options = e.options()
+    let chosen: str = ""
+    let rows: Vec<str> = []
+    for o in options {
+        if o.chosen { chosen = o.label.clone() }
+        rows.push("[${name_json(o.label)},${whole(o.chips)},${whole(o.error)}]")
+    }
+    let thought = !rows.is_empty()
+    s.think = ""
+    if thought {
+        let win = e.win() ?? 0.0
+        s.think = "{\"move\":${name_json(chosen)},\"win\":${win},\"samples\":${e.samples()},\"options\":${array(rows)}}"
+    }
+    (s.answer(move_), thought)
+}
+
+/// Why the last decision was made, as one JSON line: the spot, and what each option was worth.
+pub fn Session.decision_line(s: Session, spot: svan.api.Spot, at: i64, ms: u64, version: str) -> str {
+    let id: str = if s.table.hand is .Some(h) { h.id.clone() } else { "" }
+    let street: u64 = if spot.board.len() < 3 { 0 } else { spot.board.len() - 2 }
+    let cards = "\"hole\":\"${svan.poker.cards_text(spot.hole.view_of())}\",\"board\":\"${svan.poker.cards_text(spot.board.view_of())}\""
+    "{\"at\":$at,\"v\":${name_json(version)},\"hand\":${name_json(id)},\"street\":$street,$cards,\"call\":${spot.call},\"players\":${spot.players.len()},\"ms\":$ms,\"think\":${s.think}}"
+}
+
+/// The line of a turn played without thinking.
+pub fn unthought_line(hand: str, why: str, at: i64, version: str) -> str {
+    "{\"at\":$at,\"v\":${name_json(version)},\"hand\":${name_json(hand)},\"safe\":${name_json(why)}}"
+}
+
+/// A finished hand in the website's list.
+struct Recent {
+    /// Unix milliseconds, set by `Session.stamp`.
+    at: i64 = 0,
+    id: str,
+    /// Everything but the time, as JSON fields.
+    rest: str,
+}
+
+const RECENT_HANDS: u64 = 20
+
+fn Session.remember(mut s: Session, net: i64, m: std.json.Value, record: svan.api.Record) {
+    let .Some(h0) = s.table.hero else { return }
+    let folded = false
+    for a in record.acts {
+        if a.seat == h0 && a.kind == svan.api.Kind.Fold { folded = true }
+    }
+    let end: str = if folded { "fold" } else if record.shown.is_empty() { "won" } else { "show" }
+    let pot: i64 = chips_of(m, "pot") ?? 0
+    let rest = "\"net\":$net,\"hole\":\"${svan.poker.cards_text(s.hole.view_of())}\",\"board\":\"${svan.poker.cards_text(record.board.view_of())}\",\"pot\":$pot,\"end\":\"$end\""
+    let kept: Vec<Recent> = [Recent { id: str_of(m, "hand_id"), rest }]
+    for r in s.recent {
+        if kept.len() < RECENT_HANDS { kept.push(r.clone()) }
+    }
+    s.recent = kept
+}
+
+/// Dates the hand that just finished.
+pub fn Session.stamp(mut s: Session, at_ms: i64) {
+    if !s.recent.is_empty() && s.recent[0].at == 0 { s.recent[0].at = at_ms }
+}
+
+priv fn recent_json(recent: Vec<Recent>) -> str {
+    let out: Vec<str> = []
+    for r in recent {
+        out.push("{\"id\":${name_json(r.id)},\"at\":${r.at},${r.rest}}")
+    }
+    array(out)
+}
+
+/// The finished hand's line for the website, and what we won or lost in it.
+priv fn result_json(net: i64, record: svan.api.Record) -> str {
+    let winners: Vec<str> = []
+    for w in record.winners {
+        winners.push("$w")
+    }
+    let shown: Vec<str> = []
+    for c in record.shown {
+        shown.push("\"${c.seat}\":\"${svan.poker.cards_text(c.cards.view_of())}\"")
+    }
+    "{\"net\":$net,\"winners\":${array(winners)},\"shown\":{${std.text.join(shown, ",")}}}"
+}

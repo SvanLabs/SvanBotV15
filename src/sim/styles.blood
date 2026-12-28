@@ -1,0 +1,40 @@
+/// Which known player's style wins most from our seat, played by the policy net alone:
+/// `blood run --release svan.sim.styles.main -- data/hands.jsonl models/rival.net 3000 200`.
+namespace svan.sim.styles
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = svan.sim.arena.load_brain(args[1])?
+    let count = std.num.parse_u64(args[2]) ?? 1000
+    let least = std.num.parse_u64(args[3]) ?? 200
+    let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    let book = svan.engine.Book.new()
+    let names: Vec<str> = []
+    for h in hands {
+        for p in h.players { if book.get(p.name).hands == (least - 1).to_f32() { names.push(p.name.clone()) } }
+        book.learn(h)
+    }
+    let jobs: Vec<u64> = []
+    for i in 0..count { jobs.push(i) }
+    let effort = svan.engine.Effort { boards: 1, samples: 1, runs: 1 }
+    let list: Vec<(f32, str)> = []
+    for name in names {
+        let look = book.get(name).look()
+        let won = std.tasks.par_map_dynamic(jobs, 16, { i =>
+            let s = all[i * 7919 % all.len()]
+            let mine = svan.sim.arena.Setup { t: s.t, hero: s.hero, record: s.record, looks: s.looks }
+            mine.looks[s.hero] = look
+            svan.sim.arena.play(b, b, mine, .Old, .Real, effort, i)
+        })
+        let (mean, error, cut) = svan.sim.arena.sum_up(won)
+        list.push((cut, "$name: $mean ± $error, $cut with big hands cut"))
+    }
+    list.sort_by { a, c => (c.0 * 100.0).to_i64().cmp((a.0 * 100.0).to_i64()) }
+    let most = if args.len() > 4 { std.num.parse_u64(args[4]) ?? 25 } else { 25 }
+    for i in 0..std.num.min(list.len(), most) { std.sys.Stdio.write_out("${list[i].1}\n")? }
+}

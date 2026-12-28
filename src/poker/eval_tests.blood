@@ -1,0 +1,34 @@
+namespace svan.poker
+
+priv fn value(text: str) -> u32 {
+    evaluate(set_of(parse_cards(text) ?? []))
+}
+
+test "all 2,598,960 five-card hands fall into the known counts" {
+    let want: [u64; 9] = [1302540, 1098240, 123552, 54912, 10200, 5108, 3744, 624, 40]
+    let got = svan.sim.selftest.count_kinds(5)
+    for i in 0..9u64 { assert got[i] == want[i] }
+}
+
+test "hands rank in the right order" {
+    let order: Vec<str> = [
+        "2c3d5h7s9cJdKh", "2c2d5h7s9cJdKh", "2c2d5h5s9cJdKh", "KcKd2h2s9cJd9h", "2c2d2h7s9cJdKh",
+        "Ac2d3h4s5cJdKh", "2d3h4s5c6dKhKs", "2c4c6c8cTcJdKh", "2c2d2h5s5cJdKh", "2c2d2h2s5cJdKh",
+        "Ac2c3c4c5cJdKh", "TcJcQcKcAcAdAh",
+    ]
+    for i in 1..order.len() { assert value(order[i - 1]) < value(order[i]) }
+}
+
+test "kickers count only as far as five cards" {
+    assert value("AcAdKhQsJc3d2h") == value("AhAsKcQdJh4d2c")
+    assert value("AcAdKhKsQcQdJh") == value("AcAdKhKsQhJd2c")
+    assert value("AcAdKhQs9c3d2h") < value("AhAsKcQdTh4d2c")
+}
+
+test "cards survive a round trip through text" {
+    for c in 0..52u64 {
+        let t = card_text(c.to_u8())
+        assert (parse_cards(t) ?? [])[0] == c.to_u8()
+    }
+    assert parse_cards("Ax").is_none() && parse_cards("A").is_none()
+}

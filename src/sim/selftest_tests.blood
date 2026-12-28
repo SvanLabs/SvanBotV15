@@ -1,0 +1,8 @@
+namespace svan.sim.selftest
+
+test "count_kinds five-card total is 2598960" {
+    let got = count_kinds(5)
+    let total: u64 = 0
+    for i in 0..9 { total += got[i] }
+    assert total == 2598960
+}

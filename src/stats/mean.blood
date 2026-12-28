@@ -1,0 +1,67 @@
+/// Running means and spreads for a stream of numbers, kept online so nothing is stored. Also the
+/// shrunk mean that pulls a small sample toward a prior, and the error bars around a mean.
+namespace svan.stats
+
+/// 97.5th percentile of the normal distribution: the multiplier for a 95% interval.
+pub const Z95: f64 = 1.959963984540054
+
+/// A stream's count, mean and sum of squared distances from the mean (Welford's update).
+@derive(Copy)
+pub struct Running {
+    pub n: u64
+    pub mean: f64
+    pub m2: f64
+}
+
+/// An empty stream.
+pub fn Running.new() -> Running {
+    Running { n: 0, mean: 0.0, m2: 0.0 }
+}
+
+/// Adds one number. Stable for long streams, unlike summing squares.
+pub fn Running.add(mut r: Running, x: f64) {
+    r.n += 1
+    let d = x - r.mean
+    r.mean += d / r.n.to_f64()
+    r.m2 += d * (x - r.mean)
+}
+
+/// Sample variance (divides by n - 1). Zero until there are two numbers.
+pub fn Running.variance(r: Running) -> f64 {
+    if r.n < 2 { return 0.0 }
+    r.m2 / (r.n - 1).to_f64()
+}
+
+/// Standard error of the mean: how far the mean is likely to be from the true mean.
+pub fn Running.std_error(r: Running) -> f64 {
+    if r.n < 2 { return 0.0 }
+    (Running.variance(r) / r.n.to_f64()).sqrt()
+}
+
+/// Half-width of the 95% interval around the mean, so the mean is `mean ± ci95`.
+pub fn Running.ci95(r: Running) -> f64 {
+    Z95 * Running.std_error(r)
+}
+
+/// Exponentially weighted mean: recent numbers count more. `alpha` in (0, 1] is the weight of the
+/// newest number.
+@derive(Copy)
+pub struct Ewma {
+    pub alpha: f64
+    pub value: f64
+    pub seen: u64
+}
+
+pub fn Ewma.new(alpha: f64) -> Ewma {
+    Ewma { alpha: alpha, value: 0.0, seen: 0 }
+}
+
+/// Adds one number. The first number sets the value outright.
+pub fn Ewma.add(mut e: Ewma, x: f64) {
+    if e.seen == 0 {
+        e.value = x
+    } else {
+        e.value += e.alpha * (x - e.value)
+    }
+    e.seen += 1
+}

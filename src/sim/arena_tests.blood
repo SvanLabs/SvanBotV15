@@ -1,0 +1,25 @@
+namespace svan.sim.arena
+
+test "sum_up of empty is nan-ish but of one value" {
+    let (m, e, c) = sum_up([5.0f32])
+    assert m == 5.0
+    assert e == 0.0
+    assert c == 5.0
+}
+
+test "sum_up mean and cut clamp large values" {
+    let (m, e, c) = sum_up([4000.0f32, -4000.0f32])
+    assert m == 0.0
+    assert c == 0.0
+}
+
+test "sum_up cut leaves small values untouched" {
+    let (m, e, c) = sum_up([100.0f32, -50.0f32])
+    assert m == 25.0
+    assert c == 25.0
+}
+
+test "sum_up error is zero for identical values" {
+    let (m, e, c) = sum_up([3.0f32, 3.0f32, 3.0f32])
+    assert m == 3.0 && e == 0.0 && c == 3.0
+}

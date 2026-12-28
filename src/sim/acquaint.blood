@@ -1,0 +1,19 @@
+/// Writes the book of players the bot starts with: their habits, and what sets each apart.
+/// `blood run --release svan.sim.acquaint.main -- data/hands.jsonl models models/players.book`.
+namespace svan.sim.acquaint
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let book = svan.engine.Book.new()
+    for h in hands { book.learn(h) }
+    let known = svan.sim.people.meet(b, hands, svan.sim.people.sort_hands(b.combos, hands), hands.len(), true)
+    for (name, lean) in known.after.entries() { book.know(name, lean) }
+    std.sys.write_text(args[2], book.save())?
+    std.sys.Stdio.write_out("${hands.len()} hands, ${book.len()} players\n")?
+}

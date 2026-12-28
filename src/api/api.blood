@@ -1,0 +1,89 @@
+/// The seam between the OpenPoker client and the engine. The client owns the socket, the
+/// messages and the table state. The engine sees only what is in this file.
+///
+/// Cards are bytes 0..51: `rank * 4 + suit`, with rank 0 = deuce .. 12 = ace and suits in the
+/// order c, d, h, s. All chips are whole chips.
+namespace svan.api
+
+/// What a player did. `added` in `Act` says how many chips it cost.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Fold
+    Check
+    Call
+    Raise
+}
+
+/// One action, in the order the table saw it. Blinds aren't actions: see `Player.post`.
+@derive(Copy, Eq, Show)
+pub struct Act {
+    pub seat: u8
+    /// 0 preflop, 1 flop, 2 turn, 3 river.
+    pub street: u8
+    /// A bet is a raise. An all-in is a `Call` or a `Raise`, whichever it amounts to.
+    pub kind: Kind
+    /// Chips this action moved from the player's stack to the pot (not the raise-to total).
+    pub added: i64
+    /// True when the venue acted for the player, after a timeout. Not learned from.
+    pub forced: bool = false
+}
+
+/// A player dealt into the hand.
+@derive(Eq, Show)
+pub struct Player {
+    pub seat: u8
+    pub name: str
+    /// Stack at the start of the hand, before blinds.
+    pub stack: i64
+    /// Blind posted.
+    pub post: i64 = 0
+}
+
+/// Everything needed to decide: the hand from its start until now. The engine replays it.
+@derive(Eq, Show)
+pub struct Spot {
+    pub hero: u8
+    pub button: u8
+    pub big_blind: i64
+    /// Players dealt in, in seat order. Empty seats are left out.
+    pub players: Vec<Player>
+    pub hole: Vec<u8>
+    pub board: Vec<u8>
+    pub acts: Vec<Act>
+    /// What the venue offers. `call` is 0 when checking is free.
+    pub call: i64
+    /// Raise-to totals for this street. Both are 0 when no raise is allowed.
+    pub min_raise_to: i64
+    pub max_raise_to: i64
+}
+
+/// The engine's answer. `RaiseTo` is a street total between `min_raise_to` and `max_raise_to`;
+/// the top of that range is an all-in.
+@derive(Copy, Eq, Show)
+pub enum Move {
+    Fold
+    Check
+    Call
+    RaiseTo(i64)
+}
+
+/// Cards a player showed at the end.
+@derive(Eq, Show)
+pub struct Shown {
+    pub seat: u8
+    pub cards: Vec<u8>
+}
+
+/// A finished hand, for the opponent model. Only what every player at the table could see:
+/// our own hole cards go in only if they were shown.
+@derive(Eq, Show)
+pub struct Record {
+    pub button: u8
+    pub big_blind: i64
+    pub players: Vec<Player>
+    pub board: Vec<u8>
+    pub acts: Vec<Act>
+    pub shown: Vec<Shown>
+    /// Seats that won chips.
+    pub winners: Vec<u8>
+}

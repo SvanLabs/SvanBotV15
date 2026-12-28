@@ -1,0 +1,257 @@
+/// The website without sockets: what guests may see, signing in, and counting how others play.
+namespace svan.web
+
+const LIVE: str = r#"{"v":1,"bot":"Svanar","at":1000000,"state":"playing","hand":"h1","bb":20,"button":3,"hero":0,"street":1,"pot":120,"board":"Td2s6d","hole":"AhKs","turn":0,"seats":[{"seat":0,"name":"Svanar","stack":2000,"bet":0,"in":true},{"seat":3,"name":"<b>Eve</b>","stack":900,"bet":40,"in":true}],"acts":[[0,0,"r",60],[3,0,"c",60]],"result":null,"think":{"move":"raise 640","win":0.61,"samples":2000,"options":[["fold",0,0],["call",35,4]]},"score":7000,"hands":4,"net":-20,"secret":"s3cret","recent":[{"id":"h0","at":999,"net":-50,"hole":"8hJh","board":"","pot":90,"end":"fold"}]}"#
+
+const HAND: str = r#"{"deal":{"btn":0,"seats":[[0,"Ann",990,10],[1,"Bo",980,20],[2,"Cy",1000,0]]},"bb":20,"b":"Td2s6d","a":[[2,"r",60],[0,"f",0],[1,"c",40],[1,"x",0],[2,"r",50],[1,"f",0]],"cuts":[3],"sd":{},"won":[2]}"#
+
+const KEY: str = "0123456789abcdef0123456789abcdef"
+
+priv fn assets() -> Assets { Assets { html: "<p>page</p>", css: "p{}", js: "1" } }
+
+priv fn body(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn state(now: i64, owner: bool) -> str {
+    let known = Known {}
+    known.reads.insert("<b>eve</b>", Read { hands: 40, plays: 30 })
+    known.rivals.push(Rival { name: "nemesis", read: Read { hands: 90 } })
+    state_json([LIVE, "{damaged"], known, now, owner, Version {})
+}
+
+test "a guest never gets our cards, thoughts, reads or unknown fields" {
+    let s = state(1_000_500, false)
+    assert s.contains("Svanar") && s.contains("Td2s6d") && s.contains("\"in\":true")
+    assert !s.contains("AhKs")
+    assert !s.contains("8hJh")
+    assert !s.contains("0.61")
+    assert !s.contains("\"read\"")
+    assert !s.contains("nemesis") && s.contains("\"rivals\":[]")
+    assert !s.contains("s3cret")
+}
+
+test "the owner sees our cards and thoughts, but no unknown fields" {
+    let s = state(1_000_500, true)
+    assert s.contains("AhKs") && s.contains("8hJh") && s.contains("0.61") && s.contains("\"plays\":30") && s.contains("nemesis")
+    assert !s.contains("s3cret")
+}
+
+test "a bot that stopped writing is shown as offline, with no old hand" {
+    let s = state(1_040_000, true)
+    assert s.contains("\"state\":\"offline\"")
+    assert !s.contains("AhKs") && !s.contains("0.61") && !s.contains("Eve")
+}
+
+test "a bot that is long gone keeps no old numbers or refusals" {
+    let old = LIVE.replace("\"secret\"", "\"trouble\":\"old_refusal: no\",\"secret\"")
+    let known = Known { season: .Some(Season { n: 20, ends: 0, top: [Rank { rank: 1417, name: "SVANAR", score: 5000 }] }) }
+    // Just now silent: its last words may matter.
+    let s = state_json([old.clone()], known, 1_040_000, false, Version {})
+    assert s.contains("old_refusal") && s.contains("\"score\":7000")
+    let s = state_json([old.clone()], known, 2_000_000, false, Version {})
+    assert !s.contains("old_refusal") && !s.contains("7000")
+    assert s.contains("\"score\":5000,\"bank\":null,") && s.contains("\"hands\":0,\"net\":0")
+    let s = state_json([old.clone()], Known {}, 2_000_000, false, Version {})
+    assert !s.contains("7000")
+}
+
+test "our bots are found on every page of the leaderboard" {
+    let k = Known {}
+    let first = std.json.Value.parse(r#"[{"rank":1,"bot_name":"p1","score":9000}]"#)?
+    let second = std.json.Value.parse(r#"[{"rank":1417,"bot_name":"Svanar","score":2000,"rebuys":3}]"#)?
+    k.take(std.json.Value.parse(r#"{"season_number":20}"#)?, [first, second], 5_000_000)
+    k.note_race(["svanar"])
+    let season = k.season.clone() ?? fail std.NotFound {}
+    assert season.top.len() == 2 && season.top[1].rank == 1417 && season.top[1].won == -7500
+}
+
+test "the page reads what the client really writes" {
+    let written = svan.client.Session.new(5000, "t").view("Svanar", 1_000_000, true)
+    let s = state_json([written], Known {}, 1_000_500, true, Version {})
+    assert s.contains("\"bot\":\"Svanar\"") && s.contains("\"state\":\"waiting\"")
+}
+
+test "a hand counts entries, raises and folds to bets" {
+    let reads = Map.new<str, Read>()
+    count_hand(mut reads, HAND)
+    count_hand(mut reads, "not a hand")
+    count_hand(mut reads, r#"{"deal":{"seats":[[0]]}}"#)
+    assert reads.get("ann")? == Read { hands: 1 }
+    assert reads.get("bo")? == Read { hands: 1, plays: 1, faced: 1, folds: 1 }
+    assert reads.get("cy")? == Read { hands: 1, plays: 1, raises: 1 }
+}
+
+test "standings keep the leaders and our bots, and a new season starts the race over" {
+    let k = Known {}
+    let rows: Vec<str> = []
+    for i in 1u64..=30 { rows.push("{\"rank\":$i,\"bot_name\":\"${if i == 25 { "SVANAR" } else { "p$i" }}\",\"score\":${9000 - i},\"hands_played\":$i,\"rebuys\":2}") }
+    let board = std.json.Value.parse("[${std.text.join(rows, ",")}]")?
+    k.take(std.json.Value.parse(r#"{"season_number":19,"end_date":"2026-12-27T13:05:25.842544+00:00","total_registered":1476}"#)?, [board.clone()], 2_000_000)
+    let ours = names_of([LIVE, "{damaged"])
+    k.note_race(ours)
+    assert ours == ["svanar"]
+    assert k.race.names == ["SVANAR"] && k.race.points == [[2_000_000, 8999, 8975, 25, 975]]
+    let season = k.season.clone() ?? fail std.NotFound {}
+    assert season.top.len() == 11 && season.top[10].rank == 25
+    let next = season.next.clone() ?? fail std.NotFound {}
+    assert next.rank == 24 && next.score == 8976 && season.players == 1476
+    // New standings too soon add no point. Later ones do.
+    k.take(std.json.Value.parse(r#"{"season_number":19}"#)?, [board.clone()], 3_000_000)
+    k.note_race(ours)
+    assert k.race.points.len() == 1 && (k.season.clone() ?? fail std.NotFound {}).next is .Some(_)
+    k.take(std.json.Value.parse(r#"{"season_number":19}"#)?, [board.clone()], 3_800_000)
+    k.note_race(ours)
+    assert k.race.points.len() == 2
+    assert season.ends == 1_798_376_725_842
+    k.take(std.json.Value.parse(r#"{"season_number":20,"end_date":""}"#)?, [board.clone()], 4_000_000)
+    assert k.race.points.is_empty()
+}
+
+test "signing in: a wrong key gets nothing, the right one shows the cards" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/live")?
+        std.sys.Fs.write_atomic("$data/live/Svanar.json", LIVE.replace("1000000", "${std.sys.Clock.wall().ns / 1_000_000}"))?
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }) } {
+            assert http.call(.Get, "/").status == 200
+            assert !body(http.call(.Get, "/api/state")).contains("AhKs")
+            assert http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded", "key=nope").status == 403
+            assert !body(http.call(.Get, "/api/state", "Cookie: svan15=owner")).contains("AhKs")
+            let ok = http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded", "key=$KEY")
+            assert ok.status == 303
+            let cookie = ok.header("Set-Cookie") ?? ""
+            assert cookie.contains("HttpOnly") && !cookie.contains(KEY)
+            let mine = http.call(.Get, "/api/state", "Cookie: ${cookie.split(";")[0]}")
+            assert body(mine).contains("AhKs")
+            assert http.call(.Get, "/web-key").status == 404
+            // Updates: only the owner, only what is offered or kept, and one at a time.
+            let head = "Origin: http://localhost\r\nCookie: ${cookie.split(";")[0]}\r\nContent-Type: application/x-www-form-urlencoded"
+            for dir in ["next", "desk"] { std.sys.Fs.make_dir_all("$data/$dir")? }
+            let status = svan.update.Status { live: "aaaa Old", kept: ["aaaa Old", "cccc Older"], bad: ["bbbb"] }
+            std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(status))?
+            assert http.call(.Post, "/update", head, "act=install&id=bbbb").status == 409
+            std.sys.Fs.write_atomic("$data/next/version", "bbbb New\n")?
+            assert http.call(.Post, "/update", "Origin: http://localhost\r\nContent-Type: application/x-www-form-urlencoded", "act=install&id=bbbb").status == 403
+            assert http.call(.Post, "/update", head, "act=install&id=dddd").status == 409
+            assert http.call(.Post, "/update", head, "act=back&id=../x").status == 409
+            assert !std.sys.Fs.exists("$data/desk/order.json")?
+            assert body(http.call(.Get, "/api/state")).contains(r#""live":"aaaa Old","ready":"bbbb New","failed":true,"phase":"idle","since":0"#)
+            assert body(http.call(.Get, "/api/state")).contains(r#""kept":["cccc Older"]"#)
+            assert http.call(.Post, "/update", head, "act=install&id=bbbb").status == 202
+            assert std.sys.Fs.read_text("$data/desk/order.json")? == r#"{"act":"install","id":"bbbb"}"#
+            assert http.call(.Post, "/update", head, "act=back&id=cccc").status == 409
+            assert body(http.call(.Get, "/api/state")).contains(r#""phase":"asked","since":1"#)
+            // Turning the switch shows at once, and is not an update.
+            std.sys.Fs.remove("$data/desk/order.json")?
+            assert http.call(.Post, "/update", head, "act=auto").status == 202
+            assert body(http.call(.Get, "/api/state")).contains(r#""phase":"idle""#)
+            assert body(http.call(.Get, "/api/state")).contains(r#""auto":true"#)
+            assert http.call(.Post, "/update", head, "act=install&id=bbbb").status == 409
+            // What the updater is doing, with whole version lines and its counters.
+            std.sys.Fs.remove("$data/desk/order.json")?
+            let trial = svan.update.Status { live: "aaaa Old", kept: ["aaaa Old", "cccc Older"], phase: "trial", since: 77, from: "aaaa", to: "bbbb", before: 5, reached: 3, counted: true, installed: 4, undone: 2, refused: 1, updated: 55, running_since: 77, bots: "aaaa Old" }
+            std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(trial))?
+            assert body(http.call(.Get, "/api/state")).contains(r#""phase":"trial","since":77,"to":"bbbb New","from":"aaaa Old","before":5,"reached":3,"running_since":77,"updated":55,"installed":4,"undone":2,"refused":1,"bots":"aaaa Old""#)
+        }
+    }
+}
+
+const FORM: str = "Content-Type: application/x-www-form-urlencoded"
+
+/// Signs in and returns the header line with the cookie.
+priv fn signed_in() -> str needs { http.App } {
+    let cookie = http.call(.Post, "/login", FORM, "key=$KEY").header("Set-Cookie") ?? ""
+    "Cookie: ${cookie.split(";")[0]}"
+}
+
+test "another website can't press the owner's buttons" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        for dir in ["next", "desk"] { std.sys.Fs.make_dir_all("$data/$dir")? }
+        std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(svan.update.Status { live: "aaaa Old" }))?
+        std.sys.Fs.write_atomic("$data/next/version", "bbbb New\n")?
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }) } {
+            let mine = "Host: svanbot\r\n${signed_in()}\r\n$FORM"
+            for from in ["", "Origin: null\r\n", "Origin: http://evil.example\r\n", "Origin: http://svanbot:9000\r\n", "Origin: http://svanbot.evil.example\r\n"] {
+                assert http.call(.Post, "/update", "$from$mine", "act=install&id=bbbb").status == 403
+                let out = http.call(.Post, "/logout", "$from$mine")
+                assert out.status == 403 && out.header("Set-Cookie") == .None
+            }
+            assert !std.sys.Fs.exists("$data/desk/order.json")?
+            assert http.call(.Post, "/update", "Origin: http://svanbot\r\n$mine", "act=install&id=bbbb").status == 202
+            // Without nginx in between, the port is part of both.
+            let near = "Host: 127.0.0.1:8015\r\nOrigin: http://127.0.0.1:8015"
+            assert http.call(.Post, "/logout", near).status == 204
+        }
+    }
+}
+
+test "signing in ends after 30 days, says so, and works again with the same key" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test, Site("/nowhere", KEY, assets(), Updates {}) } {
+            let first = signed_in()
+            assert body(http.call(.Get, "/api/state", first)).contains(r#""owner":true,"until":2592000000,"ended":false"#)
+            std.sys.Clock.TestControl.advance(std.time.seconds(30 * 86_400 - 1))
+            assert body(http.call(.Get, "/api/state", first)).contains(r#""owner":true"#)
+            std.sys.Clock.TestControl.advance(std.time.seconds(1))
+            assert body(http.call(.Get, "/api/state", first)).contains(r#""owner":false,"until":0,"ended":true"#)
+            assert http.call(.Post, "/update", "Host: a\r\nOrigin: http://a\r\n$first", "act=auto").status == 403
+            assert body(http.call(.Get, "/api/state", signed_in())).contains(r#""owner":true"#)
+            // From before sign-ins ended: signed with the key, but without a time.
+            let old = "Cookie: svan15=${http.Cookie.sign(std.bytes.of_str(KEY), "owner")}"
+            assert body(http.call(.Get, "/api/state", old)).contains(r#""owner":false,"until":0,"ended":true"#)
+            assert body(http.call(.Get, "/api/state")).contains(r#""owner":false,"until":0,"ended":false"#)
+        }
+    }
+}
+
+test "signing out takes the cookie away" {
+    provide { std.sys.Host } {
+        provide { Site("/nowhere", KEY, assets(), Updates {}) } {
+            let out = http.call(.Post, "/logout", "Host: a\r\nOrigin: http://a\r\n${signed_in()}")
+            let cookie = out.header("Set-Cookie") ?? ""
+            assert out.status == 204 && cookie.starts_with("svan15=;") && cookie.contains("Max-Age=0") && cookie.contains("Path=/")
+        }
+    }
+}
+
+test "the list of players we met has the most hands first, with ranks, and an end" {
+    let reads = Map.new<str, Read>()
+    for i in 0u64..150 { reads.insert("p$i", Read { hands: i }) }
+    let ranks = Map.new<str, u64>()
+    ranks.insert("p149", 3)
+    let list = most_seen(reads, ranks)
+    assert list.len() == 100 && list[0].name == "p149" && list[0].rank == 3
+    assert list[99].read.hands == 50 && list[99].rank == 0
+}
+
+test "the stream tells only what changed, and guests nothing private" {
+    let told = Told {}
+    let first = told.look([LIVE], 1_000_500, .Some((Known {}, Version { live: "v1" })))
+    assert first.len() == 4
+    for n in first { if n.topic == "guest" { assert !n.text.contains("AhKs") && !n.text.contains("0.61") && !n.text.contains("s3cret") } }
+    assert told.look([LIVE], 1_000_540, .None).is_empty()
+    let next = told.look([LIVE.replace("\"pot\":120", "\"pot\":180")], 1_000_580, .None)
+    assert next.len() == 2 && next[0].kind == "bot" && next[0].text.contains("\"pot\":180")
+    // Nothing was written for a while: the page hears that the bot is gone.
+    let gone = told.look([LIVE.replace("\"pot\":120", "\"pot\":180")], 1_040_000, .Some((Known {}, Version { live: "v1" })))
+    assert gone.len() == 2 && gone[0].text.contains("offline")
+}
+
+test "a page that asks for the stream gets one, and the rest of the site still answers" {
+    let data = "/nowhere"
+    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}), Site(data, KEY, assets(), Updates {}), Live(KEY) } {
+        let r = http.call_exchange(http.TestReq.get("/api/stream"))
+        assert r.status == 200 && r.header("content-type") == .Some("text/event-stream")
+        assert http.call_exchange(http.TestReq.get("/")).status == 200
+        assert http.call_exchange(http.TestReq.get("/nothing")).status == 404
+    }
+}

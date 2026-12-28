@@ -1,0 +1,19 @@
+/// Made-up hands. Alfa is ours.
+namespace svan.sim.leaks
+
+const HAND: str = r#"{"deal":{"btn":0,"seats":[[0,"alfa",1000,0],[1,"bravo",990,10],[2,"charlie",980,20]]},"bb":20,"b":"","a":[[0,"f",0],[1,"f",0]],"cuts":[],"sd":{},"won":[2],"id":"h1","v":"v1"}"#
+
+test "our cards come from the decisions log, whatever the case of our name" {
+    let log = "{\"hand\":\"h1\",\"hole\":\"AsKd\",\"street\":0}\nnot json\n{\"hand\":\"h2\"}\n"
+    let known = holes(log)
+    assert known.len() == 1 && known.lookup("h1") == .Some("AsKd")
+    let data = "$HAND\n"
+    let cases = load(std.bytes.of_str(data).view_of(), "Alfa", 10, svan.engine.Book.new(), known)
+    assert cases.len() == 1 && cases[0].seat == 0
+    assert svan.poker.cards_text(cases[0].hole.view_of()) == "AsKd"
+}
+
+test "a hand whose cards nobody knows is left out" {
+    let data = "$HAND\n"
+    assert load(std.bytes.of_str(data).view_of(), "alfa", 10, svan.engine.Book.new(), Map.new<str, str>()).is_empty()
+}

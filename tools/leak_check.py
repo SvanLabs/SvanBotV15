@@ -1,0 +1,147 @@
+#!/usr/bin/env -S python3 -I
+"""Did any decision see what could only be known later? Exit 1 if one did.
+  tools/leak_check.py log HANDS DECISIONS                       the live logs, every decision against its hand
+  tools/leak_check.py tools PROGRAM HANDS DECISIONS MODELS [CUTS] [peek]   PROGRAM is svan.sim.future.main, built
+  tools/leak_check.py plant HANDS DECISIONS                     plants one leak of each kind; each must be found
+
+log: the board is what lay there on that street and no more, the price is what the actions before it made it, the
+time is before the hand's end and in order, the cards are ours alone, the move is one the options hold and the one
+that was played, and there is no field this file doesn't know: a new one has to be looked at first.
+tools: what our own programs know when they go over old hands (setups for the simulator, leaks, and the engine's
+own front door with its memory of players). A hand is changed from one decision on (later actions, cards, winners)
+and all hands after it as well; whatever comes before must read the same to the last digit."""
+import itertools, json, os, random, subprocess, sys, tempfile
+from collections import Counter, defaultdict
+
+OURS = {'svanbotv15', 'svanbotv14', 'sursvan', 'suragunnar', 'svanar', 'svanism'}
+KNOWN = {'at', 'v', 'hand', 'street', 'hole', 'board', 'call', 'players', 'ms', 'think'}
+THINK = {'move', 'win', 'samples', 'options'}
+rows = lambda p: [json.loads(l) for l in open(p)]
+pairs = lambda t: [t[i:i + 2] for i in range(0, len(t), 2)]
+
+def replay(h):
+    """Before each action: the street, who acts and what it costs him. The file has stacks after the blinds."""
+    stack = {s[0]: s[2] for s in h['deal']['seats']}; put = {s[0]: s[3] for s in h['deal']['seats']}
+    # The big blind is owed in full, also when who posted it had less.
+    street, high, out = 0, max(max(put.values()), h['bb']), []
+    for n, (seat, what, chips) in enumerate(h['a']):
+        for _ in range(h['cuts'].count(n)): street += 1; put = dict.fromkeys(put, 0); high = 0
+        out.append((street, seat, min(high - put[seat], stack[seat]), what))
+        if what != 'f': put[seat] += chips; stack[seat] -= chips; high = max(high, put[seat])
+    return out
+
+def faults(h, ds):
+    """What is wrong with the decisions of one hand, in words."""
+    seat = [s[0] for s in h['deal']['seats'] if s[1].lower() in OURS]
+    if len(seat) != 1: return ['more than one of us, or none']
+    turns = [(n, t) for n, t in enumerate(replay(h)) if t[1] == seat[0] and n not in h.get('forced', [])]
+    if len(ds) > len(turns): return [f'{len(ds)} decisions for {len(turns)} turns']
+    # A lost connection leaves turns nobody decided. Then any run of turns that fits will do.
+    tries = itertools.combinations(turns, len(ds)) if len(turns) < 16 else [turns[:len(ds)], turns[-len(ds):]]
+    return min((against(h, seat[0], ds, t) for t in tries), key=len)
+
+def against(h, seat, ds, turns):
+    bad, before = [], 0
+    for d, (n, (street, _, call, what)) in zip(ds, turns):
+        def wrong(x): bad.append(f'{x} at action {n}')
+        if d['at'] > h['t']: wrong('made after the hand was over')
+        if d['at'] < before: wrong('out of order')
+        before = d['at']
+        if 'safe' in d: continue
+        if set(d) - KNOWN or set(d['think']) - THINK: wrong(f'unknown field {sorted(set(d) - KNOWN | set(d["think"]) - THINK)}')
+        if d['street'] != street: wrong(f'thinks it is street {d["street"]}, it was {street}')
+        lay = h['b'][:[0, 6, 8, 10][street]]
+        if d['board'] != lay: wrong(f'saw the board {d["board"]}, there lay {lay}')
+        if d['call'] != call: wrong(f'saw a price of {d["call"]}, it was {call}')
+        if d['players'] != len(h['deal']['seats']): wrong('another number of players')
+        cards = pairs(d['hole'])
+        if len(cards) != 2 or len(set(cards) | set(pairs(h['b']))) != 2 + len(h['b']) // 2: wrong('holds more than two cards, or one of the board')
+        shown = h['sd'].get(str(seat))
+        if shown and set(pairs(shown)) != set(cards): wrong('cards that are not ours')
+        names = [o[0] for o in d['think']['options']]; move = d['think']['move']
+        if move not in names: wrong('a move that was no option')
+        if any(len(o) != 3 or o[0].split()[0] not in ('fold', 'check', 'call', 'raise') for o in d['think']['options']): wrong('an option of an unknown kind')
+        if {'f': 'fold', 'x': 'check', 'c': 'call', 'r': 'raise'}[what] != move.split()[0]: wrong(f'chose {move}, but played {what}')
+    return bad
+
+def look(hands, decisions):
+    byid, of = {h['id']: h for h in hands if h.get('id')}, defaultdict(list)
+    for d in decisions: of[d['hand']].append(d)
+    found = {i: faults(byid[i], ds) for i, ds in of.items() if i in byid}
+    return {i: f for i, f in found.items() if f}, sum(len(of[i]) for i in found), len(decisions)
+
+def log(hands, decisions):
+    bad, seen, total = look(rows(hands), rows(decisions))
+    kinds = Counter(f.split(' at action')[0].split(' {')[0][:32] for v in bad.values() for f in v)
+    print(f'{seen} of {total} decisions have their hand in the log and were checked: {len(bad)} hands with a fault')
+    for k, n in kinds.most_common(): print(f'  {n} times: {k}')
+    for i, v in list(bad.items())[:8]: print(f'  {i}: {v[0]}')
+    return not bad and seen > 0
+
+def plant(hands, decisions):
+    """One fault of each kind in one decision of an otherwise good log."""
+    hands, decisions = rows(hands), rows(decisions); byid = {h['id']: h for h in hands if h.get('id')}
+    clean = set(byid) - set(look(hands, decisions)[0]); rng = random.Random(3); missed = []
+    def other(h): return next(c for s, c in h['sd'].items() if h['deal']['seats'][int(s)][1].lower() not in OURS)
+    def later(h, d):
+        r = replay(h); mine = [n for n, t in enumerate(r) if t[0] == d['street'] and t[2] == d['call']]
+        return max(t[2] for n, t in enumerate(r) if t[0] == d['street'] and n > min(mine))
+    plants = {
+        'the next street\'s card': lambda h, d: d.update(board=h['b'][:[6, 8, 10][d['street']]]) if d['street'] < 3 and len(h['b']) > [0, 6, 8][d['street']] else 1 / 0,
+        'another player\'s cards as a field': lambda h, d: d.update(theirs=other(h)),
+        'another player\'s cards in our hand': lambda h, d: d.update(hole=d['hole'] + other(h)),
+        'the winners': lambda h, d: d['think'].update(won=h['won']),
+        'a price made by a later raise': lambda h, d: d.update(call=later(h, d)) if later(h, d) != d['call'] else 1 / 0,
+        'thought after the end': lambda h, d: d.update(at=h['t'] + 1),
+    }
+    for name, do in plants.items():
+        order = [i for i, d in enumerate(decisions) if d['hand'] in clean and 'think' in d]; rng.shuffle(order); hit = tried = 0
+        for i in order:
+            d = json.loads(json.dumps(decisions[i])); h = byid[d['hand']]
+            try: do(h, d)
+            except (ZeroDivisionError, StopIteration, KeyError, IndexError, ValueError): continue
+            tried += 1; hit += bool(faults(h, [d if j == i else decisions[j] for j in range(max(0, i - 400), min(len(decisions), i + 400)) if decisions[j]['hand'] == d['hand']]))
+            if tried == 50: break
+        print(f'  planted {name}: found {hit} of {tried}')
+        if not tried or hit < tried: missed.append(name)
+    return not missed
+
+def changed(h, n):
+    """The hand as it was up to and with action `n`, and another one from there on."""
+    h = json.loads(json.dumps(h)); street = sum(c <= n for c in h['cuts'])
+    h['a'] = h['a'][:n + 1]; h['cuts'] = [c for c in h['cuts'] if c <= n]; h['b'] = h['b'][:[0, 6, 8, 10][street]]; h['sd'] = {}
+    seats = [s[0] for s in h['deal']['seats']]; h['won'] = [next(s for s in seats if s not in h['won'])] if set(seats) - set(h['won']) else h['won']
+    return h
+
+def tools(program, hands, decisions, models, cuts, peek):
+    lines, wise = rows(hands), {d['hand'] for d in rows(decisions) if 'think' in d}; rng = random.Random(11); ok = True
+    for h in lines: h.pop('v', None)
+    known = [i for i, h in enumerate(lines) if h.get('id') in wise and len(h['b']) >= 6 and sum(s[1].lower() in OURS for s in h['deal']['seats']) == 1]
+    for _ in range(cuts):
+        while True:
+            c = rng.choice(known); h = lines[c]; me = next(s for s in h['deal']['seats'] if s[1].lower() in OURS)
+            turns = [n for n, t in enumerate(replay(h)) if t[1] == me[0] and n not in h.get('forced', [])]
+            if len(turns) > 1 and turns[-1] < len(h['a']) - 1 and turns[0] < turns[-1]: break
+        n = rng.choice(turns[:-1]); end = min(len(lines), c + 15); out = []
+        for later in (lines[c:end], [changed(h, n)] + [changed(x, 0) for x in lines[c + 1:end]]):
+            with tempfile.NamedTemporaryFile('w', suffix='.jsonl') as f:
+                f.writelines(json.dumps(x, separators=(',', ':')) + '\n' for x in lines[:c] + later); f.flush()
+                got = subprocess.run([program, f.name, decisions, me[1], models, str(end - c + 25)] + (['peek'] if peek else []), capture_output=True, text=True, check=True).stdout
+            out.append({tuple(l.split(' ', 3)[:3]): l for l in got.splitlines()})
+        then = lambda k: (int(k[1]), int(k[2])) <= (c, n)
+        a, b = ({k: v for k, v in o.items() if then(k)} for o in out)
+        off = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k)); after = sum(out[0].get(k) != out[1].get(k) for k in out[0].keys() | out[1].keys() if not then(k))
+        print(f'  hand {c} changed after action {n}: {dict(Counter(k[0] for k in a))} read before it, {len(off)} differ' + (f', first {" ".join(off[0])}' if off else '') + f'; {after} differ after it')
+        ok &= not off and bool(a) and after > 0      # A change nobody notices afterwards would prove nothing.
+    return ok
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ['log'] and len(a) == 3: ok = log(*a[1:])
+    elif a[:1] == ['plant'] and len(a) == 3: ok = plant(*a[1:])
+    elif a[:1] == ['tools'] and len(a) >= 5:
+        peek = a[-1] == 'peek'; a = a[:-1] if peek else a
+        ok = tools(os.path.abspath(a[1]), *a[2:5], int(a[5]) if len(a) > 5 else 6, peek)
+    else: sys.exit(__doc__)
+    print('PASS: nothing saw the future' if ok else 'FAIL'); sys.exit(not ok)
+if __name__ == '__main__': main()

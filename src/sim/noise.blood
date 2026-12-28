@@ -1,0 +1,46 @@
+/// How far the places the engine thinks with lie from the exact ones, and what the atlas saves:
+/// `blood run --release svan.sim.noise.main`.
+namespace svan.sim.noise
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let c = svan.engine.Combos.new()
+    let t0 = std.perf.now_ns()
+    let a = svan.engine.Atlas.new(c)
+    std.sys.Stdio.write_out("atlas worked out in ${(std.perf.now_ns() - t0) / 1000000} ms\n")?
+    let r = svan.poker.Rng.new(1)
+    let best: [f32; 1326] = [0.0f32; 1326]
+    let now: [f32; 1326] = [0.0f32; 1326]
+    let tried: [f32; 1326] = [0.0f32; 1326]
+    for cards in 3..6u64 { for runs in [8u64, 24, 48] {
+        let off: f64 = 0.0
+        let far: f64 = 0.0
+        let count: f64 = 0.0
+        let slow: u64 = 0
+        let fast: u64 = 0
+        for _ in 0..300u64 {
+            let board: u64 = 0
+            while board.popcount() < cards { board |= svan.poker.card_bit(r.below(52).to_u8()) }
+            let t1 = std.perf.now_ns()
+            c.promise(board, runs, mut r).shares(mut tried)
+            c.made(board).shares(mut now)
+            let t2 = std.perf.now_ns()
+            a.shares(board, true, mut best)
+            a.shares(board, false, mut now)
+            let t3 = std.perf.now_ns()
+            slow += t2 - t1
+            fast += t3 - t2
+            for h in 0..svan.engine.COMBOS {
+                if c.mask[h] & board != 0 { continue }
+                let d = std.f32.abs(best[h] - tried[h]).to_f64()
+                off += d
+                far += if d > 0.1 { 1.0 } else { 0.0 }
+                count += 1.0
+            }
+        }
+        std.sys.Stdio.write_out("$cards cards, $runs runs: off by ${off / count} on average, ${far / count} of hands by more than 0.1; ${slow / 300} ns against ${fast / 300} ns\n")?
+    } }
+}

@@ -1,0 +1,132 @@
+/// Checks what the owner typed, before anything connects. A mistake that only loses a comfort is
+/// noted and the default used; one that would leave no bot playing, or send a key somewhere it
+/// was not meant for, stops the program. No note ever repeats what was typed: it can be a key.
+namespace svan.client
+
+pub struct Keys {
+    pub bots: Vec<Bot>,
+    pub notes: Vec<str>,
+}
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.split(" ") {
+        for word in part.split("\t") {
+            if !word.is_empty() { out.push(word.clone()) }
+        }
+    }
+    out
+}
+
+/// A bot's name is part of its file names.
+priv fn fits_a_file(name: str) -> bool { !name.contains("/") && !name.contains("\\") && name != "." && name != ".." }
+
+/// Lines of `name key`; blank lines and lines starting with `#` are comments. A line that cannot
+/// be used is left out and noted, so one typo does not stop the other bots.
+pub fn parse_keys(text: str) -> Keys {
+    let bots: Vec<Bot> = []
+    let from: Vec<u64> = []
+    let notes: Vec<str> = []
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        let line = line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = words(line)
+        if parts.len() < 2 {
+            notes.push("keys file line $number has no key (write: name key): left out")
+            continue
+        }
+        let bot = Bot { name: parts[0].clone(), key: parts[parts.len() - 1].clone() }
+        if !fits_a_file(bot.name) {
+            notes.push("keys file line $number: a name cannot hold a slash: left out")
+            continue
+        }
+        if clash(bots, from, bot) is .Some(why) {
+            notes.push("keys file line $number $why: left out")
+            continue
+        }
+        if parts.len() > 2 { notes.push("keys file line $number has extra words: using the first as the name and the last as the key") }
+        bots.push(bot)
+        from.push(number)
+    }
+    Keys { bots, notes }
+}
+
+/// Two bots with one name would write the same files; two with one key take each other's seat.
+priv fn clash(bots: Vec<Bot>, from: Vec<u64>, new: Bot) -> Option<str> {
+    for i in 0u64..bots.len() {
+        if bots[i].name == new.name { return .Some("has the same name as line ${from[i]}") }
+        if bots[i].key == new.key { return .Some("has the same key as line ${from[i]}") }
+    }
+    .None
+}
+
+/// What the environment says, as typed. Empty means not set.
+pub struct Typed {
+    pub url: str = "",
+    pub api: str = "",
+    pub buy_in: str = "",
+    pub workers: str = "",
+    pub data_dir: str = "",
+    pub local: bool = false,
+    pub wire: bool = false,
+}
+
+pub struct Checked {
+    /// `None`: playing is impossible, and the notes say why.
+    pub cfg: Option<Settings>,
+    pub notes: Vec<str>,
+}
+
+priv fn buy_in(typed: str, mut notes: Vec<str>) -> i64 {
+    let fallback = Settings {}.buy_in
+    if typed.is_empty() { return fallback }
+    let chips = std.num.parse_i64(typed.trim()) ?? 0
+    if chips >= MIN_BUY_IN && chips <= 5000 { return chips }
+    notes.push("SVAN_BUY_IN must be a number from $MIN_BUY_IN to 5000: using $fallback")
+    fallback
+}
+
+priv fn workers(typed: str, mut notes: Vec<str>) -> u64 {
+    let fallback = Settings {}.workers
+    if typed.is_empty() { return fallback }
+    let cores = std.num.parse_i64(typed.trim()) ?? 0
+    if cores >= 1 && cores <= 64 { return cores.to_u64() }
+    notes.push("SVAN_WORKERS must be a number from 1 to 64: using $fallback")
+    fallback
+}
+
+/// Whether `url` is `scheme://host...` for one of the schemes.
+priv fn address(url: str, secure: str, plain: str, local: bool) -> bool {
+    if url.contains(" ") || url.contains("\t") { return false }
+    let start: u64 = if url.starts_with(secure) { secure.len() } else if local && url.starts_with(plain) { plain.len() } else { return false }
+    url.len() > start && !url[start..url.len()].starts_with("/")
+}
+
+priv fn or_default(typed: str, fallback: str) -> str { if typed.is_empty() { fallback.clone() } else { typed.clone() } }
+
+pub fn check_settings(t: Typed) -> Checked {
+    let d = Settings {}
+    let notes: Vec<str> = []
+    let chips = buy_in(t.buy_in, mut notes)
+    let cores = workers(t.workers, mut notes)
+    let url = or_default(t.url, d.url)
+    // Falling back to the real venue would take seats the owner meant to leave alone.
+    if !address(url, "wss://", "ws://", t.local) {
+        notes.push("SVAN_URL is not an address we can connect to (wss://..., or ws://... with SVAN_LOCAL)")
+        return Checked { cfg: .None, notes }
+    }
+    let api = or_default(t.api, d.api)
+    if !address(api, "https://", "http://", t.local) {
+        // With the real venue the real API is surely meant. A stand-in's key must not go there.
+        if url == d.url {
+            api = d.api.clone()
+            notes.push("SVAN_API is not a https:// address: using the venue's")
+        } else {
+            notes.push("SVAN_API is not a https:// address: balances cannot be looked up")
+        }
+    }
+    let data_dir = or_default(t.data_dir, d.data_dir)
+    Checked { cfg: .Some(Settings { url, api, buy_in: chips, data_dir, local: t.local, wire: t.wire, workers: cores }), notes }
+}

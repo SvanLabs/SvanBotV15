@@ -1,0 +1,35 @@
+namespace svan.engine
+
+test "Policy.new weight count" {
+    let p = Policy.new(1)
+    assert p.w.len() == POLICY_WEIGHTS
+}
+
+test "Policy save/load round trip" {
+    let p = Policy.new(7)
+    let s = Policy.save(p)
+    let .Some(q) = Policy.load(s) else { fail std.NotFound {} }
+    assert q.w.len() == POLICY_WEIGHTS
+}
+
+test "cell layout" {
+    assert cell(0, 0) == 0
+}
+
+test "choose sums to 1" {
+    let curve: [f32; 128] = [0.0f32; 128]
+    let t: [f32; 12] = [1.0f32, 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let c = choose(curve, t, true, true)
+    let s: f32 = 0.0
+    for v in c { s += v }
+    assert s > 0.99 && s < 1.01
+}
+
+test "a net with one bad weight is refused" {
+    let whole = Policy.save(Policy.new(7))
+    let first = whole.lines()[0]
+    for bad in ["nan", "inf", "-inf", "1e300", "x", ""] {
+        assert Policy.load("$bad${whole[first.len()..whole.len()]}").is_none()
+    }
+    assert Policy.load(whole).is_some()
+}

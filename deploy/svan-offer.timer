@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for a new SvanBot V15 on main
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target

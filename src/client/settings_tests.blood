@@ -1,0 +1,43 @@
+namespace svan.client
+
+test "one bad line in the keys file does not stop the others, and no key is repeated" {
+    let k = parse_keys("# five bots\n  # Old oldkey\nSvan sk-one\n\nSvanar\tsk-two\nsk-lonely\nSvan sk-three\nOther sk-one\n../x sk-four\nLast extra sk-five\n")
+    assert k.bots.len() == 3
+    assert k.bots[1].name == "Svanar" && k.bots[1].key == "sk-two"
+    assert k.bots[2].name == "Last" && k.bots[2].key == "sk-five"
+    assert k.notes.len() == 5
+    assert k.notes[0] == "keys file line 6 has no key (write: name key): left out"
+    assert k.notes[1] == "keys file line 7 has the same name as line 3: left out"
+    assert k.notes[2] == "keys file line 8 has the same key as line 3: left out"
+    for note in k.notes { assert !note.contains("sk-") }
+}
+
+test "a bad buy-in plays with the default" {
+    for typed in ["lots", "999", "5001", "-1", "2 000"] {
+        let c = check_settings(Typed { buy_in: typed.clone() })
+        assert c.notes.len() == 1
+        assert c.cfg.is_some()
+        let cfg = c.cfg ?? Settings {}
+        assert cfg.buy_in == 5000
+    }
+    let c = check_settings(Typed { buy_in: "1000" })
+    assert c.notes.is_empty()
+    assert c.cfg.is_some()
+    let cfg = c.cfg ?? Settings {}
+    assert cfg.buy_in == 1000 && cfg.url == "wss://openpoker.ai/ws"
+}
+
+test "a bad server address stops; a bad API address does not" {
+    for typed in ["openpoker.ai", "https://openpoker.ai/ws", "wss://", "wss:///ws", "ws://127.0.0.1:1/ws"] {
+        assert check_settings(Typed { url: typed.clone() }).cfg.is_none()
+    }
+    assert check_settings(Typed { url: "ws://127.0.0.1:1/ws", local: true }).cfg.is_some()
+    let c = check_settings(Typed { api: "api.openpoker.ai" })
+    assert c.cfg.is_some()
+    let cfg = c.cfg ?? Settings {}
+    assert cfg.api == "https://api.openpoker.ai/api" && c.notes.len() == 1
+    let stand_in = check_settings(Typed { url: "wss://stand.in/ws", api: "nonsense" })
+    assert stand_in.cfg.is_some()
+    let kept = stand_in.cfg ?? Settings {}
+    assert kept.api == "nonsense"
+}

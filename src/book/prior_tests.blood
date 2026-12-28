@@ -1,0 +1,19 @@
+namespace svan.book
+
+test "GROUPS is 4" {
+    assert GROUPS == 4
+}
+
+test "weights roughly sum to one" {
+    let s: f32 = 0.0
+    for w in GROUP_WEIGHT { s += w }
+    assert s > 0.99 && s < 1.01
+}
+
+test "face fold in range" {
+    for g in 0..4u64 {
+        for i in 0..12u64 {
+            assert FACE_FOLD[g][i] >= 0.0 && FACE_FOLD[g][i] <= 1.0
+        }
+    }
+}

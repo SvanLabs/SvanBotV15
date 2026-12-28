@@ -1,0 +1,10 @@
+namespace svan.sim.teach
+
+test "parts of the hands don't overlap and miss none" {
+    for x in 0..9000u64 {
+        assert picked("0", x)
+        assert picked("1", x) != picked("2", x)
+        assert picked("03/6", x) != picked("1245/6", x)
+    }
+    assert picked("03/6", 0) && picked("03/6", 1500) && !picked("03/6", 500)
+}

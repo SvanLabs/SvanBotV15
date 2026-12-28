@@ -1,0 +1,321 @@
+/// How the engine plays before the flop, all 169 starting hands in set spots, asked through the
+/// front door as live:
+/// `blood run --release svan.sim.preflop.main -- models/players.book [from to]`.
+/// Everything here is the engine's own estimate against its own model of the others.
+/// Arguments after the book pick a range of spots, so a long run can be split.
+namespace svan.sim.preflop
+
+/// Ranks from high to low, the order of the grid's rows and columns.
+const RANKS: str = "AKQJT98765432"
+const SEATS: u64 = 6
+const BIG: i64 = 20
+
+/// Positions by seat, with the button at seat 0.
+const BTN: u64 = 0
+const SB: u64 = 1
+const BB: u64 = 2
+const UTG: u64 = 3
+const HJ: u64 = 4
+const CO: u64 = 5
+
+/// What happened before our turn: nothing, or one player limping or raising to 60.
+@derive(Copy, Eq)
+enum Before {
+    Nothing
+    Limp(u64)
+    Raise(u64)
+}
+
+@derive(Copy)
+struct Ask {
+    hero: u64
+    before: Before
+    /// Stack in big blinds, the same for everyone.
+    deep: i64
+}
+
+/// What the engine said about one hand.
+@derive(Copy)
+struct Answer {
+    /// F fold, C check, limp or call, R raise, A all-in, ? not thought through.
+    did: u64
+    to: i64
+    gap: f32
+    error: f32
+}
+
+const FOLD: u64 = 0
+const CALL: u64 = 1
+const RAISE: u64 = 2
+const SHOVE: u64 = 3
+const LOST: u64 = 4
+
+/// The spots, most wanted first, so a run cut short still has them.
+fn spots() -> Vec<(str, Ask)> {
+    let out: Vec<(str, Ask)> = []
+    let first = [("button", BTN), ("under the gun", UTG), ("cutoff", CO), ("small blind", SB), ("hijack", HJ)]
+    out.push(("button first in, 100 bb", Ask { hero: BTN, before: .Nothing, deep: 100 }))
+    out.push(("big blind after the small blind limps, 100 bb", Ask { hero: BB, before: .Limp(SB), deep: 100 }))
+    out.push(("under the gun first in, 100 bb", Ask { hero: UTG, before: .Nothing, deep: 100 }))
+    out.push(("big blind facing a button raise to 60, 100 bb", Ask { hero: BB, before: .Raise(BTN), deep: 100 }))
+    out.push(("button facing a cutoff raise to 60, 100 bb", Ask { hero: BTN, before: .Raise(CO), deep: 100 }))
+    out.push(("button facing a cutoff limp, 100 bb", Ask { hero: BTN, before: .Limp(CO), deep: 100 }))
+    out.push(("cutoff first in, 100 bb", Ask { hero: CO, before: .Nothing, deep: 100 }))
+    out.push(("small blind first in, 100 bb", Ask { hero: SB, before: .Nothing, deep: 100 }))
+    out.push(("hijack first in, 100 bb", Ask { hero: HJ, before: .Nothing, deep: 100 }))
+    for p in first { out.push(("${p.0} first in, 250 bb", Ask { hero: p.1, before: .Nothing, deep: 250 })) }
+    out
+}
+
+/// Seats that act from under the gun round to the big blind.
+fn order(i: u64) -> u64 { (UTG + i) % SEATS }
+
+/// Everyone before us folds, but for the one who limped or raised.
+fn acts(ask: Ask) -> Vec<svan.api.Act> {
+    let out: Vec<svan.api.Act> = []
+    for i in 0..SEATS {
+        let seat = order(i)
+        if seat == ask.hero { break }
+        let post: i64 = if seat == SB { BIG / 2 } else { 0 }
+        let (kind, added): (svan.api.Kind, i64) = match ask.before {
+            .Limp(who) => if who == seat { (.Call, BIG - post) } else { (.Fold, 0) }
+            .Raise(who) => if who == seat { (.Raise, 3 * BIG - post) } else { (.Fold, 0) }
+            .Nothing => (.Fold, 0)
+        }
+        out.push(svan.api.Act { seat: seat.to_u8(), street: 0, kind, added })
+    }
+    out
+}
+
+/// The spot as the client would hand it over. `name` sets which players the engine remembers.
+fn spot(ask: Ask, name: str, hole: [u8; 2]) -> svan.api.Spot {
+    let stack = ask.deep * BIG
+    let players: Vec<svan.api.Player> = []
+    for seat in 0..SEATS {
+        let post: i64 = if seat == SB { BIG / 2 } else if seat == BB { BIG } else { 0 }
+        players.push(svan.api.Player { seat: seat.to_u8(), name: "$name$seat", stack, post })
+    }
+    let own: i64 = if ask.hero == SB { BIG / 2 } else if ask.hero == BB { BIG } else { 0 }
+    let high: i64 = if ask.before is .Raise(_) { 3 * BIG } else { BIG }
+    svan.api.Spot {
+        hero: ask.hero.to_u8(), button: BTN.to_u8(), big_blind: BIG, players,
+        hole: [hole[0], hole[1]], board: [], acts: acts(ask), call: high - own,
+        min_raise_to: if high > BIG { 2 * high - BIG } else { 2 * BIG }, max_raise_to: stack,
+    }
+}
+
+/// Cell `i` of the grid as two cards: suited above the diagonal, offsuit below, pairs on it.
+fn cards(i: u64) -> [u8; 2] {
+    let row = i / 13
+    let col = i % 13
+    let high = (12 - std.num.min(row, col)).to_u8()
+    let low = (12 - std.num.max(row, col)).to_u8()
+    [high * 4 + 3, low * 4 + (if col > row { 3u8 } else { 2u8 })]
+}
+
+fn hand_name(i: u64) -> str {
+    let row = i / 13
+    let col = i % 13
+    let a = std.num.min(row, col)
+    let b = std.num.max(row, col)
+    let tail: str = if row == col { "" } else if col > row { "s" } else { "o" }
+    "${RANKS[a..a + 1]}${RANKS[b..b + 1]}$tail"
+}
+
+/// How many of the 1326 deals a cell stands for.
+fn deals(i: u64) -> u64 {
+    if i / 13 == i % 13 { 6 } else if i % 13 > i / 13 { 4 } else { 12 }
+}
+
+/// The lead of the chosen option over the best of the others, and its error. The two errors are
+/// added as if independent; the options meet the same cards, so the real error is smaller.
+fn margin(options: [svan.engine.Weighed]) -> (f32, f32) {
+    let top: u64 = 0
+    for i in 0..options.len() { if options[i].chosen { top = i } }
+    let next: u64 = if top == 0 { 1 } else { 0 }
+    for i in 0..options.len() { if i != top && options[i].chips > options[next].chips { next = i } }
+    if next >= options.len() { return (0.0, 0.0) }
+    let a = options[top]
+    let b = options[next]
+    (a.chips - b.chips, std.f32.sqrt(a.error * a.error + b.error * b.error))
+}
+
+fn answer(mut e: svan.engine.Engine, s: svan.api.Spot) -> Answer {
+    let top = s.max_raise_to
+    let move_ = e.decide(s)
+    let options = e.options()
+    if options.is_empty() { return Answer { did: LOST, to: 0, gap: 0.0, error: 0.0 } }
+    let (gap, error) = margin(options.view_of())
+    let (did, to): (u64, i64) = match move_ {
+        .Fold => (FOLD, 0)
+        .Check => (CALL, 0)
+        .Call => (CALL, 0)
+        .RaiseTo(to) => (if to >= top { SHOVE } else { RAISE }, to)
+    }
+    Answer { did, to, gap, error }
+}
+
+/// An engine that stops after one round (1,200 imagined hands). A live bot goes on for up to
+/// 1.5 s while unsure, but that depends on the clock, so runs would differ and take ten times
+/// as long.
+fn engine(book: str) -> svan.engine.Engine {
+    let e = svan.engine.Engine.new()
+    e.load(book)
+    e.patience_ms = 0
+    e
+}
+
+/// Every thirteenth cell from `first`, asked of one engine in a fixed order.
+fn column(ask: Ask, book: str, name: str, first: u64) -> Vec<Answer> {
+    let e = engine(book)
+    let out: Vec<Answer> = []
+    for row in 0..13u64 {
+        let i = row * 13 + first
+        out.push(answer(mut e, spot(ask, name, cards(i))))
+    }
+    out
+}
+
+/// The 169 answers, row by row.
+fn grid(ask: Ask, book: str, name: str) -> Vec<Answer> needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = []
+    for c in 0..13u64 { jobs.push(c) }
+    let columns = std.tasks.par_map_dynamic(jobs, 1, { c => column(ask, book, name, c) })
+    let out: Vec<Answer> = []
+    for i in 0..169u64 { out.push(columns[i % 13][i / 13]) }
+    out
+}
+
+fn pad(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// Lower case marks a close call: the lead is within two errors.
+fn letter(a: Answer) -> str {
+    let close = a.gap < 2.0 * a.error
+    let i = a.did * 2 + (if close { 1 } else { 0 })
+    let all: str = "FfCcRrAa??"
+    all[i..i + 1].clone()
+}
+
+fn letters(g: [Answer]) -> str {
+    let out: str = "     A  K  Q  J  T  9  8  7  6  5  4  3  2   (suited above the diagonal)\n"
+    for row in 0..13u64 {
+        out.push("  ${RANKS[row..row + 1]}")
+        for col in 0..13u64 { out.push("  ${letter(g[row * 13 + col])}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Each option's share of all deals, with one decimal.
+fn totals(g: [Answer]) -> str {
+    let sum: [u64; 5] = [0u64; 5]
+    let close: u64 = 0
+    let raised: i64 = 0
+    for i in 0..169u64 {
+        sum[g[i].did] += deals(i)
+        if g[i].gap < 2.0 * g[i].error { close += deals(i) }
+        if g[i].did == RAISE { raised += g[i].to * deals(i).to_i64() }
+    }
+    let size: i64 = if sum[RAISE] > 0 { raised / sum[RAISE].to_i64() } else { 0 }
+    "fold ${percent(sum[FOLD])}%, check/call ${percent(sum[CALL])}%, raise ${percent(sum[RAISE])}% (mean to $size), all-in ${percent(sum[SHOVE])}%, not thought through ${percent(sum[LOST])}%; close calls ${percent(close)}%\n"
+}
+
+fn percent(n: u64) -> str {
+    let tenths = (n * 1000 + 663) / 1326
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// Lead of the choice over the next best, in chips, with its error.
+fn gaps(g: [Answer]) -> str {
+    let out: str = ""
+    for i in 0..169u64 {
+        let cell = "${hand_name(i)} ${letter(g[i])} ${g[i].gap.to_i64()}±${(g[i].error + 0.5).to_i64()}"
+        out.push(pad(cell, 18))
+        if i % 13 == 12 { out.push("\n") }
+    }
+    out
+}
+
+/// Every option of a few telling hands: AA, AKo, 66, 72o.
+fn samples(ask: Ask, book: str, name: str) -> str {
+    let out: str = ""
+    let e = engine(book)
+    for i in [0u64, 13, 112, 163] {
+        out.push("  ${pad(hand_name(i), 4)}")
+        let _ = e.decide(spot(ask, name, cards(i)))
+        for o in e.options() {
+            out.push(" ${if o.chosen { ">" } else { "" }}${o.label} ${o.chips.to_i64()}±${(o.error + 0.5).to_i64()},")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The average of everyone seen for 200 hands or more, as a player in every seat.
+fn typical(text: str) -> str {
+    let sum = svan.engine.Stats.new()
+    let n: f32 = 0.0
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        let nums = parts[1].split(" ")
+        if nums.len() != 1 + svan.engine.HABITS * 2 { continue }
+        let hands = number(nums[0])
+        if hands < 200.0 { continue }
+        for h in 0..svan.engine.HABITS {
+            sum.hit[h] += number(nums[1 + h * 2])
+            sum.had[h] += number(nums[2 + h * 2])
+        }
+        sum.hands += hands
+        n += 1.0
+    }
+    seated(sum, std.f32.max(n, 1.0))
+}
+
+fn number(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
+
+/// A book where `typ0`..`typ5` are each the average player.
+fn seated(sum: svan.engine.Stats, n: f32) -> str {
+    let one = sum
+    for h in 0..svan.engine.HABITS {
+        one.hit[h] = sum.hit[h] / n
+        one.had[h] = sum.had[h] / n
+    }
+    one.hands = sum.hands / n
+    let book = svan.engine.Book.new()
+    for seat in 0..SEATS { book.put("typ$seat", one) }
+    book.save()
+}
+
+fn report(title: str, ask: Ask, book: str, name: str) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let g = grid(ask, book, name)
+    std.sys.Stdio.write_out("\n== $title, ${if name == "typ" { "typical players" } else { "unknown players" }}\n")?
+    std.sys.Stdio.write_out(totals(g.view_of()))?
+    std.sys.Stdio.write_out(letters(g.view_of()))?
+    std.sys.Stdio.write_out("options in chips (folding is 0):\n${samples(ask, book, name)}")?
+    std.sys.Stdio.write_out("lead over the next best option, chips ± error:\n${gaps(g.view_of())}")?
+    std.sys.Stdio.write_out("(${(std.perf.now_ns() - t0) / 1_000_000_000} s)\n")?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let book = typical(std.sys.Fs.read_text(args[0])?)
+    let all = spots()
+    let seen = svan.engine.Book.load(book).get("typ0")
+    std.sys.Stdio.write_out("typical player: enters ${seen.rate(svan.engine.ENTER)}, limps ${seen.rate(svan.engine.LIMP)}, opens ${seen.rate(svan.engine.OPEN)}, folds to a re-raise ${seen.rate(svan.engine.FOLD_TO_RERAISE)}, hands ${seen.hands.to_i64()}\n")?
+    let from = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    let to = if args.len() > 2 { std.num.parse_u64(args[2]) ?? all.len() } else { all.len() }
+    for i in from..std.num.min(to, all.len()) {
+        report(all[i].0, all[i].1, book, "typ")?
+        report(all[i].0, all[i].1, "svan book 1\n", "new")?
+    }
+}

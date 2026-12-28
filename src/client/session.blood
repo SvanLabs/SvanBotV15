@@ -1,0 +1,615 @@
+/// One bot identity at the venue: turns messages into table tracking and requests to the
+/// engine, and keeps the bot seated through closures, busts and season changes. No I/O: the
+/// runner feeds it messages and carries out what it returns.
+namespace svan.client
+
+pub enum Out {
+    Send(str),
+    /// Ask the engine, then give the answer to `Session.answer`.
+    Think(svan.api.Spot),
+    /// A finished hand, for the opponent model and the hand log.
+    Done(svan.api.Record),
+    /// Look up our season chips and give them to `Session.balance`.
+    Balance,
+    /// Drop the connection and start over.
+    Reconnect,
+    Note(str),
+    /// A turn played without thinking: the hand, and why. For the decision log.
+    Unthought(str, str),
+}
+
+/// A turn we have been asked to act on.
+pub struct Turn {
+    pub hand_id: str,
+    pub token: str,
+    pub offer: Offer,
+}
+
+pub struct Session {
+    pub seat: Seat = Seat {},
+    pub table: Table = Table {},
+    pub turn: Option<Turn> = .None,
+    /// Hand and token of the last turn, to answer each only once.
+    answered: str = "",
+    /// The turn, as in `answered`, that waits for the venue to show us our cards again.
+    asked: str = "",
+    /// A resync for our held seat is on its way. Until it is here, news of the table waits in
+    /// `held`: the answer repeats it, together with what we missed before it.
+    catching_up: bool = false,
+    held: Vec<std.json.Value> = [],
+    /// The hand we were in when the program last stopped, and our cards in it.
+    past_hand: str = "",
+    past_hole: Vec<u8> = [],
+    /// We already fell back after a rejection of this turn.
+    retried: bool = false,
+    pub auto_rebuy: bool = false,
+    /// The buy-in we want, and the one we ask for now.
+    want: i64,
+    pub buy_in: i64,
+    /// Makes our action ids unique across restarts.
+    id_prefix: str,
+    sent: u64 = 0,
+    pub auth_failed: bool = false,
+    /// The venue only takes this bot with Pro.
+    pub needs_pro: bool = false,
+    /// Our name as the venue has it. Empty until connected.
+    pub called: str = "",
+    /// Names of our connected bots, in lower case.
+    pub ours: Vec<str> = [],
+    /// Finished hands and chips won since the program started.
+    pub hands: u64 = 0,
+    pub net: i64 = 0,
+    /// Season chips we do not have at a table: the venue's word, kept up as we sit down and leave.
+    pub bank: Option<i64> = .None,
+    /// Our stack at the table is not part of `bank`.
+    staked: bool = false,
+    /// The table we asked to leave. What still comes from it is no news of ours.
+    left: str = "",
+    /// Finished hands and chips won at this table.
+    pub here_hands: u64 = 0,
+    pub here_net: i64 = 0,
+    /// Why we are not at a table, in the venue's words. Empty when all is well.
+    pub trouble: str = "",
+    /// The last hand's outcome, for the website. Empty while a hand runs.
+    result: str = "",
+    /// How the engine saw its last decision of this hand, as JSON. Empty: nothing to show.
+    think: str = "",
+    /// The last finished hands, newest first.
+    recent: Vec<Recent> = [],
+    /// Our cards in the running hand, kept past its close for `recent`.
+    hole: Vec<u8> = [],
+}
+
+const AUTO_REBUY: str = r#"{"type":"set_auto_rebuy","enabled":true}"#
+/// The venue's smallest buy-in.
+const MIN_BUY_IN: i64 = 1000
+/// Below this a bigger stack is worth the hands missed on the way to it.
+const SHORT: i64 = 2500
+/// Wait before queueing again after meeting one of our own bots.
+const SHARED_MS: u64 = 30_000
+
+pub fn Session.new(buy_in: i64, id_prefix: str) -> Session {
+    let amount = std.num.clamp(buy_in, MIN_BUY_IN, 5000)
+    Session { want: amount, buy_in: amount, id_prefix: id_prefix.clone() }
+}
+
+priv fn Session.requests(s: Session, asks: Vec<Ask>) -> Vec<Out> {
+    let out: Vec<Out> = []
+    for a in asks {
+        match a {
+            .Join => out.push(Out.Send("{\"type\":\"join_lobby\",\"buy_in\":${s.buy_in}}")),
+            .Leave => out.push(Out.Send("{\"type\":\"leave_table\"}")),
+            .Resync { table, seq } => {
+                let body = std.json.object()
+                body.push("type", std.json.Value.Str { value: "resync_request" })
+                body.push("table_id", std.json.Value.Str { value: table.clone() })
+                body.push("last_table_seq", std.json.Value.from_i64(seq))
+                out.push(Out.Send(body.finish().encode()))
+            },
+        }
+    }
+    out
+}
+
+/// A new socket is open and authenticated or about to be.
+pub fn Session.connected(mut s: Session, now: u64) -> Vec<Out> {
+    s.turn = .None
+    s.answered = ""
+    if s.table.hand is .Some(h0) {
+        let h = h0.clone()
+        h.broken = true
+        s.table.hand = .Some(h)
+    }
+    // A season can end while we are away: have auto-rebuy confirmed again.
+    s.auto_rebuy = false
+    let out: Vec<Out> = [Out.Send(AUTO_REBUY.clone())]
+    out.append_move(s.requests(s.seat.connected(now)))
+    s.left = ""
+    s.held = []
+    s.catching_up = s.seat.state == SeatState.Seated
+    out
+}
+
+/// Reads the hand and our cards back from the last `view` before a restart. The venue shows a player
+/// their cards again only when it is their turn, and asking for them on our turn did not bring them.
+pub fn Session.recall(mut s: Session, view: str) {
+    let v = try { std.json.Value.parse(view)? } catch { std.json.Bad { .. } => return }
+    let hole = svan.poker.parse_cards(str_of(v, "hole")) ?? []
+    if hole.len() != 2 || hole[0] == hole[1] { return }
+    s.past_hand = str_of(v, "hand")
+    s.past_hole = hole
+}
+
+/// Gives the running hand the cards we remember, if it is still that hand.
+priv fn Session.recollect(mut s: Session) {
+    let .Some(h0) = s.table.hand else { return }
+    if s.past_hand.is_empty() || h0.id != s.past_hand || h0.hole.len() == 2 { return }
+    let h = h0.clone()
+    h.hole = s.past_hole.clone()
+    s.table.hand = .Some(h)
+}
+
+pub fn Session.wake(mut s: Session, now: u64) -> Vec<Out> {
+    // No answer to the resync, but the table is alive: go on with what we have.
+    if s.catching_up && now >= s.seat.due && !s.held.is_empty() { return s.release(0, now) }
+    let left = s.seat.table.clone()
+    let asks = s.seat.wake(now)
+    let lost = asks.len() == 1 && (asks[0] is .Leave)
+    if lost {
+        s.left = left
+        s.lost_table()
+    }
+    let out = s.requests(asks)
+    if lost { out.push(Out.Note("table went quiet: leaving it")) }
+    out
+}
+
+/// Handles what was held back, leaving out table events up to number `seq`, already replayed.
+priv fn Session.release(mut s: Session, seq: i64, now: u64) -> Vec<Out> {
+    s.catching_up = false
+    let held = std.mem.take(mut s.held)
+    let out: Vec<Out> = []
+    for m in held {
+        // Turns are private, so never replayed; one that is answered already is skipped later.
+        if str_of(m, "type") != "your_turn" && (int_of(m, "table_seq") ?? 0) <= seq { continue }
+        out.append_move(s.message(m, now))
+    }
+    out
+}
+
+priv fn Session.lost_table(mut s: Session) {
+    if s.bank is .Some(chips) {
+        if s.staked { s.bank = .Some(chips + (s.table.hero_stack() ?? 0)) }
+    }
+    s.staked = false
+    s.here_hands = 0
+    s.here_net = 0
+    s.catching_up = false
+    s.held = []
+    s.turn = .None
+    s.table.clear()
+    s.buy_in = s.want
+}
+
+/// The venue's count of our season chips, off the table and at one.
+pub fn Session.counted(mut s: Session, balance: i64, at_table: i64) {
+    s.bank = .Some(balance)
+    s.staked = at_table > 0
+}
+
+/// We took a seat: its chips came out of the bank.
+priv fn Session.stake(mut s: Session) {
+    if s.staked { return }
+    let .Some(stack) = s.table.hero_stack() else { return }
+    if s.bank is .Some(chips) { s.bank = .Some(std.num.max(chips - stack, 0)) }
+    s.staked = true
+}
+
+/// All our season chips, as at the start of the running hand.
+pub fn Session.score(s: Session) -> Option<i64> {
+    let .Some(chips) = s.bank else { return .None }
+    .Some(if s.staked { chips + (s.table.hero_stack() ?? 0) } else { chips })
+}
+
+/// Season chips off the table, after a refused buy-in or a bust.
+pub fn Session.balance(mut s: Session, chips: i64, now: u64) -> Vec<Out> {
+    s.counted(chips, 0)
+    if chips >= MIN_BUY_IN {
+        s.buy_in = std.num.min(s.want, chips)
+        s.seat.unseat(now, 0)
+        return s.requests(s.seat.wake(now))
+    }
+    s.seat.unseat(now, 60_000)
+    [Out.Send("{\"type\":\"rebuy\",\"amount\":0}"), Out.Note("out of chips: rebuying")]
+}
+
+pub fn Session.handle(mut s: Session, text: str, now: u64) -> Vec<Out> {
+    let m = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return [] }
+    s.message(m, now)
+}
+
+/// Messages that change the hand we follow.
+priv fn of_a_hand(kind: str) -> bool {
+    kind == "hand_start" || kind == "player_action" || kind == "community_cards" || kind == "hand_result"
+        || kind == "hole_cards" || kind == "your_turn" || kind == "table_state"
+}
+
+priv fn Session.message(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
+    let kind = str_of(m, "type")
+    let table_id = str_of(m, "table_id")
+    if s.catching_up && of_a_hand(kind) {
+        s.seat.seen(table_id, 0, now)
+        s.held.push(m.clone())
+        return []
+    }
+    // Our leave and the next hand can cross: that hand is over for us, but a turn gets its answer.
+    let gone = !table_id.is_empty() && table_id == s.left
+    if gone && of_a_hand(kind) && kind != "your_turn" { return [] }
+    let known = s.seat.seq
+    s.seat.seen(table_id, int_of(m, "table_seq") ?? 0, now)
+    if kind == "resync_response" { return s.resynced(m, known, now) }
+    if s.stale(kind, str_of(m, "hand_id")) { return [] }
+    if (kind == "hand_start" || kind == "player_action" || kind == "your_turn" || kind == "community_cards") && !table_id.is_empty() && !gone {
+        // Seated without a table_joined, as after a cold start.
+        if s.seat.table.is_empty() { s.seat.joined(table_id, now) }
+        s.seat.played(now)
+    }
+    if kind == "hand_start" || kind == "player_action" || kind == "hole_cards" || kind == "community_cards" || kind == "hand_result" {
+        s.table_event(kind, m)
+    } else if kind == "your_turn" {
+        return s.your_turn(m, now)
+    } else if kind == "table_state" {
+        s.table.state(m, str_of(m, "hand_id"))
+    }
+    let out = if kind == "hand_result" { s.hand_result(m) } else { s.lobby_event(kind, m, now) }
+    if kind == "hand_result" || kind == "table_joined" || kind == "player_joined" { out.append_move(s.make_room(now)) }
+    if kind == "hand_result" { out.append_move(s.reload(now)) }
+    out
+}
+
+/// Two of our bots never play each other: between hands, the one whose name sorts later leaves.
+priv fn Session.make_room(mut s: Session, now: u64) -> Vec<Out> {
+    if s.table.hand.is_some() { return [] }
+    let other = s.senior()
+    if other.is_empty() { return [] }
+    s.left = s.seat.table.clone()
+    s.lost_table()
+    let out = s.requests(s.seat.closed(now))
+    // Not straight back: the lobby would likely pick the same table.
+    s.seat.due = now + SHARED_MS
+    out.push(Out.Note("$other plays here: leaving the table"))
+    out
+}
+
+/// Why it pays to leave after this hand and sit down with more chips, or nothing. In the simulator
+/// (4,000 tables a stack) we win 48 chips a hand with 1,000, 62 with 1,500, 89 with 2,000, 106 with
+/// 2,500, 121 with 5,000 and 138 with 15,000: a short stack is expensive, a big one no danger.
+priv fn Session.too_short(s: Session) -> str {
+    let .Some(bank) = s.bank else { return "" }
+    let .Some(stack) = s.table.hero_stack() else { return "" }
+    // Broke at the table is the venue's business: it sends `busted`.
+    if !s.staked || stack <= 0 { return "" }
+    // Under the smallest buy-in the venue gives 1,500 chips, at no cost to the score.
+    if stack + bank < MIN_BUY_IN { return "nearly broke: leaving for a rebuy" }
+    if stack < SHORT && std.num.min(stack + bank, s.want) >= stack * 2 { return "short stack: coming back with more" }
+    ""
+}
+
+/// Leaves a table where our stack is too short, between hands.
+priv fn Session.reload(mut s: Session, now: u64) -> Vec<Out> {
+    if s.table.hand.is_some() || s.seat.state != SeatState.Seated { return [] }
+    let why = s.too_short()
+    if why.is_empty() { return [] }
+    s.left = s.seat.table.clone()
+    s.lost_table()
+    if s.bank is .Some(chips) { s.buy_in = std.num.clamp(chips, MIN_BUY_IN, s.want) }
+    let out = s.requests(s.seat.closed(now))
+    out.push(Out.Note(why))
+    out
+}
+
+/// One of our bots at this table that stays when we meet, or nothing.
+priv fn Session.senior(s: Session) -> str {
+    let me = s.called.lower()
+    for o in s.table.roster {
+        let name = o.name.lower()
+        if name < me && s.ours.contains(name) { return name }
+    }
+    ""
+}
+
+/// Whether a message is about an older hand than the one we follow.
+priv fn Session.stale(s: Session, kind: str, hand_id: str) -> bool {
+    let current: str = if s.table.hand is .Some(h) { h.id.clone() } else { "" }
+    if kind == "hand_start" {
+        // A hand we only adopted from a table_state has no start yet: the start is still news.
+        let started = if s.table.hand is .Some(h) { h.from_start } else { false }
+        return hand_id.is_empty() || hand_id == s.table.done || (hand_id == current && started)
+    }
+    if kind == "player_action" || kind == "hole_cards" || kind == "community_cards" || kind == "hand_result" {
+        return hand_id.is_empty() || (!current.is_empty() && hand_id != current) || hand_id == s.table.done
+    }
+    // A turn gets its answer even in a hand that was called over: one too many is refused, one too few folds.
+    if kind == "your_turn" { return hand_id.is_empty() }
+    false
+}
+
+priv fn Session.table_event(mut s: Session, kind: str, m: std.json.Value) {
+    if kind == "hand_start" {
+        s.turn = .None
+        s.result = ""
+        s.think = ""
+        s.hole = []
+        s.table.hand_start(m)
+    } else if kind == "player_action" {
+        s.table.player_action(m)
+    } else if kind == "hole_cards" {
+        s.table.hole_cards(m)
+        s.hole = cards_of(m, "cards")
+    } else if kind == "community_cards" {
+        s.table.community_cards(m)
+    }
+}
+
+priv fn Session.hand_result(mut s: Session, m: std.json.Value) -> Vec<Out> {
+    s.turn = .None
+    let .Some(record) = s.table.hand_result(m) else { return [] }
+    let net = s.won(m, record)
+    s.hands += 1
+    s.net += net
+    s.here_hands += 1
+    s.here_net += net
+    s.result = result_json(net, record)
+    s.remember(net, m, record)
+    [Out.Done(record)]
+}
+
+/// Chips we won or lost in a finished hand; 0 when we were not in it.
+priv fn Session.won(s: Session, m: std.json.Value, record: svan.api.Record) -> i64 {
+    let .Some(hero) = s.table.hero else { return 0 }
+    let .Some(finals) = m.get_view("final_stacks") else { return 0 }
+    let .Some(end) = chips_of(finals, "$hero") else { return 0 }
+    for p in record.players {
+        if p.seat == hero { return end - p.stack }
+    }
+    0
+}
+
+priv fn Session.lobby_event(mut s: Session, kind: str, m: std.json.Value, now: u64) -> Vec<Out> {
+    if kind == "connected" {
+        s.called = str_of(m, "name")
+        return [Out.Note("connected as ${s.called}")]
+    }
+    if kind == "lobby_joined" {
+        s.seat.queued(now)
+        if s.auto_rebuy { return [] }
+        return [Out.Send(AUTO_REBUY.clone())]
+    }
+    if kind == "auto_rebuy_set" {
+        s.auto_rebuy = flag_of(m, "enabled", false)
+    } else if kind == "table_joined" {
+        s.lost_table()
+        s.left = ""
+        s.trouble = ""
+        s.table.joined(m)
+        s.stake()
+        s.seat.joined(str_of(m, "table_id"), now)
+        return [Out.Note("seated at ${str_of(m, "table_id")}")]
+    } else if kind == "player_joined" {
+        s.table.player_joined(m)
+    } else if kind == "player_left" {
+        return s.player_left(m, now)
+    } else if kind == "table_closed" {
+        s.lost_table()
+        let out = s.requests(s.seat.closed(now))
+        out.push(Out.Note("table closed"))
+        return out
+    } else if kind == "busted" {
+        s.lost_table()
+        s.seat.unseat(now, 30_000)
+        return [Out.Balance, Out.Note("busted")]
+    } else if kind == "auto_rebuy_scheduled" {
+        // rebuy_confirmed may not follow, so the seat timer joins on its own.
+        let wait = std.num.clamp(int_of(m, "cooldown_seconds") ?? 300, 0, 900)
+        s.lost_table()
+        s.seat.unseat(now, wait.to_u64() * 1000 + 5_000)
+        return [Out.Note("rebuy in $wait s")]
+    } else if kind == "rebuy_confirmed" {
+        // Asking for more than we have is refused, and costs a lookup and another join.
+        s.buy_in = std.num.clamp(int_of(m, "chip_balance") ?? s.want, MIN_BUY_IN, s.want)
+        if s.seat.state != SeatState.Seated { s.seat.unseat(now, 1_000) }
+        return [Out.Note("rebuy confirmed")]
+    } else if kind == "season_ended" {
+        s.auto_rebuy = false
+        // Last season's chips say nothing about this one.
+        s.lost_table()
+        s.bank = .None
+        s.seat.unseat(now, 30_000)
+        return [Out.Note("season ended: joining the next one")]
+    } else if kind == "action_rejected" {
+        return s.rejected(str_of(m, "code"), m, now)
+    } else if kind == "error" {
+        return s.error(str_of(m, "code"), m, now)
+    }
+    []
+}
+
+priv fn Session.player_left(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
+    let .Some(seat) = seat_of(m, "seat") else { return [] }
+    if s.table.hero != .Some(seat) {
+        s.table.player_left(seat)
+        return []
+    }
+    // The venue also gives up our seat by itself after a long disconnect.
+    s.lost_table()
+    s.seat.unseat(now, 1_500)
+    [Out.Note("left the table")]
+}
+
+/// Our view after a dropped connection or a quiet table. `known` is the newest event we had.
+priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64) -> Vec<Out> {
+    let events = list_of(m, "replayed_events")
+    // A replay that ends in a closed table means the seat is already gone.
+    if !events.is_empty() && str_of(events[events.len() - 1], "type") == "table_closed" {
+        s.lost_table()
+        let out = s.requests(s.seat.closed(now))
+        out.push(Out.Note("table closed while away"))
+        return out
+    }
+    let .Some(snapshot0) = m.get_view("snapshot") else { return [] }
+    let snapshot = snapshot0.clone()
+    let table_id = str_of(m, "table_id")
+    if s.seat.table.is_empty() && !table_id.is_empty() { s.seat.joined(table_id, now) }
+    // An answer alone does not mean anybody plays here: without new hand events the seat timer
+    // runs on and we leave. A real hand moves at least every 45 seconds.
+    s.seat.answered(now)
+    // After a cold start we do not know our seat yet, and without it no hand can start.
+    if s.table.hero.is_none() && (snapshot.get_view("hero") is .Some(hero)) { s.table.hero = seat_of(hero, "seat") }
+    for e in events {
+        let kind = str_of(e, "type")
+        let replayable = kind == "hand_start" || kind == "player_action" || kind == "community_cards" || kind == "hand_result"
+        if !replayable || s.stale(kind, str_of(e, "hand_id")) { continue }
+        let seq = int_of(e, "table_seq") ?? 0
+        if seq > 0 && seq <= known { continue }
+        s.seat.played(now)
+        s.table_event(kind, e)
+        // A hand that ended while we were away: keep the roster, learn nothing.
+        if kind == "hand_result" { let _ = s.table.hand_result(e) }
+    }
+    let hand_id = str_of(snapshot, "hand_id")
+    let id = if hand_id.is_empty() { str_of(m, "hand_id") } else { hand_id }
+    s.table.state(snapshot, id)
+    s.recollect()
+    if s.hole.is_empty() { if s.table.hand is .Some(h) { s.hole = h.hole.clone() } }
+    let newest = int_of(m, "to_table_seq") ?? 0
+    if s.seat.table == table_id { s.seat.seq = std.num.max(s.seat.seq, newest) }
+    let out = s.resumed_turn(snapshot, id)
+    if s.catching_up { out.append_move(s.release(newest, now)) }
+    out
+}
+
+/// The venue does not repeat `your_turn`: a waiting turn is answered from the snapshot.
+priv fn Session.resumed_turn(mut s: Session, snapshot: std.json.Value, hand_id: str) -> Vec<Out> {
+    let .Some(hero) = snapshot.get_view("hero") else { return [] }
+    if seat_of(snapshot, "actor_seat") != s.table.hero || s.table.hero.is_none() { return [] }
+    let token = str_of(hero, "turn_token")
+    let actions = list_of(hero, "valid_actions")
+    if token.is_empty() || actions.is_empty() || hand_id.is_empty() { return [] }
+    s.take_turn(hand_id, token, Offer.read(actions))
+}
+
+priv fn Session.your_turn(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
+    let hand_id = str_of(m, "hand_id")
+    let token = str_of(m, "turn_token")
+    if token.is_empty() { return [] }
+    s.table.your_turn(m)
+    s.recollect()
+    let key = "$hand_id|$token"
+    if s.table.lacks_cards(hand_id) && !s.seat.table.is_empty() && key != s.answered && key != s.asked {
+        s.asked = key
+        return s.ask_for_cards(m, now)
+    }
+    s.take_turn(hand_id, token, Offer.read(list_of(m, "valid_actions")))
+}
+
+/// We came back in the middle of this hand, and the venue shows a player their cards again only
+/// when it is their turn. The turn waits in `held`: without an answer it is played safe.
+priv fn Session.ask_for_cards(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
+    s.catching_up = true
+    s.held.push(m.clone())
+    let out = s.requests(s.seat.ask(now))
+    out.push(Out.Note("our turn, but we don't know our cards: asking for them"))
+    out
+}
+
+priv fn Session.take_turn(mut s: Session, hand_id: str, token: str, offer: Offer) -> Vec<Out> {
+    let key = "$hand_id|$token"
+    if key == s.answered { return [] }
+    s.answered = key
+    s.retried = false
+    // Every turn gets an answer: without the whole picture, check or fold.
+    let known = if s.table.hand is .Some(h) { h.id == hand_id } else { false }
+    let spot: Option<svan.api.Spot> = if known { s.table.spot(offer) } else { .None }
+    s.turn = .Some(Turn { hand_id: hand_id.clone(), token: token.clone(), offer: offer.clone() })
+    if move spot is .Some(ready) { return [Out.Think(move ready)] }
+    let why: str = if known { s.table.unclear(offer) } else { "hand not seen" }
+    let out = s.answer(.Fold)
+    out.push(Out.Note("hand $hand_id not known well enough, $why: playing safe"))
+    out.push(Out.Unthought(hand_id.clone(), why))
+    out
+}
+
+/// The engine's move for the turn that is waiting.
+pub fn Session.answer(mut s: Session, move_: svan.api.Move) -> Vec<Out> {
+    let .Some(turn) = s.turn else { return [] }
+    let wire = turn.offer.wire(move_)
+    s.sent += 1
+    let body = std.json.object()
+    body.push("type", std.json.Value.Str { value: "action" })
+    body.push("hand_id", std.json.Value.Str { value: turn.hand_id.clone() })
+    body.push("action", std.json.Value.Str { value: wire.action.clone() })
+    body.push("client_action_id", std.json.Value.Str { value: "${s.id_prefix}-${s.sent}" })
+    body.push("turn_token", std.json.Value.Str { value: turn.token.clone() })
+    if wire.amount is .Some(amount) { body.push("amount", std.json.Value.from_i64(amount)) }
+    [Out.Send(body.finish().encode())]
+}
+
+priv fn Session.rejected(mut s: Session, code: str, m: std.json.Value, now: u64) -> Vec<Out> {
+    let note = Out.Note("action rejected: $code")
+    if code == "not_at_table" || code == "table_not_found" {
+        s.lost_table()
+        let out = s.requests(s.seat.refused(code, str_of(m, "table_id"), now))
+        out.push(note)
+        return out
+    }
+    // Resending on a turn that is over only feeds the venue's flood protection.
+    let over = code == "no_hand_in_progress" || code == "not_your_turn" || code.starts_with("stale_") || code == "invalid_turn_token"
+    if over || s.retried {
+        s.turn = .None
+        return [note]
+    }
+    s.retried = true
+    let out = s.answer(.Fold)
+    out.push(note)
+    out
+}
+
+priv fn Session.error(mut s: Session, code: str, m: std.json.Value, now: u64) -> Vec<Out> {
+    let note = Out.Note("venue error $code: ${str_of(m, "message")}")
+    // Refusals that belong to leaving or resyncing are part of normal play.
+    if code != "not_at_table" && code != "already_in_lobby" && code != "already_seated" && code != "table_not_found" {
+        s.trouble = "$code: ${str_of(m, "message")}"
+    }
+    if code == "portfolio_pro_required" {
+        s.needs_pro = true
+        return [note, Out.Reconnect]
+    }
+    if code == "auth_failed" {
+        s.auth_failed = true
+        return [note, Out.Reconnect]
+    }
+    if code == "insufficient_funds" || code == "insufficient_season_chips" || code == "season_buy_in_failed" {
+        // The error does not say how much there is: look it up, with the seat timer as backstop.
+        s.seat.unseat(now, 60_000)
+        return [Out.Balance, note]
+    }
+    if code == "flood_kick" {
+        s.lost_table()
+        s.seat.unseat(now, 30_000)
+        return [note]
+    }
+    if code == "rebuy_on_cooldown" || code == "cannot_rebuy" {
+        s.seat.unseat(now, 60_000)
+        return [note]
+    }
+    if code == "not_at_table" || code == "table_not_found" { s.lost_table() }
+    let table_id = str_of(m, "table_id")
+    let out = s.requests(s.seat.refused(code, table_id, now))
+    // A cold start in a seat we still hold: the resync just sent brings the running hand.
+    if code == "already_seated" {
+        s.left = ""
+        s.catching_up = !s.seat.table.is_empty()
+    }
+    out.push(note)
+    out
+}

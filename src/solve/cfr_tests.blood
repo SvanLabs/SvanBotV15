@@ -1,0 +1,45 @@
+namespace svan.solve
+
+/// Kuhn poker: each player is dealt one of J, Q, K. Each antes 1; the first player may bet 1,
+/// and then the second may call or fold. If the first checks, the second may bet, and the first
+/// may call or fold. The first player's value at equilibrium is -1/18.
+fn kuhn() -> Game {
+    let hands: Vec<Hand> = []
+    let weight: Vec<f64> = []
+    let rank: Vec<u32> = []
+    for c in 0..3 {
+        hands.push(Hand { a: c.to_u8(), b: NONE })
+        weight.push(1.0)
+        rank.push(c.to_u32() + 1)
+    }
+    let hands_b: Vec<Hand> = []
+    let weight_b: Vec<f64> = []
+    let rank_b: Vec<u32> = []
+    for c in 0..3 {
+        hands_b.push(Hand { a: c.to_u8(), b: NONE })
+        weight_b.push(1.0)
+        rank_b.push(c.to_u32() + 1)
+    }
+    let b = builder(1.0, 3, 3)
+    let sp = Spot { stack: 1.0, sizes: [0.5], raises: [], max_raises: 0 }
+    let root = build(mut b, sp, [0.0, 0.0], 0, 0)
+    finish(move b, root, side(hands, weight, rank), side(hands_b, weight_b, rank_b))
+}
+
+test "Kuhn poker: CFR+ reaches the known value and is unexploitable" {
+    let g = kuhn()
+    let run = solve(g, 3000)
+    let v = value(g, mut run)
+    assert v < -0.0550 && v > -0.0561
+    let e = exploitability(g, mut run)
+    assert e < 0.001
+}
+
+test "Kuhn poker: exploitability falls as the solve runs longer" {
+    let g = kuhn()
+    let short = solve(g, 10)
+    let e_short = exploitability(g, mut short)
+    let long = solve(g, 1000)
+    let e_long = exploitability(g, mut long)
+    assert e_long < e_short
+}

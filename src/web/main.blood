@@ -1,0 +1,86 @@
+/// Serves the website. Environment: `SVAN_DATA` (default `data`), `SVAN_PAGE` (the page's
+/// folder), `SVAN_WEB_PORT` (default 8015), `SVAN_WEB_OPEN` (set: listen on every address)
+/// `SVAN_NEXT` and `SVAN_DESK` (folders for updates over the web, see `update.blood`)
+/// and `SVAN_API` to point at a stand-in venue.
+namespace svan.web
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+        // For the updater: the page is whole. Reads its files, opens no port.
+        if std.os.args().contains("--check") {
+            return try { let _ = Assets.load(setting("SVAN_PAGE", "page"))?; 0 } catch { _ => 1 }
+        }
+        try { run()?; 0 } catch {
+            std.sys.IoError { path, kind, .. } => {
+                std.sys.Stdio.eprintln("website: $kind $path")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("website: could not start")
+                1
+            },
+        }
+    }
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+priv fn run()
+    needs { http.Ticker, http.WorkerLane, http.PipeLane, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed }
+{
+    let defaults = Setup {}
+    let cfg = Setup {
+        data: setting("SVAN_DATA", defaults.data),
+        page: setting("SVAN_PAGE", defaults.page),
+        api: setting("SVAN_API", defaults.api),
+        port: (std.num.parse_u64(setting("SVAN_WEB_PORT", "")) ?? 8015).to_u16(),
+        open: std.sys.Env.var("SVAN_WEB_OPEN") is .Some(_),
+    }
+    std.sys.Fs.make_dir_all("${cfg.data}/web")?
+    let up = Updates { next: setting("SVAN_NEXT", ""), desk: setting("SVAN_DESK", "") }
+    let files = Assets.load(cfg.page)?
+    let key = owner_key(cfg.data)?
+    let options = http.ServeOptions { addr: if cfg.open { http.ANY_ADDR } else { http.LOOPBACK } }
+    std.sys.Stdio.eprintln("website on port ${cfg.port}, owner's key in ${cfg.data}/web-key")
+    provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+        scope {
+            let keeper = fork { keep(cfg.clone()) }
+            let news = fork { pulse(cfg.data.clone(), up) }
+            let served = provide { Site(cfg.data.clone(), key, files, up), Live(key) } {
+                try serve(cfg.port, options)
+            }
+            std.tasks.Task.cancel(move news)
+            std.tasks.Task.cancel(move keeper)
+            served?
+        }
+    }
+}
+
+/// `Site.routes` has no two alike, so only the port can fail.
+priv fn serve(port: u16, options: http.ServeOptions)
+    needs { http.Exchange, http.SseHub, http.Ticker, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    try { http.serve_exchange(port, options)? } catch {
+        std.sys.IoError { kind, path, .. } => fail std.sys.io(kind, path),
+        _ => fail std.sys.io(std.sys.IoKind.Invalid, "routes"),
+    }
+}
+
+/// The owner's key, made on the first start and readable only by this user.
+pub fn owner_key(data: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = "$data/web-key"
+    // Only a missing or empty key is replaced. One we fail to read stops the site instead: a new
+    // key would sign the owner out everywhere.
+    let old = if std.sys.Fs.exists(path)? { try { std.sys.Fs.read_text(path)?.trim().clone() } catch { _ => fail std.sys.io(std.sys.IoKind.Invalid, path) } } else { "" }
+    if old.len() >= 16 { return old }
+    let hex = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(32)? { hex.push_hex(b.to_u64(), 2, .Lower) }
+    let key = hex.to_str() ?? ""
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$key\n")?
+    key
+}

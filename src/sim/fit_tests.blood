@@ -1,0 +1,21 @@
+namespace svan.sim.fit
+
+fn choice(street: u64, facing: bool, raises: u64, did: u64) -> svan.sim.people.Choice {
+    svan.sim.people.Choice { street, facing, raises, led: false, did, fold: 0.25, raise: 0.5 }
+}
+
+test "each decision counts for the habits it shows" {
+    let first = told(choice(0, true, 0, 2))
+    assert first.len() == 2 && first[0].0 == 0 && first[0].1 == 1.0 && first[0].2 == 0.75 && first[1].0 == 1
+    assert told(choice(0, true, 1, 0))[1].0 == 3
+    assert told(choice(0, true, 3, 0)).is_empty()
+    assert told(choice(1, false, 0, 1))[0].0 == 7
+    assert told(choice(3, true, 1, 0))[0].0 == 12
+}
+
+test "a gap is seen minus said, and one player is one sample" {
+    let even = gap([Tally { n: 10.0, did: 5.0, said: 5.0 }, Tally { n: 10.0, did: 5.0, said: 5.0 }])
+    assert even.1 == 0.5 && even.2 == 0.5 && even.3 == 0.0
+    let apart = gap([Tally { n: 10.0, did: 10.0, said: 5.0 }, Tally { n: 10.0, did: 0.0, said: 5.0 }])
+    assert apart.1 == apart.2 && apart.3 > 0.5
+}

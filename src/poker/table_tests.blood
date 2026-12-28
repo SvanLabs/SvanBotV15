@@ -1,0 +1,151 @@
+namespace svan.poker
+
+priv fn six(stack: i32) -> Table {
+    let stacks: [i32; 6] = [stack; 6]
+    let posts: [i32; 6] = [0, 10, 20, 0, 0, 0]
+    Table.deal(stacks, posts, 0, 20)
+}
+
+test "the blinds get the last word preflop and act first after the flop" {
+    let t = six(2000)
+    assert t.actor == 3 && t.to_call() == 20 && t.min_to() == 40
+    t.call()
+    t.fold()
+    t.fold()
+    t.call()
+    assert t.actor == 1 && t.to_call() == 10
+    t.call()
+    assert t.actor == 2 && t.to_call() == 0 && t.can_raise()
+    t.call()
+    assert t.actor == t.n && t.pot == 80
+    t.next_street()
+    assert t.actor == 1 && t.to_call() == 0 && t.min_to() == 20
+}
+
+test "heads-up the button posts the small blind and acts first preflop" {
+    let stacks: [i32; 2] = [2000, 2000]
+    let posts: [i32; 2] = [10, 20]
+    let t = Table.deal(stacks, posts, 0, 20)
+    assert t.actor == 0
+    t.call()
+    t.call()
+    t.next_street()
+    assert t.actor == 1
+}
+
+test "a short all-in can be called but not raised again" {
+    let stacks: [i32; 3] = [2000, 2000, 130]
+    let posts: [i32; 3] = [0, 10, 20]
+    let t = Table.deal(stacks, posts, 0, 20)
+    t.raise_to(100)
+    t.call()
+    t.raise_to(9999)
+    assert t.high == 130 && t.actor == 0 && t.to_call() == 30 && !t.can_raise()
+    t.call()
+    assert t.actor == 1 && !t.can_raise()
+    t.call()
+    assert t.actor == t.n
+    t.next_street()
+    assert t.actor == 1 && t.can_raise()
+}
+
+test "side pots go to those who can win them" {
+    let stacks: [i32; 3] = [500, 1000, 100]
+    let posts: [i32; 3] = [0, 10, 20]
+    let t = Table.deal(stacks, posts, 0, 20)
+    t.raise_to(500)
+    t.raise_to(1000)
+    t.call()
+    assert t.actor == t.n
+    let value: [u32; 6] = [2, 1, 3, 0, 0, 0]
+    let got = t.payout(value)
+    // Main pot 300 to the short stack, side pot 800 to seat 0, 500 back to seat 1.
+    assert got[2] == 300 && got[0] == 800 && got[1] == 500
+}
+
+test "a short big blind still costs the others a full one" {
+    let stacks: [i32; 3] = [500, 500, 5]
+    let posts: [i32; 3] = [0, 10, 20]
+    let t = Table.deal(stacks, posts, 0, 20)
+    assert t.to_call() == 20
+}
+
+test "random hands keep every chip and always end" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..200u64 {
+        let n = 2 + r.below(5)
+        let stacks: [i32; 6] = [0i32; 6]
+        let posts: [i32; 6] = [0i32; 6]
+        let sum: i32 = 0
+        for i in 0..n {
+            stacks[i] = 1 + r.below(if r.below(2) == 0 { 200 } else { 5000 }).to_i32()
+            sum += stacks[i]
+        }
+        let button = r.below(n)
+        let sb = if n == 2 { button } else { (button + 1) % n }
+        posts[sb] = 10
+        posts[(sb + 1) % n] = 20
+        let t = Table.deal(stacks[0..n], posts[0..n], button, 20)
+        let steps: u64 = 0
+        loop {
+            while t.actor < t.n {
+                steps += 1
+                assert steps < 400
+                let pick = r.below(10)
+                let i = t.actor
+                assert t.can_act(i)
+                if pick < 2 && t.to_call() > 0 { t.fold() }
+                else if pick < 7 || !t.can_raise() { t.call() }
+                else {
+                    let room = (t.max_to() - t.min_to()).to_u64()
+                    t.raise_to(t.min_to() + r.below(room / 4 + 1).to_i32())
+                }
+            }
+            if t.won_early() || t.street == 3 { break }
+            t.next_street()
+        }
+        let value: [u32; 6] = [0u32; 6]
+        for i in 0..n { value[i] = 1 + r.below(4).to_u32() }
+        let got = t.payout(value)
+        let after: i32 = 0
+        for i in 0..n {
+            assert t.stack[i] >= 0
+            after += t.stack[i] + got[i]
+        }
+        assert after == sum
+    }
+}
+
+test "a raise of exactly the least size opens the betting again, one chip less does not" {
+    let stacks: [i32; 3] = [2000, 2000, 180]
+    let posts: [i32; 3] = [0, 10, 20]
+    let t = Table.deal(stacks, posts, 0, 20)
+    t.raise_to(100)
+    t.call()
+    // From 100 to 180 is the 80 of the raise before.
+    t.raise_to(180)
+    assert t.actor == 0 && t.can_raise() && t.min_to() == 260
+    stacks[2] = 179
+    let u = Table.deal(stacks, posts, 0, 20)
+    u.raise_to(100)
+    u.call()
+    u.raise_to(179)
+    assert u.actor == 0 && !u.can_raise()
+}
+
+test "limpers and raises before the flop are counted there, and only there" {
+    let t = six(2000)
+    t.call()
+    t.raise_to(80)
+    // This one calls a raise: no limper.
+    t.call()
+    assert t.limpers == 1 && t.pre_raises == 1
+    t.fold()
+    t.fold()
+    t.call()
+    t.next_street()
+    t.raise_to(100)
+    assert t.raises == 1 && t.pre_raises == 1
+    t.call()
+    assert t.limpers == 1
+}

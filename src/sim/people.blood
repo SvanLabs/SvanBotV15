@@ -1,0 +1,180 @@
+/// Gets to know everyone in the training hands, person by person in the order they were played,
+/// just as the live engine does after each hand (`src/engine/lean.blood`). Spread over all cores.
+namespace svan.sim.people
+
+/// What was known of a player just before one hand, and how well that hand was foreseen.
+pub struct Before {
+    /// Record number times 8, plus the player's number in it.
+    pub who: u64
+    pub lean: svan.engine.Lean
+    /// Log-likelihood of their actions by kind of spot, and the number of actions.
+    pub log: [f64; 4]
+    pub count: [f64; 4]
+    /// Answers to a raise or a bet.
+    pub answers: Vec<Answer>
+    pub choices: Vec<Choice> = []
+}
+
+/// What a player said to a raise before the flop or a bet after it, and what we expected.
+@derive(Copy)
+pub struct Answer {
+    pub street: u64
+    /// Chips to call in big blinds, and whether that is all they have.
+    pub call: f32
+    pub all_in: bool
+    /// Raises on this street so far. The net counts no further than four.
+    pub raises: u64
+    pub did: u64
+    pub fold: f32
+    pub raise: f32
+    /// Strength we expected after the act, and what they showed (-1 if not).
+    pub high: f32
+    pub shown: f32
+}
+
+/// One decision of any kind, and what we expected of it.
+@derive(Copy)
+pub struct Choice {
+    pub street: u64
+    /// Whether there was something to call, and the raises on this street so far, up to four.
+    pub facing: bool
+    pub raises: u64
+    /// After the flop: they were the last to raise before it.
+    pub led: bool
+    pub did: u64
+    pub fold: f32
+    pub raise: f32
+}
+
+pub struct People {
+    /// One entry per player and hand from record `from` on.
+    pub before: Vec<Before>
+    /// Everyone as known in the end.
+    pub after: Map<str, svan.engine.Lean>
+}
+
+struct Person {
+    name: str
+    /// Part and line number, oldest first.
+    lines: Vec<(u64, u64)>
+}
+
+fn sort_out(hands: [svan.api.Record], data: svan.sim.teach.Lessons) -> Vec<Person> {
+    let index: Map<str, u64> = Map.new<str, u64>()
+    let people: Vec<Person> = []
+    for d in 0..data.parts.len() {
+        for q in 0..data.parts[d].lines.len() {
+            let who = data.parts[d].lines[q].who
+            let name = hands[who / 8].players[who % 8].name
+            let found: Option<u64> = index.lookup(name)
+            if found is .Some(i) { people[i].lines.push((d, q)) } else {
+                index.insert(name.clone(), people.len())
+                people.push(Person { name: name.clone(), lines: [(d, q)] })
+            }
+        }
+    }
+    people
+}
+
+/// One player's hands from first to last. Without `learn` nothing is remembered.
+fn follow(b: svan.engine.Brain, data: svan.sim.teach.Lessons, one: Person, from: u64, learn: bool) -> (svan.engine.Lean, Vec<Before>) {
+    let lean = svan.engine.Lean.new()
+    let out: Vec<Before> = []
+    let place: Vec<f32> = []
+    for q in one.lines {
+        let p = data.parts[q.0]
+        let l = p.lines[q.1]
+        let kept = l.who / 8 >= from
+        if !kept && !learn { continue }
+        let n = std.num.min(l.to - l.from, svan.engine.LONGEST)
+        let deeds: Vec<svan.engine.Deed> = []
+        place.clear()
+        let last: u64 = 1u64 << 60
+        let rows: u64 = 0
+        for m in p.moves.view_of()[l.from..l.from + n] {
+            if m.row != last {
+                for h in 0..svan.engine.COMBOS { place.push(data.places.at(m.row, h).0) }
+                for h in 0..svan.engine.COMBOS { place.push(data.places.at(m.row, h).1) }
+                last = m.row
+                rows += 1
+            }
+            deeds.push(svan.engine.Deed { x: m.x, did: m.did, street: m.street, can_fold: m.can_fold, can_raise: m.can_raise, row: rows - 1 })
+        }
+        let said = svan.engine.Foreseen.new()
+        let before = lean
+        b.meet(mut lean, deeds, place, l.dead, if l.hand == 9999 { svan.engine.COMBOS } else { l.hand }, mut said)
+        if !learn { lean = before }
+        if !kept { continue }
+        let note = Before { who: l.who, lean: before, log: [0.0f64; 4], count: [0.0f64; 4], answers: [], choices: [] }
+        let led = false
+        for s in 0..n {
+            let spot = svan.engine.spot_kind(deeds[s].street, deeds[s].x[34] == 0.0, deeds[s].can_fold).0
+            note.log[spot] += std.f64.ln(std.f64.max(said.likely[s].to_f64(), 1.0e-9))
+            note.count[spot] += 1.0
+            // Whoever is raised again before the flop acts again, so a last act that raises was the last raise.
+            if deeds[s].street == 0 { led = deeds[s].did > 1 }
+            note.choices.push(Choice {
+                street: deeds[s].street, facing: deeds[s].can_fold, raises: (deeds[s].x[20] * 4.0 + 0.5).to_u64(),
+                led: led && deeds[s].street > 0, did: deeds[s].did, fold: said.fold[s], raise: said.raise[s],
+            })
+            if spot == 1 || spot == 3 {
+                let x = deeds[s].x
+                note.answers.push(Answer {
+                    street: deeds[s].street,
+                    call: std.f32.pow(2.0, x[7] / 0.12) - 1.0, all_in: x[11] > 0.0, raises: (x[20] * 4.0 + 0.5).to_u64(), did: deeds[s].did,
+                    fold: said.fold[s], raise: said.raise[s], high: said.high[s],
+                    shown: if l.hand == 9999 { -1.0 } else { place[deeds[s].row * svan.engine.COMBOS * 2 + l.hand] },
+                })
+            }
+        }
+        out.push(move note)
+    }
+    (lean, out)
+}
+
+/// Every player's actions, ready to be learned from.
+pub fn sort_hands(c: svan.engine.Combos, hands: [svan.api.Record], fade: f32 = svan.engine.FADE) -> svan.sim.teach.Lessons needs { std.tasks.Tasks } {
+    let book = svan.engine.Book.new()
+    book.fade = fade
+    let parts: Vec<Vec<svan.sim.teach.Job>> = []
+    for _ in 0..16u64 { parts.push([]) }
+    for x in 0..hands.len {
+        let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+        for i in 0..std.num.min(hands[x].players.len(), 6) { looks[i] = book.get(hands[x].players[i].name).look() }
+        parts[x * 16 / hands.len].push(svan.sim.teach.Job { record: x, looks })
+        book.learn(hands[x])
+    }
+    let places = svan.sim.places.Places.of(c, hands)
+    let read = std.tasks.par_map_dynamic(parts, 1, { p => svan.sim.teach.read(c, places, hands, p) })
+    svan.sim.teach.Lessons { parts: read, places }
+}
+
+/// Gets to know everyone, and notes what was known before each hand from record `from` on.
+pub fn meet(b: svan.engine.Brain, hands: [svan.api.Record], data: svan.sim.teach.Lessons, from: u64, learn: bool) -> People needs { std.tasks.Tasks } {
+    let people = sort_out(hands, data)
+    let jobs: Vec<u64> = []
+    for i in 0..people.len() { jobs.push(i) }
+    let got = std.tasks.par_map_dynamic(jobs, 1, { i => follow(b, data, people[i], from, learn) })
+    let out = People { before: [], after: Map.new<str, svan.engine.Lean>() }
+    for i in 0..got.len() {
+        out.after.insert(people[i].name.clone(), got[i].0)
+        for n in got[i].1 { out.before.push(Before { who: n.who, lean: n.lean, log: n.log, count: n.count, answers: n.answers.clone(), choices: n.choices.clone() }) }
+    }
+    out
+}
+
+/// Tells the engine what it could know of the people at each table by then. The stand-ins play
+/// as those people turned out to be over all hands, as far as the stand-ins' own net can tell.
+pub fn introduce(mut all: Vec<svan.sim.arena.Setup>, hands: [svan.api.Record], known: People, truth: Option<People>) {
+    let at: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..known.before.len() { at.insert(known.before[i].who, i) }
+    for s in 0..all.len() {
+        for i in 0..all[s].t.n {
+            let who = all[s].record * 8 + i
+            all[s].leans.push(if at.lookup(who) is .Some(k) { known.before[k].lean } else { svan.engine.Lean.new() })
+            if truth is .Some(t) {
+                all[s].truth.push(if t.after.lookup(hands[all[s].record].players[i].name) is .Some(l) { l } else { svan.engine.Lean.new() })
+            }
+        }
+    }
+}

@@ -1,0 +1,246 @@
+/// The slow part of the website, in a task of its own: asks the venue for the public
+/// standings (no key needed), notes how the season goes and counts how the others play.
+/// The result is one file, `<data>/web/known.json`, so a restart loses nothing.
+namespace svan.web
+
+const STANDINGS_S: i64 = 120
+const POINT_MS: i64 = 1_800_000
+/// A season of two weeks fits.
+const MAX_POINTS: u64 = 700
+/// What the venue gives everyone at the start of a season, and with each rebuy.
+const START: i64 = 5000
+const REBUY: i64 = 1500
+/// How many players we have met the page lists.
+const RIVALS: u64 = 100
+/// How many leaders the page lists above our own bots.
+const LEADERS: u64 = 10
+/// Read this much of a hand log at a time, so memory stays small.
+const CHUNK: u64 = 4 * 1024 * 1024
+
+pub struct Setup {
+    pub data: str = "data",
+    pub page: str = "src/web/page",
+    pub api: str = "https://api.openpoker.ai/api",
+    pub port: u16 = 8015,
+    /// Listen on every address, not only this machine's own.
+    pub open: bool = false,
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+pub fn load_known(data: str) -> Known needs { std.sys.Fs } {
+    try { std.json.decode<Known>(std.sys.Fs.read_text("$data/web/known.json")?)? } catch { _ => Known {} }
+}
+
+/// What we knew when the website stopped. The race of the season is nowhere else, so a file that makes no
+/// sense is kept beside the new one.
+fn start_from(data: str) -> Known needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "$data/web/known.json"
+    try { std.json.decode<Known>(std.sys.Fs.read_text(path)?)? } catch {
+        _ => {
+            if std.sys.Fs.exists(path) ?? true {
+                std.sys.Stdio.eprintln("known.json is damaged: kept as known.json.damaged")
+                std.sys.Fs.rename(path, "$path.damaged") ?? ()
+            }
+            Known {}
+        },
+    }
+}
+
+/// The client's files, in the order of their names.
+pub fn live_files(data: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries = try { std.sys.Fs.list("$data/live")? } catch { _ => return [] }
+    for e in entries {
+        if e.name.ends_with(".json") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let out: Vec<str> = []
+    for n in names {
+        out.push(try { std.sys.Fs.read_text("$data/live/$n")? } catch { _ => continue })
+    }
+    out
+}
+
+/// Runs until its task is cancelled.
+pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let known = start_from(cfg.data)
+    // Counted from the logs at every start; the file only bridges the time until then.
+    let reads = Map.new<str, Read>()
+    known.own = Map.new<str, Read>()
+    let seen = Map.new<str, u64>()
+    while !std.tasks.scope_cancelled() {
+        let ours = names_of(live_files(cfg.data))
+        if known.standings(cfg, wall_ms()) { known.note_race(ours) }
+            else { std.sys.Stdio.eprintln("could not read the season standings, trying again in $STANDINGS_S s") }
+        try { count_logs(cfg.data, ours, mut reads, mut known.own, mut seen)? } catch { e => std.sys.Stdio.eprintln("hand logs: $e") }
+        known.reads = reads.clone()
+        known.rivals = most_seen(reads, known.ranks)
+        let text = std.json.encode(known)
+        // Flushed, so a power cut leaves the old one or the new one.
+        try { std.sys.Fs.write("${cfg.data}/web/known.json", std.bytes.of_str(text))? } catch { e => std.sys.Stdio.eprintln("known.json: $e") }
+        for _ in 0..STANDINGS_S {
+            if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(1)) }
+        }
+    }
+}
+
+/// Our bots' names in lower case.
+pub fn names_of(files: Vec<str>) -> Vec<str> {
+    let ours: Vec<str> = []
+    for text in files {
+        let b = try { std.json.decode<Bot>(text)? } catch { _ => continue }
+        ours.push(std.text.lower(b.bot))
+    }
+    ours
+}
+
+/// Cuts fresh standings down to what the page shows, and adds a point to the race when one is due.
+pub fn Known.note_race(mut k: Known, ours: Vec<str>) {
+    let .Some(was) = k.season else { return }
+    let season = was.clone()
+    if above(season.top, ours) is .Some(r) { season.next = .Some(r) }
+    season.top = shortlist(season.top, ours)
+    k.season = .Some(season.clone())
+    let points = k.race.points.len()
+    let last: i64 = if points == 0 { 0 } else { k.race.points[points - 1][0] }
+    if season.top.is_empty() || season.at - last < POINT_MS { return }
+    let row: Vec<i64> = [season.at, season.top[0].score]
+    for r in season.top {
+        if ours.contains(std.text.lower(r.name)) && !k.race.names.contains(r.name) { k.race.names.push(r.name.clone()) }
+    }
+    if k.race.names.is_empty() { return }
+    for name in k.race.names { row.append_move(three(season.top, name)) }
+    k.race.points.push(row)
+    if points + 1 > MAX_POINTS { k.race.points = k.race.points.slice(points + 1 - MAX_POINTS, points + 1) }
+}
+
+priv fn three(top: Vec<Rank>, name: str) -> Vec<i64> {
+    for r in top { if r.name == name { return [r.score, r.hands.to_i64(), r.won] } }
+    [-1, -1, -1]
+}
+
+/// Whoever is right above the best of our bots that has played. Only the whole board can tell.
+priv fn above(all: Vec<Rank>, ours: Vec<str>) -> Option<Rank> {
+    for i in 0u64..all.len() {
+        if all[i].hands == 0 || !ours.contains(std.text.lower(all[i].name)) { continue }
+        return if i == 0 { .None } else { .Some(all[i - 1].clone()) }
+    }
+    .None
+}
+
+fn most_seen(reads: Map<str, Read>, ranks: Map<str, u64>) -> Vec<Rival> {
+    let all: Vec<Rival> = []
+    for (name, read) in reads.entries() { all.push(Rival { name: name.clone(), read, rank: ranks.lookup(name) ?? 0 }) }
+    all.sort_by { a, b => b.read.hands.cmp(a.read.hands) }
+    if all.len() > RIVALS { all.slice(0, RIVALS) } else { all }
+}
+
+/// The leaders and our own bots.
+priv fn shortlist(all: Vec<Rank>, ours: Vec<str>) -> Vec<Rank> {
+    let out: Vec<Rank> = []
+    for r in all {
+        if r.rank <= LEADERS || ours.contains(std.text.lower(r.name)) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// Rows of the leaderboard the venue gives at once, and how many times we ask.
+const PAGE: u64 = 1000
+const MAX_PAGES: u64 = 5
+
+/// Fetches the season and its leaderboard. False when the venue gave no usable answer.
+priv fn Known.standings(mut k: Known, cfg: Setup, now: i64) -> bool needs { http.Client } {
+    try {
+        let season = fetch("${cfg.api}/season/current")?
+        // The whole board: our bots can be anywhere on it.
+        let pages: Vec<std.json.Value> = []
+        for page in 0u64..MAX_PAGES {
+            let rows = fetch("${cfg.api}/season/leaderboard?limit=$PAGE&offset=${page * PAGE}")?
+            let full = rows.len() == PAGE
+            pages.push(rows)
+            if !full { break }
+        }
+        k.take(season, pages, now)
+        true
+    } catch { _ => false }
+}
+
+priv fn fetch(url: str) -> std.json.Value needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 20_000 })
+    std.json.Value.parse(http.Client.execute(req)?.filter_status_ok()?.text()?)?
+}
+
+/// Puts the venue's answers into `k`: the season, and the leaderboard in pages. A new season starts the race over.
+pub fn Known.take(mut k: Known, season: std.json.Value, pages: Vec<std.json.Value>, now: i64) {
+    let n = number(season, "season_number")
+    if n == 0 || pages.is_empty() || pages[0].len() == 0 { return }
+    if k.season is .Some(old) && old.n != n { k.race = Race {} }
+    let all: Vec<Rank> = []
+    k.ranks = Map.new<str, u64>()
+    for board in pages { k.add_page(board, mut all) }
+    k.season = .Some(Season {
+        n, at: now, top: all,
+        starts: date(season, "start_date"), ends: date(season, "end_date"),
+        players: number(season, "total_registered"),
+    })
+}
+
+priv fn Known.add_page(mut k: Known, board: std.json.Value, mut all: Vec<Rank>) {
+    for i in 0u64..board.len() {
+        let .Some(row) = board.at_view(i) else { break }
+        let name: str = if row.get_view("bot_name") is .Some(v) { v.as_str() ?? "" } else { "" }
+        let rank = number(row, "rank")
+        let rebuys = number(row, "rebuys")
+        let score: i64 = if row.get_view("score") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        if name.is_empty() || rank == 0 { continue }
+        k.ranks.insert(std.text.lower(name), rank)
+        all.push(Rank { rank, name, score, hands: number(row, "hands_played"), rebuys, won: score - START - REBUY * rebuys.to_i64() })
+    }
+}
+
+/// A count in the venue's answer, 0 when it is missing or odd.
+priv fn number(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+/// A date in the venue's answer in Unix milliseconds, 0 when it is missing or odd.
+priv fn date(v: std.json.Value, key: str) -> i64 {
+    try { std.time.parse_rfc3339(v.get(key)?.as_str() ?? "")?.ns / 1_000_000 } catch { _ => 0 }
+}
+
+/// Counts the hands added to our logs since `seen` (bytes per log).
+priv fn count_logs(data: str, ours: Vec<str>, mut reads: Map<str, Read>, mut own: Map<str, Read>, mut seen: Map<str, u64>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    for e in std.sys.Fs.list(data)? {
+        if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
+        let at = seen.lookup(e.name) ?? 0
+        let fd: std.os.Fd = std.sys.Fs.open("$data/${e.name}", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        loop {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Fs.read_at(fd, at, CHUNK, mut buf)? == 0 { break }
+            let used = count_lines(buf, mut reads)
+            if used == 0 { break }
+            at += used
+        }
+        seen.insert(e.name.clone(), at)
+    }
+    for name in ours {
+        if reads.remove(name) is .Some(r) { own.insert(name.clone(), (own.lookup(name) ?? Read {}).with(r)) }
+    }
+}
+
+/// Counts the whole lines in `buf` and says how many bytes they were.
+priv fn count_lines(buf: std.bytes.Bytes, mut reads: Map<str, Read>) -> u64 {
+    let from: u64 = 0
+    let b = buf.view_of()
+    for i in 0u64..b.len {
+        if b[i] != 10 { continue }
+        let line = std.text.from_utf8_slice(b[from..i]) ?? ""
+        if !line.is_empty() { count_hand(mut reads, line) }
+        from = i + 1
+    }
+    from
+}

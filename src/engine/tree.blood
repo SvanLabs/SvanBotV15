@@ -1,0 +1,108 @@
+/// The ways an imagined hand can go, remembered while one round of thinking lasts. What a player
+/// does with every hand depends on the public situation alone, and most imagined hands pass
+/// through the same few: before the flop nearly all of them. So a net runs once per situation.
+/// Nothing here changes an answer, only how fast it comes.
+namespace svan.engine
+
+/// Situations kept per round, about 3 MB. The likely ones come first by themselves; from the
+/// rest on a hand is played out without notes.
+const TREE_MOST: u64 = 4096
+const NOWHERE: u32 = 0xffff_ffff
+
+@derive(Copy)
+struct Fork {
+    g: Game
+    /// Where each action leads, `NOWHERE` while nobody went there.
+    next: [u32; 10]
+    /// The actor's curves in `Tree.curves`. `NOWHERE` when nobody acts any more.
+    curve: u32
+    /// Cards come: the first of a row in `Tree.deals`, one place per runout. Else `NOWHERE`.
+    deal: u32
+}
+
+struct Tree {
+    forks: Vec<Fork>
+    curves: Vec<[f32; 128]>
+    deals: Vec<u32>
+}
+
+fn Tree.new() -> Tree { Tree { forks: [], curves: [], deals: [] } }
+
+@inline
+fn Tree.full(t: Tree) -> bool { t.forks.len() >= TREE_MOST }
+
+/// Moves on over streets on which nobody can act: only the last cards matter then.
+fn run_out(mut g: Game) {
+    while g.t.actor == g.t.n && g.t.street < 3 && !g.t.won_early() {
+        let on = g
+        on.next_street()
+        if on.t.actor < on.t.n { return }
+        g = on
+    }
+}
+
+/// The actor's curves: our own net for us, the opponents' net with their habits for them.
+fn Scene.curve(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64) -> [f32; 128] {
+    let view = s.outs[out].views[g.t.street]
+    if g.t.actor != s.hero { return b.heard(s.voice, g, view, looks[g.t.actor], s.push) }
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    own.run(inputs(g, view, company(g.t, looks, s.hero)), mut h1, mut h2)
+}
+
+/// Notes a situation and says where.
+fn Tree.note(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], start: Game, out: u64) -> u32 {
+    let g = start
+    run_out(mut g)
+    let f = Fork { g, next: [NOWHERE; 10], curve: NOWHERE, deal: NOWHERE }
+    if g.t.actor < g.t.n && !g.t.won_early() {
+        f.curve = t.curves.len().to_u32()
+        t.curves.push(s.curve(b, own, looks, g, out))
+    } else if g.t.street < 3 && !g.t.won_early() {
+        f.deal = t.deals.len().to_u32()
+        for _ in 0..s.outs.len() { t.deals.push(NOWHERE) }
+    }
+    t.forks.push(f)
+    (t.forks.len() - 1).to_u32()
+}
+
+/// Our chips from here on once nobody acts any more. `made` is what everyone's cards make.
+fn Scene.settle(s: Scene, g: Game, made: [u32; 6]) -> f32 {
+    let value: [u32; 6] = [0u32; 6]
+    if !g.t.won_early() {
+        for j in 0..g.t.n { if g.t.live(j) { value[j] = made[j] } }
+    }
+    (g.t.stack[s.hero] + g.t.payout(value)[s.hero] - s.start.t.stack[s.hero]).to_f32()
+}
+
+/// Plays one imagined hand to the end from `at`. Same dice, same result as `Scene.finish`.
+fn Tree.play(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], from: u32, hands: [u64; 6], made: [u32; 6], out: u64, dice: svan.poker.Rng) -> f32 {
+    let rng = dice
+    let at = from.to_u64()
+    loop {
+        if t.forks[at].curve == NOWHERE {
+            if t.forks[at].deal == NOWHERE { return s.settle(t.forks[at].g, made) }
+            let row = t.forks[at].deal.to_u64() + out
+            if t.deals[row] == NOWHERE {
+                let g = t.forks[at].g
+                g.next_street()
+                if t.full() { return s.finish(b, looks, g, rng, hands, NOBODY, out) }
+                t.deals[row] = t.note(s, b, own, looks, g, out)
+            }
+            at = t.deals[row].to_u64()
+            continue
+        }
+        let i = t.forks[at].g.t.actor
+        let facing = t.forks[at].g.t.to_call() > 0
+        let p = choose(t.curves[t.forks[at].curve.to_u64()], s.traits(b, out, t.forks[at].g.t.street, hands[i]), facing, t.forks[at].g.t.can_raise())
+        let act = draw(p, rng.unit())
+        if act == 0 && i == s.hero { return (t.forks[at].g.t.stack[i] - s.start.t.stack[i]).to_f32() }
+        if t.forks[at].next[act] == NOWHERE {
+            let g = t.forks[at].g
+            if act == 0 { g.fold() } else if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
+            if t.full() { return s.finish(b, looks, g, rng, hands, NOBODY, out) }
+            t.forks[at].next[act] = t.note(s, b, own, looks, g, out)
+        }
+        at = t.forks[at].next[act].to_u64()
+    }
+}

@@ -1,0 +1,5 @@
+namespace svan.client
+
+test "max seats is ten" {
+    assert MAX_SEATS == 10
+}

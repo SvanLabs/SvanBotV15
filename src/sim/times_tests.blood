@@ -1,0 +1,17 @@
+namespace svan.sim.times
+
+test "times are read per street and summed up" {
+    let log = ""
+    // Flop: 1 to 100 ms.
+    for i in 1u64..101u64 { log.push("{\"at\":1,\"hand\":\"h\",\"street\":1,\"ms\":$i,\"think\":null}\n") }
+    log.push("{\"street\":0,\"ms\":7}\n{\"street\":9,\"ms\":1}\n{\"street\":2,\"ms\"")
+    // A turn played without thinking is neither a time nor a fault.
+    log.push("\n{\"at\":1,\"hand\":\"h\",\"safe\":\"no cards\"}")
+    let t = read(log)
+    assert t.bad == 2
+    assert row("flop", t.streets[1]) == "flop: 100 decisions, median 50 ms, 95th 95 ms, 99th 99 ms, longest 100 ms"
+    assert row("pre", t.streets[0]) == "pre: 1 decisions, median 7 ms, 95th 7 ms, 99th 7 ms, longest 7 ms"
+    assert row("turn", t.streets[2]) == "turn: none"
+    assert report(t).contains("all: 101 decisions")
+    assert report(t).contains("2 lines could not be read")
+}

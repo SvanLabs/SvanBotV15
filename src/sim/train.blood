@@ -1,0 +1,49 @@
+/// Reading real hands for training and tests.
+namespace svan.sim.train
+
+/// Hands in the order they were played.
+pub fn load_hands(data: [u8]) -> Vec<svan.api.Record> {
+    let keyed: Vec<(i64, svan.api.Record)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        let line = data[at..end]
+        at = end + 1
+        let time = std.json.Cursor.new(line).i64_or("t", 0) ?? 0
+        let parsed = try svan.engine.read_hand(line)
+        if move parsed is .Ok(h) { keyed.push((time, h)) }
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<svan.api.Record> = Vec.with_capacity<svan.api.Record>(keyed.len())
+    for k in move keyed {
+        let (_, h) = move k
+        out.push(move h)
+    }
+    out
+}
+
+/// Most hands kept for exams: as many as when all published measures were taken.
+const EXAM: u64 = 5030
+
+/// Where the hands begin that no net learns from: the newest seventh, or the newest `EXAM` when
+/// there are more. Adding older seasons then leaves the exam as it was.
+pub fn unseen_from(hands: u64) -> u64 { hands - std.num.min(hands - hands * 6 / 7, EXAM) }
+
+/// Our own bots, who don't belong to the field: V14 as the old records name it, and the names we
+/// play under. A new bot's name goes here, or the nets learn from and are examined on our own play.
+pub fn ours(name: str) -> bool {
+    let low = name.lower()
+    if low.starts_with("v14") || low.starts_with("svanbot") { return true }
+    for own in ["svanar", "svanism", "sursvan", "suragunnar"] { if low == own { return true } }
+    false
+}
+
+/// What a trained net came from, for a file beside it: `policy.net` gets `policy.net.from`.
+/// The nets' own files stay bare numbers, which every version can read.
+/// `hands` is how many were read, `learned` how many of them it learned from.
+pub fn origin(net: str, data: Vec<u8>, hands: u64, learned: u64, passes: u64, seed: u64) -> str {
+    "net ${digest(std.bytes.of_str(net))}\nhands ${digest(data)}\nread $hands\nlearned from $learned\nexam from ${unseen_from(hands)}\npasses $passes\nseed $seed\n"
+}
+
+priv fn digest(b: Vec<u8>) -> str { svan.update.hex(std.crypto.sha256(b.view_of())) }

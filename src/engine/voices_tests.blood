@@ -1,0 +1,53 @@
+namespace svan.engine
+
+/// Heads-up before the flop with 100 big blinds, the small blind to act.
+fn heads_up() -> Option<svan.poker.Table> {
+    let players: Vec<svan.api.Player> = [
+        svan.api.Player { seat: 1, name: "a", stack: 2000, post: 10 },
+        svan.api.Player { seat: 2, name: "b", stack: 2000, post: 20 },
+    ]
+    let .Some(r) = Replay.start(players, 1, 20) else { return .None }
+    .Some(r.t)
+}
+
+/// The built-in nets, with the opponents' net `copies` more times.
+fn chorus(copies: u64) -> Brain {
+    let text = FIELD_POLICY
+    let more: Vec<Policy> = []
+    for _ in 0..copies { more.push(Policy.load(text) ?? Policy.new(0)) }
+    Brain { policy: Policy.load(text) ?? Policy.new(0), more: move more, own: Policy.load(OWN_POLICY), combos: Combos.new() }
+}
+
+test "the mean of the same net is that net, and voices are single nets" {
+    let b = chorus(1)
+    b.more[0] = Policy.new(5)
+    let .Some(t) = heads_up() else { assert false; return }
+    let k = Track.new(b, t, [[0.0f32; 19]; 6], 1)
+    let first = b.heard(0, k.g, k.view, k.looks[0], [])
+    let second = b.heard(1, k.g, k.view, k.looks[0], [])
+    let both = b.heard(ALL, k.g, k.view, k.looks[0], [])
+    for i in 0..ACTIONS * TRAITS { assert std.f32.abs(both[i] - (first[i] + second[i]) * 0.5) < 1.0e-4 }
+}
+
+test "one net per deal changes nothing when all nets are the same" {
+    let b = chorus(2)
+    let .Some(t) = heads_up() else { assert false; return }
+    let k = Track.new(b, t, [[0.0f32; 19]; 6], 1)
+    let effort = Effort { boards: 8, samples: 96, runs: 4 }
+    let hand = b.combos.of(51, 50)
+    let mean = b.think(k, hand, effort, 7)
+    b.apart = true
+    let apart = b.think(k, hand, effort, 7)
+    assert mean.best == apart.best && mean.count == apart.count
+    for m in 0..mean.count { assert std.f32.abs(mean.chips[m] - apart.chips[m]) < 1.0 }
+}
+
+test "nets lie apart only by more than luck explains" {
+    let q: [Tally; 2] = [Tally { sum: [0.0f64; 11], count: 10.0 }; 2]
+    q[0].sum[1] = 100.0
+    q[1].sum[1] = 300.0
+    // 10 and 30 chips a deal: 14.14 apart.
+    assert std.f32.abs(dispute(q, 1, 0.0) - 14.142) < 0.01
+    assert dispute(q, 1, 10.0) == 0.0
+    assert dispute(q, 2, 0.0) == 0.0
+}

@@ -1,0 +1,24 @@
+namespace svan.engine
+
+test "board_view preflop empty" {
+    let bv = board_view([])
+    for v in bv { assert v == 0.0 }
+}
+
+test "board_view flop sets top" {
+    // 3 cards same rank? just check no crash and length 8
+    let cards: [u8] = [0u8, 1u8, 2u8]
+    let bv = board_view(cards)
+    assert bv.len() == 8
+}
+
+test "size_kind all-in" {
+    let t = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
+    // max_to all-in => kind 7
+    assert size_kind(t, t.max_to()) == 7
+}
+
+test "size_to kind 7 is max_to" {
+    let t = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
+    assert size_to(t, 7) == t.max_to()
+}

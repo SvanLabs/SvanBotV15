@@ -1,0 +1,7 @@
+namespace svan.client
+
+test "table clear empties" {
+    let t = Table {}
+    t.clear()
+    assert t.roster.is_empty() && t.hand.is_none()
+}

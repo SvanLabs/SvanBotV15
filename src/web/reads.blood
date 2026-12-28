@@ -1,0 +1,79 @@
+/// Counts how the others play, from the hand logs the client writes (`docs/layout.md`).
+namespace svan.web
+
+fn chips_at(v: std.json.Value, i: u64) -> i64 {
+    if v.at_view(i) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+}
+
+/// Two counts of the same player as one.
+fn Read.with(a: Read, b: Read) -> Read {
+    Read { hands: a.hands + b.hands, plays: a.plays + b.plays, raises: a.raises + b.raises, faced: a.faced + b.faced, folds: a.folds + b.folds }
+}
+
+/// What one player did in one hand.
+struct Turnout {
+    seat: i64,
+    name: str,
+    played: bool = false,
+    raised: bool = false,
+    faced: u64 = 0,
+    folds: u64 = 0,
+    /// Chips put in on this street.
+    bet: i64 = 0,
+}
+
+priv fn turnouts(hand: std.json.Value) -> Vec<Turnout> fails { NotFound } {
+    let out: Vec<Turnout> = []
+    let seats = hand.get("deal")?.get("seats")?
+    for i in 0u64..seats.len() {
+        let s = seats.at(i)?
+        out.push(Turnout { seat: chips_at(s, 0), name: s.at(1)?.as_str() ?? "", bet: chips_at(s, 3) })
+    }
+    out
+}
+
+/// Adds one logged hand to `reads`. A line that is not a hand counts for nothing.
+pub fn count_hand(mut reads: Map<str, Read>, line: str) {
+    let who = try {
+        let hand = std.json.Value.parse(line)?
+        let who = turnouts(hand)?
+        let acts = hand.get("a")?
+        let cuts = hand.get("cuts")?
+        let street: u64 = 0
+        for i in 0u64..acts.len() {
+            while street < cuts.len() && i.to_i64() >= chips_at(cuts, street) {
+                street += 1
+                for t in mut who { t.bet = 0 }
+            }
+            let a = acts.at(i)?
+            act(mut who, street, chips_at(a, 0), a.at(1)?.as_str() ?? "", chips_at(a, 2))
+        }
+        who
+    } catch { _ => return }
+    for t in who {
+        let name = std.text.lower(t.name)
+        let r = reads.lookup(name) ?? Read {}
+        r.hands += 1
+        if t.played { r.plays += 1 }
+        if t.raised { r.raises += 1 }
+        r.faced += t.faced
+        r.folds += t.folds
+        reads.insert(name, r)
+    }
+}
+
+priv fn act(mut who: Vec<Turnout>, street: u64, seat: i64, kind: str, added: i64) {
+    let top: i64 = 0
+    for t in who { top = std.num.max(top, t.bet) }
+    for i in 0u64..who.len() {
+        if who[i].seat != seat { continue }
+        if street == 0 {
+            if added > 0 { who[i].played = true }
+            if kind == "r" || kind == "a" { who[i].raised = true }
+        } else if top > who[i].bet {
+            who[i].faced += 1
+            if kind == "f" { who[i].folds += 1 }
+        }
+        who[i].bet += added
+    }
+}

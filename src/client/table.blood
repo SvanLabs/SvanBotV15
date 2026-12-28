@@ -1,0 +1,576 @@
+/// Our view of the table and of the hand being played, rebuilt from venue messages.
+///
+/// The venue does not list a hand's players when it starts, and messages can be lost across a
+/// reconnect. So nothing is fixed early: each seat collects what has been seen of it, and the
+/// hand's players, stacks and blinds are derived from that when somebody asks.
+namespace svan.client
+
+/// A player at the table between hands.
+pub struct Occupant {
+    pub seat: u8,
+    pub name: str,
+    pub stack: i64,
+    /// Sitting out or away, so not dealt in unless seen to act.
+    pub idle: bool = false,
+}
+
+/// What has been seen of one seat in the current hand.
+pub struct HandSeat {
+    pub seat: u8,
+    pub name: str,
+    /// Stack when the hand started, as far as the table knew then.
+    pub before_hand: Option<i64> = .None,
+    /// Chips behind now.
+    pub now: Option<i64> = .None,
+    /// Stack before this seat's first action.
+    pub first_before: Option<i64> = .None,
+    /// Blind seen on the table before anyone acted.
+    pub posted: Option<i64> = .None,
+    /// Chips in front this street, without the blind.
+    pub bet: i64 = 0,
+    /// The venue's word on whether the seat was dealt in.
+    pub in_hand: Option<bool> = .None,
+    pub acted: bool = false,
+}
+
+pub struct Hand {
+    pub id: str,
+    pub button: u8,
+    pub big_blind: i64,
+    pub hero: u8,
+    pub seats: Vec<HandSeat> = [],
+    pub hole: Vec<u8> = [],
+    pub board: Vec<u8> = [],
+    pub acts: Vec<svan.api.Act> = [],
+    pub street: u8 = 0,
+    pub pot: Option<i64> = .None,
+    /// We saw the hand start, so its history is complete unless a gap shows.
+    pub from_start: bool = false,
+    /// The connection dropped during this hand.
+    pub broken: bool = false,
+}
+
+pub struct Table {
+    pub hero: Option<u8> = .None,
+    pub dealer: u8 = 0,
+    pub big_blind: i64 = 20,
+    pub roster: Vec<Occupant> = [],
+    pub hand: Option<Hand> = .None,
+    /// Id of the last finished hand: late messages about it are dropped.
+    pub done: str = "",
+    /// Profile names by display name, from messages that had both.
+    profiles: Map<str, str> = Map.new<str, str>(),
+}
+
+/// More names than a season has players: something is odd, and forgetting them costs little.
+const MANY: u64 = 5000
+
+/// Who a message is about. The profile name survives renames and is what we remember players by, but
+/// some messages only have the display name: under that a player would be a stranger.
+priv fn Table.who(mut t: Table, m: std.json.Value) -> str {
+    let shown = tidy(str_of(m, "name"))
+    let profile = tidy(str_of(m, "public_profile_slug"))
+    if profile.is_empty() { return t.profiles.lookup(shown) ?? shown }
+    if !shown.is_empty() && shown != profile {
+        if t.profiles.len() >= MANY { t.profiles = Map.new<str, str>() }
+        t.profiles.insert(shown, profile.clone())
+    }
+    profile
+}
+
+pub fn Table.clear(mut t: Table) {
+    t.hero = .None
+    t.roster = []
+    t.hand = .None
+}
+
+priv fn Table.put(mut t: Table, seat: u8, name: str, stack: i64, idle: bool) {
+    let kept: Vec<Occupant> = []
+    for o in t.roster {
+        if o.seat != seat { kept.push(o.clone()) }
+    }
+    kept.push(Occupant { seat, name: name.clone(), stack, idle })
+    kept.sort_by { a, b => a.seat.cmp(b.seat) }
+    t.roster = kept
+}
+
+pub fn Table.joined(mut t: Table, m: std.json.Value) {
+    t.clear()
+    t.hero = seat_of(m, "seat")
+    for p in list_of(m, "players") {
+        t.player_joined(p)
+    }
+}
+
+pub fn Table.player_joined(mut t: Table, m: std.json.Value) {
+    let .Some(seat) = seat_of(m, "seat") else { return }
+    let name = t.who(m)
+    if name.is_empty() { return }
+    t.put(seat, name, chips_of(m, "stack") ?? 0, false)
+}
+
+pub fn Table.player_left(mut t: Table, seat: u8) {
+    let kept: Vec<Occupant> = []
+    for o in t.roster {
+        if o.seat != seat { kept.push(o.clone()) }
+    }
+    t.roster = kept
+}
+
+/// Our own chips here, as at the start of the hand.
+fn Table.hero_stack(t: Table) -> Option<i64> {
+    for o in t.roster {
+        if t.hero == .Some(o.seat) { return .Some(o.stack) }
+    }
+    .None
+}
+
+priv fn Table.sits(t: Table, seat: u8) -> bool {
+    for o in t.roster {
+        if o.seat == seat { return true }
+    }
+    false
+}
+
+pub fn Table.hand_start(mut t: Table, m: std.json.Value) {
+    let id = str_of(m, "hand_id")
+    if seat_of(m, "seat") is .Some(seat) { t.hero = .Some(seat) }
+    if seat_of(m, "dealer_seat") is .Some(seat) { t.dealer = seat }
+    if m.get_view("blinds") is .Some(blinds) {
+        if chips_of(blinds, "big_blind") is .Some(bb) {
+            if bb > 0 { t.big_blind = bb }
+        }
+    }
+    let .Some(hero) = t.hero else { return }
+    let seats: Vec<HandSeat> = []
+    for o in t.roster {
+        if o.stack > 0 || o.seat == hero {
+            let in_hand: Option<bool> = if o.idle { .Some(false) } else { .None }
+            seats.push(HandSeat { seat: o.seat, name: o.name.clone(), before_hand: .Some(o.stack), in_hand })
+        }
+    }
+    t.hand = .Some(Hand { id: id.clone(), button: t.dealer, big_blind: t.big_blind, hero, seats, from_start: true })
+}
+
+priv fn Hand.find(h: Hand, seat: u8) -> Option<u64> {
+    for i in 0u64..h.seats.len() {
+        if h.seats[i].seat == seat { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of `seat`, adding it (in seat order) if it is new.
+priv fn Hand.index(mut h: Hand, seat: u8, name: str) -> u64 {
+    if h.find(seat) is .Some(i) {
+        if h.seats[i].name.is_empty() { h.seats[i].name = name.clone() }
+        return i
+    }
+    h.seats.push(HandSeat { seat, name: name.clone() })
+    h.seats.sort_by { a, b => a.seat.cmp(b.seat) }
+    h.find(seat) ?? 0
+}
+
+fn HandSeat.dealt(s: HandSeat) -> bool {
+    s.acted || (s.in_hand ?? true)
+}
+
+/// Small and big blind seats: the two after the button. Heads-up too: OpenPoker then names the
+/// big blind as the button (all 33 heads-up hands we have).
+priv fn Hand.blind_seats(h: Hand) -> (Option<u8>, Option<u8>) {
+    let order: Vec<u8> = []
+    for s in h.seats {
+        if s.dealt() && s.seat > h.button { order.push(s.seat) }
+    }
+    for s in h.seats {
+        if s.dealt() && s.seat <= h.button { order.push(s.seat) }
+    }
+    let n = order.len()
+    if n < 2 { return (.None, .None) }
+    (.Some(order[0]), .Some(order[1]))
+}
+
+/// Whether we only guess that this seat was dealt in: it sat there and has done nothing.
+priv fn Hand.guessed(h: Hand, i: u64) -> bool {
+    !h.seats[i].acted && h.seats[i].in_hand.is_none() && h.seats[i].seat != h.hero
+}
+
+/// Whether `s` still has all it had before the hand, so it paid no blind.
+priv fn HandSeat.untouched(s: HandSeat) -> bool {
+    let .Some(before) = s.before_hand else { return false }
+    let .Some(now) = s.now else { return false }
+    before == now
+}
+
+/// On our turn, takes out players who sit here but were not dealt in: a blind who paid nothing,
+/// and anyone the action went past. The venue's table list, when it came, has settled it already.
+priv fn Hand.drop_undealt(mut h: Hand) {
+    // Each one dropped may move the blinds to the next seat.
+    for _ in 0u64..h.seats.len() {
+        let (small, big) = h.blind_seats()
+        for i in 0u64..h.seats.len() {
+            let blind = small == .Some(h.seats[i].seat) || big == .Some(h.seats[i].seat)
+            if blind && h.guessed(i) && h.seats[i].untouched() { h.seats[i].in_hand = .Some(false) }
+        }
+    }
+    let (small, big) = h.blind_seats()
+    let .Some(from) = big else { return }
+    let .Some(me) = h.find(h.hero) else { return }
+    let first_turn = h.street == 0 && !h.seats[me].acted
+    for i in 0u64..h.seats.len() {
+        let seat = h.seats[i].seat
+        // A blind may be all-in from posting and never act.
+        if !h.guessed(i) || small == .Some(seat) || big == .Some(seat) { continue }
+        if !first_turn || clockwise(from, seat) < clockwise(from, h.hero) { h.seats[i].in_hand = .Some(false) }
+    }
+}
+
+/// Seats from the big blind to `seat`; the big blind itself comes last.
+priv fn clockwise(big: u8, seat: u8) -> u64 { (seat.to_u64() + 19 - big.to_u64()) % 10 }
+
+/// The blind `s` posted: what was seen on the table, else what its position owes.
+fn Hand.post_of(h: Hand, s: HandSeat) -> i64 {
+    if s.posted is .Some(p) { return p }
+    let (small, big) = h.blind_seats()
+    let due: i64 = if small == .Some(s.seat) { h.big_blind / 2 } else if big == .Some(s.seat) { h.big_blind } else { 0 }
+    let whole: Option<i64> = s.before_hand
+    if whole is .Some(stack) {
+        if s.first_before.is_none() && s.now.is_none() { return std.num.min(due, stack) }
+    }
+    due
+}
+
+/// Stack before the blinds.
+fn Hand.start_of(h: Hand, s: HandSeat) -> i64 {
+    let post = h.post_of(s)
+    if s.first_before is .Some(before) { return before + post }
+    if s.now is .Some(now) {
+        if now > 0 { return now + post }
+    }
+    s.before_hand ?? post
+}
+
+pub fn Hand.players(h: Hand) -> Vec<svan.api.Player> {
+    let out: Vec<svan.api.Player> = []
+    for s in h.seats {
+        if !s.dealt() { continue }
+        out.push(svan.api.Player { seat: s.seat, name: s.name.clone(), stack: h.start_of(s), post: h.post_of(s) })
+    }
+    out
+}
+
+/// Whether the history we hold accounts for the pot the venue reports.
+pub fn Hand.complete(h: Hand) -> bool {
+    if !h.from_start { return false }
+    if !h.broken { return true }
+    let .Some(pot) = h.pot else { return false }
+    let sum: i64 = 0
+    for p in h.players() {
+        sum += p.post
+    }
+    for a in h.acts {
+        sum += a.added
+    }
+    sum == pot
+}
+
+/// Chips `seat` has in front this street, blind included.
+fn Hand.front(h: Hand, i: u64) -> i64 {
+    let blind: i64 = if h.street == 0 { h.post_of(h.seats[i]) } else { 0 }
+    h.seats[i].bet + blind
+}
+
+priv fn Hand.high_bet(h: Hand) -> i64 {
+    let high: i64 = if h.street == 0 { h.big_blind } else { 0 }
+    for i in 0u64..h.seats.len() {
+        high = std.num.max(high, h.front(i))
+    }
+    high
+}
+
+priv fn Hand.to_street(mut h: Hand, street: u8) {
+    if street <= h.street { return }
+    h.street = street
+    for i in 0u64..h.seats.len() {
+        h.seats[i].bet = 0
+    }
+}
+
+/// Chips an action moved. The venue's stacks are trusted first; the rest is inference.
+priv fn Hand.chips_moved(h: Hand, i: u64, m: std.json.Value, action: str) -> i64 {
+    if action == "all_in" { return h.chips_shoved(i, m) }
+    if chips_of(m, "stack_before") is .Some(before) {
+        if chips_of(m, "stack_after") is .Some(after) {
+            if before >= after { return before - after }
+        }
+    }
+    if chips_of(m, "contribution_delta") is .Some(d) { return d }
+    if action == "call" {
+        return chips_of(m, "to_call_before") ?? std.num.max(h.high_bet() - h.front(i), 0)
+    }
+    if action == "raise" || action == "bet" {
+        return std.num.max((chips_of(m, "amount") ?? 0) - h.front(i), 0)
+    }
+    0
+}
+
+/// Chips an all-in moved: never 0. The venue's numbers can show no chips moving on an all-in,
+/// so a difference counts only when there is one; otherwise it is all the player had.
+priv fn Hand.chips_shoved(h: Hand, i: u64, m: std.json.Value) -> i64 {
+    let before = chips_of(m, "stack_before") ?? 0
+    let moved = before - (chips_of(m, "stack_after") ?? before)
+    if moved > 0 { return moved }
+    let delta = chips_of(m, "contribution_delta") ?? 0
+    if delta > 0 { return delta }
+    if before > 0 { return before }
+    let now = h.seats[i].now ?? 0
+    if now > 0 { return now }
+    if h.seats[i].before_hand is .Some(stack) {
+        let used = h.post_of(h.seats[i])
+        for a in h.acts {
+            if a.seat == h.seats[i].seat { used += a.added }
+        }
+        if stack > used { return stack - used }
+    }
+    std.num.max((chips_of(m, "amount") ?? 0) - h.front(i), 0)
+}
+
+/// What our count says it costs us to go on.
+priv fn Hand.owed(h: Hand, i: u64) -> i64 { std.num.max(h.high_bet() - h.front(i), 0) }
+
+pub fn Table.player_action(mut t: Table, m: std.json.Value) {
+    let .Some(h0) = t.hand else { return }
+    let .Some(seat) = seat_of(m, "seat") else { return }
+    let action = str_of(m, "action")
+    if !(action == "fold" || action == "check" || action == "call" || action == "raise" || action == "bet" || action == "all_in") { return }
+    let h = h0.clone()
+    // The street comes from the board: the action that ends a street is already labelled with
+    // the next one.
+    let i = h.index(seat, t.who(m))
+    let added = h.chips_moved(i, m, action)
+    if !h.seats[i].acted {
+        // `stack_before` is optional; `stack`, what is left, always comes.
+        let before: Option<i64> = if action == "all_in" { .Some(added) } else { chips_of(m, "stack_before") }
+        if before.is_none() && (chips_of(m, "stack") is .Some(left)) { before = .Some(left + added) }
+        h.seats[i].first_before = before
+        h.seats[i].acted = true
+    }
+    let raised = h.front(i) + added > h.high_bet()
+    let kind: svan.api.Kind = if action == "fold" {
+        .Fold
+    } else if action == "check" {
+        .Check
+    } else if action == "call" || (action == "all_in" && !raised) {
+        .Call
+    } else {
+        .Raise
+    }
+    h.seats[i].bet += added
+    let fallback: i64 = std.num.max((h.seats[i].now ?? added) - added, 0)
+    let left = if action == "all_in" { 0 } else { chips_of(m, "stack_after") ?? (chips_of(m, "stack") ?? fallback) }
+    h.seats[i].now = .Some(left)
+    if chips_of(m, "pot") is .Some(pot) { h.pot = .Some(pot) }
+    // A reason is given when the venue acted for the player.
+    h.acts.push(svan.api.Act { seat, street: h.street, kind, added, forced: !str_of(m, "reason").is_empty() })
+    t.hand = .Some(h)
+}
+
+/// Appends cards not seen yet. A turn or river card without the flop is of no use, and the engine
+/// cannot count streets on it; the next full board brings all of them in order.
+priv fn Hand.deal(mut h: Hand, cards: Vec<u8>) {
+    if h.board.is_empty() && !cards.is_empty() && cards.len() < 3 {
+        h.broken = true
+        return
+    }
+    for c in cards {
+        if !h.board.contains(c) && h.board.len() < 5 { h.board.push(c) }
+    }
+    let n = h.board.len()
+    if n >= 3 { h.to_street((n - 2).to_u8()) }
+}
+
+pub fn Table.community_cards(mut t: Table, m: std.json.Value) {
+    let .Some(h0) = t.hand else { return }
+    let h = h0.clone()
+    h.deal(cards_of(m, "cards"))
+    t.hand = .Some(h)
+}
+
+pub fn Table.hole_cards(mut t: Table, m: std.json.Value) {
+    let .Some(h0) = t.hand else { return }
+    let cards = cards_of(m, "cards")
+    if cards.len() != 2 { return }
+    let h = h0.clone()
+    h.hole = cards
+    t.hand = .Some(h)
+}
+
+/// A table state, or the table part of a resync.
+pub fn Table.state(mut t: Table, m: std.json.Value, hand_id: str) {
+    let seats = list_of(m, "seats")
+    if seats.is_empty() { return }
+    if m.get_view("hero") is .Some(hero) {
+        if seat_of(hero, "seat") is .Some(seat) { t.hero = .Some(seat) }
+    }
+    if seat_of(m, "dealer_seat") is .Some(seat) { t.dealer = seat }
+    if chips_of(m, "big_blind") is .Some(bb) {
+        if bb > 0 { t.big_blind = bb }
+    }
+    let street = str_of(m, "street")
+    let between = street == "idle" || street.is_empty()
+    t.roster = []
+    for s in seats {
+        let name = t.who(s)
+        if str_of(s, "status") == "empty" || name.is_empty() { continue }
+        t.player_joined(s)
+        // Between hands the chips in front are still the player's.
+        if seat_of(s, "seat") is .Some(seat) {
+            let status = str_of(s, "status")
+            let idle = status == "sitting_out" || status == "away"
+            t.put(seat, name, (chips_of(s, "stack") ?? 0) + (chips_of(s, "bet") ?? 0), idle)
+        }
+    }
+    if between || hand_id.is_empty() || hand_id == t.done { return }
+    let same = if t.hand is .Some(h) { h.id == hand_id } else { false }
+    if !same { t.adopt(hand_id) }
+    t.apply_state(m, seats)
+}
+
+/// A hand we did not see start: after a restart or a lost connection.
+priv fn Table.adopt(mut t: Table, hand_id: str) {
+    let .Some(hero) = t.hero else { return }
+    t.hand = .Some(Hand { id: hand_id.clone(), button: t.dealer, big_blind: t.big_blind, hero })
+}
+
+priv fn Table.apply_state(mut t: Table, m: std.json.Value, seats: Vec<std.json.Value>) {
+    let .Some(h0) = t.hand else { return }
+    let h = h0.clone()
+    h.button = t.dealer
+    h.big_blind = t.big_blind
+    if chips_of(m, "pot") is .Some(pot) { h.pot = .Some(pot) }
+    // A replayed hand_start is the public one and may name another seat. The snapshot is ours.
+    if m.get_view("hero") is .Some(hero) {
+        if seat_of(hero, "seat") is .Some(seat) { h.hero = seat }
+    }
+    let untouched = h.acts.is_empty() && str_of(m, "street") == "preflop"
+    for s in seats {
+        let .Some(seat) = seat_of(s, "seat") else { continue }
+        let in_hand = flag_of(s, "in_hand", str_of(s, "status") != "empty")
+        let name = t.who(s)
+        if name.is_empty() || (!in_hand && h.find(seat).is_none()) { continue }
+        let i = h.index(seat, name)
+        // An action may have told us only the display name before.
+        h.seats[i].name = name
+        h.seats[i].in_hand = .Some(in_hand)
+        h.seats[i].now = chips_of(s, "stack")
+        if untouched && in_hand { h.seats[i].posted = chips_of(s, "bet") }
+    }
+    if m.get_view("hero") is .Some(hero) {
+        let hole = cards_of(hero, "hole_cards")
+        if hole.len() == 2 { h.hole = hole }
+    }
+    h.deal(cards_of(m, "board"))
+    t.hand = .Some(h)
+}
+
+/// The turn message carries the freshest stacks, board and pot.
+pub fn Table.your_turn(mut t: Table, m: std.json.Value) {
+    let .Some(h0) = t.hand else { return }
+    let h = h0.clone()
+    h.deal(cards_of(m, "community_cards"))
+    for p in list_of(m, "players") {
+        let .Some(seat) = seat_of(p, "seat") else { continue }
+        if h.find(seat) is .Some(i) {
+            if chips_of(p, "stack") is .Some(stack) { h.seats[i].now = .Some(stack) }
+        } else if !t.sits(seat) && !t.who(p).is_empty() {
+            // Nobody told us about this player. One who came during the hand is in the roster.
+            let i = h.index(seat, t.who(p))
+            h.seats[i].now = chips_of(p, "stack")
+        }
+    }
+    h.drop_undealt()
+    if chips_of(m, "pot") is .Some(pot) { h.pot = .Some(pot) }
+    t.hand = .Some(h)
+}
+
+/// Whether we follow this hand but don't know our own cards in it.
+fn Table.lacks_cards(t: Table, hand_id: str) -> bool {
+    let .Some(h) = t.hand else { return false }
+    h.id == hand_id && h.hole.len() != 2
+}
+
+/// Why `spot` gives nothing.
+fn Table.unclear(t: Table, offer: Offer) -> str {
+    let .Some(h) = t.hand else { return "hand not seen" }
+    if h.hole.len() != 2 { return "no cards" }
+    if !h.complete() { return "history incomplete" }
+    if h.find(h.hero) is .Some(i) {
+        if offer.call > h.owed(i) * 2 + h.big_blind * 5 { return "price too high" }
+    }
+    "players unclear"
+}
+
+/// The situation for the engine, or nothing when we do not know enough to think about it.
+pub fn Table.spot(t: Table, offer: Offer) -> Option<svan.api.Spot> {
+    let .Some(h) = t.hand else { return .None }
+    if h.hole.len() != 2 || !h.complete() { return .None }
+    let players = h.players()
+    if players.len() < 2 { return .None }
+    let .Some(i) = h.find(h.hero) else { return .None }
+    // The venue asks far more than we counted: we missed a bet, and would call it far too cheaply.
+    if offer.call > h.owed(i) * 2 + h.big_blind * 5 { return .None }
+    let (lo, hi) = offer.range(h.front(i))
+    .Some(svan.api.Spot {
+        hero: h.hero,
+        button: h.button,
+        big_blind: h.big_blind,
+        players,
+        hole: h.hole.clone(),
+        board: h.board.clone(),
+        acts: h.acts.clone(),
+        call: offer.call,
+        min_raise_to: lo,
+        max_raise_to: hi,
+    })
+}
+
+/// Closes the hand: updates the roster and returns what everyone could see of it.
+pub fn Table.hand_result(mut t: Table, m: std.json.Value) -> Option<svan.api.Record> {
+    let id = str_of(m, "hand_id")
+    t.done = id.clone()
+    let roster: Vec<Occupant> = []
+    for o in t.roster {
+        let stack: i64 = if m.get_view("final_stacks") is .Some(finals) {
+            chips_of(finals, "${o.seat}") ?? o.stack
+        } else {
+            o.stack
+        }
+        roster.push(Occupant { seat: o.seat, name: o.name.clone(), stack, idle: o.idle })
+    }
+    t.roster = roster
+    let .Some(h) = t.hand else { return .None }
+    let h = h.clone()
+    t.hand = .None
+    if h.id != id || !h.from_start || h.broken { return .None }
+    let players = h.players()
+    if players.len() < 2 { return .None }
+    let shown: Vec<svan.api.Shown> = []
+    if m.get_view("shown_cards") is .Some(cards) {
+        for p in players {
+            let two = cards_of(cards, "${p.seat}")
+            if two.len() == 2 { shown.push(svan.api.Shown { seat: p.seat, cards: two }) }
+        }
+    }
+    let winners: Vec<u8> = []
+    for w in list_of(m, "winners") {
+        if seat_of(w, "seat") is .Some(seat) { winners.push(seat) }
+    }
+    .Some(svan.api.Record {
+        button: h.button,
+        big_blind: h.big_blind,
+        players,
+        board: h.board.clone(),
+        acts: h.acts.clone(),
+        shown,
+        winners,
+    })
+}
