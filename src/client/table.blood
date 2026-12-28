@@ -456,17 +456,24 @@ priv fn Table.apply_state(mut t: Table, m: std.json.Value, seats: Vec<std.json.V
         if seat_of(hero, "seat") is .Some(seat) { h.hero = seat }
     }
     let untouched = h.acts.is_empty() && str_of(m, "street") == "preflop"
+    let listed: Vec<u8> = []
     for s in seats {
         let .Some(seat) = seat_of(s, "seat") else { continue }
         let in_hand = flag_of(s, "in_hand", str_of(s, "status") != "empty")
         let name = t.who(s)
         if name.is_empty() || (!in_hand && h.find(seat).is_none()) { continue }
+        listed.push(seat)
         let i = h.index(seat, name)
         // An action may have told us only the display name before.
         h.seats[i].name = name
         h.seats[i].in_hand = .Some(in_hand)
         h.seats[i].now = chips_of(s, "stack")
         if untouched && in_hand { h.seats[i].posted = chips_of(s, "bet") }
+    }
+    // Whoever the venue no longer lists and who did nothing in this hand left before it: we knew them from the
+    // hand before, and missed their leaving.
+    for i in 0u64..h.seats.len() {
+        if !h.seats[i].acted && h.seats[i].seat != h.hero && !listed.contains(h.seats[i].seat) { h.seats[i].in_hand = .Some(false) }
     }
     if m.get_view("hero") is .Some(hero) {
         let hole = cards_of(hero, "hole_cards")

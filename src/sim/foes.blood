@@ -1,0 +1,152 @@
+/// Against whom our bots win and lose: every opponent with what we took from them, from the bots' own hand logs,
+/// the luck of all-ins taken out:
+/// `blood run --release svan.sim.foes.main -- hands.jsonl LEAST NAME [NAME...]`. `LEAST` is how many hands together an
+/// opponent needs for a row of their own, `NAME` what our bots are called.
+/// What a hand brought us is shared among those it came from or went to: of the players still in at the end,
+/// or of all if none was, by how much each could win from us or lose to us. Two of our bots at one table count one hand each.
+/// The last column says what stands out once the number of opponents looked at is allowed for.
+namespace svan.sim.foes
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: svan.sim.foes.main -- <hands log> <least hands> <name> [<name>...]")
+        return
+    }
+    let names: Vec<str> = []
+    for i in 2..args.len() { names.push(std.text.lower(args[i])) }
+    let text = std.sys.Fs.read_text(args[0]) ?? ""
+    std.sys.Stdio.write_out(report(count(text, names), std.num.parse_u64(args[1]) ?? 100))?
+}
+
+/// What one opponent brought us, in big blinds, and how they play.
+@derive(Copy)
+pub struct Foe {
+    pub hands: u64 = 0,
+    pub won: f64 = 0.0,
+    square: f64 = 0.0,
+    /// Hands in which chips went between us.
+    pub met: u64 = 0,
+    /// Entered the pot, and raised before the flop.
+    played: u64 = 0,
+    raised: u64 = 0,
+    /// What of `won` came in hands that ended before the flop, on the flop, the turn and the river or later.
+    by_street: [f64; 4] = [0.0; 4],
+}
+
+/// Big blinds per 100 hands together and half the 95% interval.
+pub fn Foe.rate(f: Foe) -> (f64, f64) {
+    if f.hands < 2 { return (0.0, 0.0) }
+    let n = f.hands.to_f64()
+    let mean = f.won / n
+    (mean * 100.0, 196.0 * std.f64.sqrt(std.f64.max(f.square / n - mean * mean, 0.0) / (n - 1.0)))
+}
+
+/// How the `fair` chips we won or lost are shared: `put` is what each player put in, `out` who folded. What we
+/// win comes from everyone who paid; what we lose goes to those still in at the end.
+pub fn split(fair: f64, put: [i64], out: [bool], me: u64) -> Vec<f64> {
+    let share: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..put.len() {
+        let part: f64 = if i == me || fair <= 0.0 && out[i] { 0.0 } else { std.num.min(put[i], put[me]).to_f64() }
+        share.push(part)
+        sum += part
+    }
+    if sum > 0.0 { for i in 0..share.len() { share[i] = share[i] * fair / sum } }
+    share
+}
+
+pub fn count(text: str, ours: Vec<str>) -> Map<str, Foe> {
+    let foes = Map.new<str, Foe>()
+    for line in text.lines() {
+        let read = try svan.engine.read_hand(std.bytes.of_str(line).view_of())
+        let .Ok(h) = move read else { continue }
+        let me: Option<u64> = .None
+        for i in 0..h.players.len() { if ours.contains(std.text.lower(h.players[i].name)) { me = .Some(i) } }
+        let .Some(hero) = me else { continue }
+        let .Some(fair) = svan.sim.results.fair_of(h, hero) else { continue }
+        let n = h.players.len()
+        let put: Vec<i64> = []
+        let folded: Vec<bool> = []
+        let entered: Vec<bool> = []
+        let raised: Vec<bool> = []
+        for p in h.players {
+            let sum = p.post
+            let gone = false
+            let came = false
+            let up = false
+            for a in h.acts {
+                if a.seat != p.seat { continue }
+                sum += a.added
+                if a.kind is .Fold { gone = true }
+                if a.street == 0 && a.added > 0 { came = true }
+                if a.street == 0 && (a.kind is .Raise) { up = true }
+            }
+            put.push(sum)
+            folded.push(gone)
+            entered.push(came)
+            raised.push(up)
+        }
+        let share = split(fair, put.view_of(), folded.view_of(), hero)
+        let last: u64 = 0
+        for a in h.acts { if a.seat == h.players[hero].seat { last = std.num.min(a.street.to_u64(), 3) } }
+        let bb = std.num.max(h.big_blind, 1).to_f64()
+        for i in 0..n {
+            let name = std.text.lower(h.players[i].name)
+            if i == hero || ours.contains(name) { continue }
+            let f = foes.lookup(name) ?? Foe {}
+            let x = share[i] / bb
+            f.hands += 1
+            f.won += x
+            f.square += x * x
+            f.by_street[last] += x
+            if x != 0.0 { f.met += 1 }
+            if entered[i] { f.played += 1 }
+            if raised[i] { f.raised += 1 }
+            foes.insert(name, f)
+        }
+    }
+    foes
+}
+
+/// How many standard errors a result must be off so that one of `places` doesn't do it by chance (5%).
+pub fn needed(places: u64) -> f64 {
+    let steps: [(u64, f64); 8] = [(1, 1.96), (2, 2.24), (5, 2.58), (10, 2.81), (20, 3.02), (50, 3.29), (100, 3.48), (200, 3.66)]
+    for s in steps { if places <= s.0 { return s.1 } }
+    3.9
+}
+
+fn whole(x: f64) -> i64 { std.f64.round(x).to_i64() }
+
+fn row(name: str, f: Foe, places: u64) -> str {
+    let (rate, wide) = f.rate()
+    let sure = wide / 1.96 * needed(places)
+    let mark = if rate + sure < 0.0 { "BEATS US" } else if rate - sure > 0.0 { "we beat them" } else { "" }
+    let n = std.num.max(f.hands, 1)
+    let streets: Vec<str> = []
+    for x in f.by_street { streets.push("${whole(x)}") }
+    "$name\t${f.hands}\t${whole(rate)} ± ${whole(wide)}\t${whole(f.won)}\t${f.played * 100 / n}%\t${f.raised * 100 / n}%\t${std.text.join(streets, " ")}\t$mark\n"
+}
+
+/// A table with tabs, the worst for us first; `least` hands together for a row of their own.
+pub fn report(foes: Map<str, Foe>, least: u64) -> str {
+    let known: Vec<(i64, str)> = []
+    let rest = Foe {}
+    for (name, f) in foes.entries() {
+        if f.hands >= least {
+            known.push((whole(f.won * 1000.0), name.clone()))
+            continue
+        }
+        rest.hands += f.hands
+        rest.won += f.won
+        rest.square += f.square
+        rest.played += f.played
+        rest.raised += f.raised
+        for i in 0..4 { rest.by_street[i] += f.by_street[i] }
+    }
+    known.sort()
+    let out: str = "opponent\thands\tbb/100\tbb\tplays\traises\tby our last street\t\n"
+    for k in known { if foes.lookup(k.1) is .Some(f) { out.push(row(k.1, f, known.len())) } }
+    out.push(row("the other ${foes.len() - known.len()}", rest, 1))
+    out
+}

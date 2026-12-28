@@ -3,7 +3,7 @@
   tools/pretend_venue.py PROGRAM soak|cut|kill|rubbish [SECONDS]    PROGRAM is svan.main, built
 soak     only plays, as fast as the bots answer, and holds memory against hands
 cut      drops the line at the moment an answer arrives: half the answers are lost, half were taken
-kill     the same, but the whole program is killed and started again
+kill     the same, but the whole program is killed and started again, and must still know the hand it was in
 rubbish  the first table gets broken and senseless messages in between; the other four must not notice
 Every turn must get one legal answer in time, and every hand the bot saw whole must be in its log, once and right. Cards, turns and payouts come from the rule book in
 referee.py, not from our code. Keys are made up and nothing leaves this computer. Exit 1 on any fault."""
@@ -89,7 +89,8 @@ class Table:
         if turn is not None: snap['actor_seat'] = turn
         if s.token: snap['hero'].update(hole_cards=s.hole[s.me], turn_token=s.token, valid_actions=s.offer())
         return dict(type='resync_response', role='player', table_id=s.id, from_table_seq=since + 1, to_table_seq=s.seq,
-            replayed_events=[m for m in s.told if m['table_seq'] > since], snapshot=snap)
+            # A bot that knows nothing gets only the latest events, as at the real venue.
+            replayed_events=[m for m in s.told if m['table_seq'] > (since or s.seq - 2)], snapshot=snap)
     def hear(s, line, m):
         kind = m.get('type'); s.note('<-', json.dumps(m))
         if kind == 'join_lobby':
@@ -111,7 +112,7 @@ class Table:
         may = {a['action']: a for a in s.offer()}; what = m.get('action')
         good = what in may and (what != 'raise' or isinstance(m.get('amount'), int) and may['raise']['min'] <= m['amount'] <= may['raise']['max'])
         if not good: s.fault(f'illegal {m} on {list(may.values())}'); line.send(json.dumps(dict(type='action_rejected', code='invalid_action'))); return
-        chance = {'cut': .06, 'kill': .06}.get(s.v.mode, 0); hit = s.rng.random() < chance and s.v.may_break()
+        chance = {'cut': .06, 'kill': .2}.get(s.v.mode, 0); hit = s.rng.random() < chance and s.v.may_break()
         if hit and s.rng.random() < .5:
             s.n['answers lost'] += 1; s.lost = t; s.v.break_line(s); return
         if s.lost == t: s.n['answered again'] += 1
@@ -203,7 +204,7 @@ class Venue:
     def may_break(s):
         """Not again before everyone is back, and not at the very end."""
         now = time.monotonic()
-        return now < s.until - 25 and (s.mode == 'cut' or now - s.broken > 25) and all(t.line for t in s.tables)
+        return now < s.until - 20 and (s.mode == 'cut' or now - s.broken > 14) and all(t.line for t in s.tables)
     def break_line(s, t):
         s.broken = time.monotonic()
         if s.mode == 'cut': t.line.cut(); t.line = None
@@ -263,8 +264,10 @@ class Venue:
             print(f'{t.name}: {t.n["hands"]} hands, {t.n["turns"]} turns, {blind} played safe, slowest answer {t.slowest:.1f} s;', ', '.join(f'{v} {k}' for k, v in sorted(t.n.items()) if v and k not in ('hands', 'turns', 'blind')))
             if KEEP and os.path.exists(path): shutil.copy(path, f'{KEEP}/{s.mode}-{t.name}-decisions.jsonl')
             for w, k in why.items(): print(f'    played safe {k} times: {w}')
-            if t.n['hands'] < 5: faults.append(f'{t.name} played only {t.n["hands"]} hands')
+            # After every kill the program needs some seconds to start.
+            if t.n['hands'] < (2 if s.mode == 'kill' else 5): faults.append(f'{t.name} played only {t.n["hands"]} hands')
             if blind and (s.mode == 'soak' or s.mode == 'rubbish' and t.i): faults.append(f'{t.name} played {blind} turns safe with nothing wrong at its table')
+            if s.mode == 'kill' and why['history incomplete']: faults.append(f'{t.name} forgot the hand it was in {why["history incomplete"]} times')
             if t.n['answers lost'] > t.n['answered again'] + 1: faults.append(f'{t.name} left lost answers alone')
         said = open(f'{folder}/said').read()
         for w, k in collections.Counter(l.split(': ', 1)[1] for l in said.splitlines() if 'leaving' in l or 'warning' in l or 'short stack' in l).items(): print(f'said {k} times: {w}')

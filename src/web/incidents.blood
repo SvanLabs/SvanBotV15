@@ -1,0 +1,97 @@
+/// What went wrong, from when to when: `<data>/web/incidents.json`. The keeper opens one when a check fails and
+/// closes it only when the same check is good again. The owner can mark one as seen; that closes nothing.
+namespace svan.web
+
+/// A bot may be away this long, as in an update, before it counts.
+const AWAY_LONG_MS: i64 = 300_000
+const KEPT: u64 = 200
+
+@derive(std.Json, Eq, Show)
+pub struct Incident {
+    /// "bot NAME", "slow", "safe", "lost", "broken", "copy", "memory", "disk", "update".
+    pub kind: str,
+    pub what: str,
+    pub from: i64,
+    /// 0 while it lasts.
+    pub until: i64 = 0,
+    pub seen: bool = false,
+}
+
+@derive(std.Json)
+pub struct Incidents {
+    /// Newest first.
+    pub list: Vec<Incident> = [],
+    /// Since when each bot is away.
+    pub away: Map<str, i64> = Map.new<str, i64>(),
+}
+
+pub fn Incidents.open(data: str) -> Incidents needs { std.sys.Fs } {
+    std.json.decode<Incidents>(std.sys.Fs.read_text("$data/web/incidents.json") ?? "") ?? Incidents {}
+}
+
+/// Takes in what is wrong right now, as (kind, words). What is not in it any more is over.
+pub fn Incidents.hear(mut s: Incidents, wrong: Vec<(str, str)>, now: i64) {
+    for i in 0..s.list.len() {
+        if s.list[i].until != 0 { continue }
+        let still = false
+        for w in wrong {
+            if w.0 == s.list[i].kind {
+                still = true
+                s.list[i].what = w.1.clone()
+            }
+        }
+        if !still { s.list[i].until = now }
+    }
+    for w in wrong {
+        let known = false
+        for x in s.list { if x.until == 0 && x.kind == w.0 { known = true } }
+        if known { continue }
+        let list: Vec<Incident> = [Incident { kind: w.0.clone(), what: w.1.clone(), from: now }]
+        for x in s.list { if list.len() < KEPT { list.push(x.clone()) } }
+        s.list = list
+    }
+}
+
+/// Bots that are gone for long, unless they rest or are paused. Remembers since when each is away.
+pub fn Incidents.missing(mut s: Incidents, files: Vec<str>, paused: bool, now: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for text in files {
+        let b = std.json.decode<Bot>(text) ?? continue
+        let gone = now - b.at > SILENT_MS || b.state == "offline"
+        if !gone || paused || b.trouble.starts_with("Resting") {
+            let _ = s.away.remove(b.bot)
+            continue
+        }
+        let since = s.away.lookup(b.bot) ?? now
+        s.away.insert(b.bot.clone(), since)
+        if now - since >= AWAY_LONG_MS { out.push(("bot ${b.bot}", if b.trouble.is_empty() { "${b.bot} is not connected" } else { "${b.bot} is not playing: ${b.trouble}" })) }
+    }
+    out
+}
+
+/// What the numbers of the last day say. `room` is the free disk, 0 when nobody told.
+pub fn Health.wrong(h: Health, m: Machine, saved: str, now: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let slowest: i64 = 0
+    let safe: u64 = 0
+    let hour: u64 = 0
+    for t in h.turns {
+        if t.at <= now - 3_600_000 { continue }
+        hour += 1
+        slowest = std.num.max(slowest, t.ms)
+        if t.ms < 0 { safe += 1 }
+    }
+    if slowest > 20_000 { out.push(("slow", "An answer took ${slowest / 1000} seconds; the venue allows 45")) }
+    if safe >= 5 && safe * 50 > hour { out.push(("safe", "$safe of $hour turns in the last hour were played without thinking")) }
+    let broken: u64 = 0
+    for (_, n) in h.broken.entries() { broken += n }
+    if broken > 0 { out.push(("broken", "$broken broken lines in the records")) }
+    if saved_of(saved) is .Some((at, _, missing)) {
+        if now - at > LATE_MS { out.push(("copy", "The nightly copy is late")) }
+        if missing > 0 { out.push(("copy", "$missing lines are missing in the nightly copy")) }
+        let room = std.json.Cursor.new(saved).i64_or("room", 0) ?? 0
+        if room > 0 && room < 20_000_000_000 { out.push(("disk", "Only ${room / 1_000_000_000} GB left on the disk")) }
+    }
+    if m.total > 0 && m.free * 10 < m.total { out.push(("memory", "Only ${m.free / 1_000_000} MB of memory left")) }
+    out
+}

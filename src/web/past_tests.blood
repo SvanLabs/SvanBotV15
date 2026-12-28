@@ -31,7 +31,8 @@ test "hands are found newest first, page by page, each once" {
         let most = hands_json(dir.path(), Wanted.from("order=most"), ours)
         assert most.starts_with(r#"{"hands":[{"bot":""#) && most.ends_with(r#""more":false}"#)
         assert hands_json(dir.path(), Wanted.from("v=AB&day=1970-01-01&least=60"), ours).contains("b70")
-        for none in ["v=b", "day=2026-12-28", "cards=AK", "player=nobody", "end=show", "place=BTN", "before=5"] { assert hands_json(dir.path(), Wanted.from(none), ours) == r#"{"hands":[],"more":false}"# }
+        assert hands_json(dir.path(), Wanted.from("id=B70"), ours).contains("\"id\":\"b70\"")
+        for none in ["id=nothere", "v=b", "day=2026-12-28", "cards=AK", "player=nobody", "end=show", "place=BTN", "before=5"] { assert hands_json(dir.path(), Wanted.from(none), ours) == r#"{"hands":[],"more":false}"# }
     }
 }
 

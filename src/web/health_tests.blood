@@ -19,15 +19,20 @@ test "a broken line, a missing hand and a late copy show" {
         // Four turns of the last day, one of them safe; one hand written, one lost, two broken lines.
         assert out.contains("\"bots\":[[\"me\",4,1,1,1,2,${NOW - 5}]]")
         assert out.contains(r#"["Before the flop",2,10,30,30],["Flop",0,0,0,0],["Turn",0,0,0,0],["River",1,700,700,700]"#)
-        assert out.contains(r#""why":[["no cards",1]]"#) && out.contains(r#""events":[["#) && out.contains(r#""fit":null"#) && out.contains(r#""lines":7,"missing":0,"late":true}"#)
-        assert h.json(NOW, "{\"at\":${NOW - LATE_MS},\"lines\":7,\"missing\":0}", Machine {}).contains(r#""late":false}"#)
+        assert out.contains(r#""why":[["no cards",1]]"#) && out.contains(r#""events":[["#) && out.contains(r#""fit":null"#) && out.contains(r#""lines":7,"missing":0,"late":true,"room":0}"#)
+        assert h.json(NOW, "{\"at\":${NOW - LATE_MS},\"lines\":7,\"missing\":0}", Machine {}).contains(r#""late":false,"room":0}"#)
         assert h.json(NOW, "", Machine {}).contains(r#""saved":null"#) && h.json(NOW, "{\"at\":", Machine {}).contains(r#""saved":null"#)
+        assert out.contains(r#""doubles":0,"#)
         assert out.contains("[$long_ago,\"me\",\"Me\",\"\",\"no cards\"]") && out.contains("[$long_ago,\"me\",\"Me\",\"\",\"hand not saved\"]")
         assert h.json(NOW, "", Machine {}, "{\"at\":1}\n").contains(r#""fit":{"at":1},"#) && h.json(NOW, "", Machine {}, "{broken").contains(r#""fit":null"#)
         // Only what is new is read; the lost hand turning up late is no longer missing.
         std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":${NOW - 9},\"id\":\"kept\"}\nnonsense\n{\"t\":${NOW - 8},\"id\":\"lost\"}\n")?
         h.catch_up(dir.path(), NOW)?
         assert h.json(NOW, "", Machine {}).contains("[\"me\",4,1,2,0,2,${NOW - 5}]")
+        // The same hand once more.
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":${NOW - 9},\"id\":\"kept\"}\nnonsense\n{\"t\":${NOW - 8},\"id\":\"lost\"}\n{\"t\":${NOW - 8},\"id\":\"lost\"}\n")?
+        h.catch_up(dir.path(), NOW)?
+        assert h.json(NOW, "", Machine {}).contains(r#""doubles":1,"#)
         // A day later all of it is forgotten, but the broken lines are still in the files.
         h.catch_up(dir.path(), NOW + 2 * DAY_MS)?
         assert h.json(NOW + 2 * DAY_MS, "", Machine {}).contains(r#"["me",0,0,0,0,2,0]"#)

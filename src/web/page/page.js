@@ -193,7 +193,7 @@ const legend = parts => `<p class="legend">${parts.map(([name, colour]) => `<spa
 
 // A line chart over time. `lines` are { name, colour, values }, one value for each of `times`; null leaves a gap.
 const plots = new Map();
-function plot(id, times, lines, show, { floor = null, label = "" } = {}) {
+function plot(id, times, lines, show, { floor = null, label = "", marks = [] } = {}) {
   const all = lines.flatMap(l => l.values).filter(v => v != null), W = 600, H = 170;
   const least = Math.min(...all, 0), most = Math.max(...all, floor ?? 0), room = (most - least || 1) * .08;
   const low = least < 0 ? least - room : 0, high = most + room, start = times[0], end = times.at(-1);
@@ -202,7 +202,7 @@ function plot(id, times, lines, show, { floor = null, label = "" } = {}) {
   const levels = []; for (let v = Math.ceil(low / step) * step; v < high; v += step) levels.push(v);
   const path = l => { let pen = "M"; return l.values.map((v, i) => { if (v == null) { pen = "M"; return ""; } const at = `${pen}${x(times[i]).toFixed(1)},${y(v).toFixed(1)}`; pen = "L"; return at; }).join(""); };
   plots.set(id, { times, lines, show });
-  return `<div class="plot" data-plot="${id}" role="img" aria-label="${esc(label)}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">${levels.map(v => `<path class="${v === 0 ? "zero" : "rule"}" d="M0,${y(v).toFixed(1)}H${W}"/>`).join("")}${lines.map(l => `<path style="stroke:${l.colour}" d="${path(l)}"/>`).join("")}</svg>${levels.map(v => `<small class="level" style="top:${(y(v) / H * 100).toFixed(1)}%">${show(v)}</small>`).join("")}<i class="cursor" hidden></i></div>
+  return `<div class="plot" data-plot="${id}" role="img" aria-label="${esc(label)}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">${marks.filter(m => m > start && m < end).map(m => `<path class="moment" d="M${x(m).toFixed(1)},0V${H}"/>`).join("")}${levels.map(v => `<path class="${v === 0 ? "zero" : "rule"}" d="M0,${y(v).toFixed(1)}H${W}"/>`).join("")}${lines.map(l => `<path style="stroke:${l.colour}" d="${path(l)}"/>`).join("")}</svg>${levels.map(v => `<small class="level" style="top:${(y(v) / H * 100).toFixed(1)}%">${show(v)}</small>`).join("")}<i class="cursor" hidden></i></div>
     <p class="when"><small>${date(start)}</small><small>${date(end)}</small></p>`;
 }
 // One tip for the whole page: `data-tip` on anything, or the nearest moment of a line chart.
@@ -420,6 +420,22 @@ function drawDay() {
   draw(el("dayname"), `Last ${Math.max(...rows.map(r => r.hours))} hours`);
   draw(el("day"), sides(rows.sort((a, b) => b.value - a.value)));
 }
+// Each day of the season: what all bots won, the same without the luck of all-ins, and its two ends.
+function drawDays() {
+  if (state.owner && Date.now() - counted > 2 * MINUTE) askStats();
+  const rows = state.owner && stats?.days ? stats.rows.filter(r => r[0] === "day").reverse().slice(0, 7) : [];
+  el("daysbox").hidden = !rows.length;
+  if (!rows.length) return;
+  const at = ([chips, log, id, bot]) => id ? `<a href="#hands/${encodeURIComponent(log)}/${encodeURIComponent(id)}" title="${esc(proper(bot))}">${n(gain(chips), colour(chips))}</a>` : n(gain(chips), colour(chips));
+  table("days", [
+    { name: "Day", left: true, show: r => esc(r[1].slice(5)) },
+    { name: "Hands", get: r => r[2], show: r => num(r[2]) },
+    { name: "Chips", get: r => r[3], show: r => n(gain(r[3]), colour(r[3])) },
+    { name: "Without luck", hint: "All-ins counted as what they bring on average", get: r => r[7], show: r => n(gain(r[7]), colour(r[7])) },
+    { name: "Best hand", show: r => { const d = stats.days.find(d => d[0] === r[1]); return d ? at(d[1]) : "–"; } },
+    { name: "Worst hand", show: r => { const d = stats.days.find(d => d[0] === r[1]); return d ? at(d[2]) : "–"; } },
+  ], rows, { key: r => r[1] });
+}
 // Who does best and worst at our tables, whoever they took it from.
 function drawFoes() {
   const rows = state.rivals.filter(r => r.priced >= ENOUGH).sort((a, b) => b.net - a.net).map(r => ({ name: r.name, value: r.net, html: who(r.name) }));
@@ -603,7 +619,25 @@ function thoughts(b) {
   });
   return `<div><h2>${esc(upper(moveText(t.move)))}</h2><p class="dim">with ${spoken(b.hole)}${b.board ? `: ${named(b.hole + b.board)}` : ""}</p></div>
     <div><i class="chance" style="--p:${100 * t.win}%"></i><p><b>${percent(t.win, 1)}</b> to win when it decided${t.samples ? `, by ${num(t.samples)} trials` : ""}</p></div>
-    ${rows.length > 1 ? `<div><h3>Expected chips for each choice</h3>${rows.join("")}</div>` : ""}`;
+    ${rows.length > 1 ? `<div><h3>Expected chips for each choice</h3>${rows.join("")}</div>` : ""}${second(t)}${others(b)}`;
+}
+// Why this one: how much better it was than the next, and whether that is more than the trials can tell.
+function second(t) {
+  const took = t.options.find(o => o[0] === t.move), next = t.options.filter(o => o !== took).sort((a, b) => b[1] - a[1])[0];
+  if (!took || !next) return "";
+  const gap = took[1] - next[1], sure = 2 * Math.hypot(took[2], next[2]);
+  return `<p class="dim">${gap >= 0 ? `${num(gap)} chips better than ${esc(moveText(next[0]))}, the next best` : `${esc(moveText(next[0]))} looked ${num(-gap)} chips better, but the venue did not offer it as weighed`}${Math.abs(gap) <= sure ? "; so close that the trials can't tell them apart" : ""}.</p>`;
+}
+// What it thought the others held: 169 kinds of hands, three to a letter, as `minds.blood` writes them.
+const LETTERS64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", RANKS = "AKQJT98765432";
+function others(b) {
+  if (!b.think?.others?.length) return "";
+  return `<div class="minds"><h3>What it thought they held</h3>${b.think.others.map(([seat, share, grid]) => {
+    const name = b.seats.find(s => s.seat === seat)?.name ?? `seat ${Number(seat) + 1}`, step = k => LETTERS64.indexOf(String(grid)[k / 3 | 0]) >> (2 - k % 3) * 2 & 3;
+    const kind = k => { const row = k / 13 | 0, column = k % 13; return row === column ? RANKS[row] + RANKS[row] : row < column ? `${RANKS[row]}${RANKS[column]}s` : `${RANKS[column]}${RANKS[row]}o`; };
+    const likely = Array.from({ length: 169 }, (_, k) => k).filter(k => step(k) === 3).map(kind);
+    return `<figure><figcaption>${esc(name)}: about ${num(share)}% of all hands</figcaption><div class="grid13" role="img" aria-label="${esc(name)}, likeliest: ${likely.slice(0, 12).join(", ") || "nothing stands out"}">${Array.from({ length: 169 }, (_, k) => `<i class="s${step(k)}" data-tip="${kind(k)}: ${["hardly ever", "now and then", "often", "likeliest"][step(k)]}"></i>`).join("")}</div></figure>`;
+  }).join("")}<p class="dim">Its estimate at that moment, from what everyone could see. Pairs run down the middle, suited hands lie to the right.</p></div>`;
 }
 // The hand as a story, street by street.
 function story(b) {
@@ -1056,7 +1090,7 @@ const GROUPS = [
   ["bot", "By bot", null], ["first", "By what we did before the flop", ["Raised first", "Reraised", "Called a raise", "Called a reraise", "Limped", "Checked the big blind", "Folded", "Won without acting"]], ["place", "By place at the table", ["BTN", "CO", "HJ", "UTG", "SB", "BB"]],
   ["until", "By how far we went", ["Before the flop", "Flop", "Turn", "River", "Showdown"]],
   ["stack", "By stack at stake, in big blinds", ["under 50", "50 to 100", "100 to 200", "over 200"]],
-  ["players", "By players at the table", null], ["day", "By day (UTC)", null], ["hour", "By hour (UTC)", null], ["version", "By version", null],
+  ["players", "By players at the table", null], ["day", "By day (UTC)", null], ["hour", "By hour (UTC)", null], ["foe", "Against whom: the worst and the best for us", null], ["version", "By version", null],
 ];
 // Fewer hands than this say nothing yet.
 const THIN = 300;
@@ -1086,16 +1120,16 @@ function drawStats() {
   draw(el("grids"), GROUPS.map(([group, title, order]) => {
     const rows = counts.filter(r => r[0] === (statsOf && group !== "bot" ? `${statsOf}/${group}` : group) && r[2] > 0);
     if (!rows.length || group === "bot" && statsOf) return "";
-    if (order) rows.sort((a, b) => order.indexOf(a[1]) - order.indexOf(b[1])); else if (group === "bot") rows.sort((a, b) => b[4] - a[4]); else if (group === "version") rows.sort((a, b) => b[6] - a[6]); else rows.reverse();
+    if (order) rows.sort((a, b) => order.indexOf(a[1]) - order.indexOf(b[1])); else if (group === "bot") rows.sort((a, b) => b[4] - a[4]); else if (group === "foe") { rows.sort((a, b) => a[3] - b[3]); if (rows.length > 16) rows.splice(8, rows.length - 16); } else if (group === "version") rows.sort((a, b) => b[6] - a[6]); else rows.reverse();
     // One scale per table, from the rows that say something.
     const sure = rows.filter(r => r[2] >= THIN), scale = sure.length ? sure : rows, low = Math.min(0, ...scale.map(r => r[4] - r[5])), high = Math.max(1, ...scale.map(r => r[4] + r[5]));
     const part = v => Math.max(0, Math.min(100, v)).toFixed(1) + "%", at = v => part(100 * (v - low) / (high - low)), back = v => part(100 * (high - v) / (high - low));
     // Whether a version did better than the one before it, or whether it is too early to say.
     const against = group === "version" ? versions(rows) : "";
-    const label = name => group === "place" ? PLACE_NAME[name] ?? name : group === "bot" ? proper(name) : name;
+    const label = name => group === "foe" ? who(name) : group === "place" ? PLACE_NAME[name] ?? name : group === "bot" ? proper(name) : name;
     return `<section class="box" data-k="${group}"><header><h2>${title}</h2></header><table class="rates"><thead><tr><th></th><th>Hands</th><th>Chips</th><th>bb/100</th><th></th></tr></thead><tbody>${rows.map(([, name, hands, chips, rate, wide]) => {
       const tone = rate - wide > 0 ? "up" : rate + wide < 0 ? "down" : "";
-      return `<tr class="${hands < THIN ? "thin" : ""}"><td>${esc(label(name))}</td><td class="n">${num(hands)}</td><td class="n ${colour(chips)}">${gain(chips)}</td><td class="n">${gain(rate)} <small>±${num(wide)}</small></td><td><span class="range ${tone}" style="--zero:${at(0)};--from:${at(rate - wide)};--to:${back(rate + wide)};--at:${at(rate)}"><i></i><b></b></span></td></tr>`;
+      return `<tr class="${hands < THIN ? "thin" : ""}"><td>${group === "foe" ? label(name) : esc(label(name))}</td><td class="n">${num(hands)}</td><td class="n ${colour(chips)}">${gain(chips)}</td><td class="n">${gain(rate)} <small>±${num(wide)}</small></td><td><span class="range ${tone}" style="--zero:${at(0)};--from:${at(rate - wide)};--to:${back(rate + wide)};--at:${at(rate)}"><i></i><b></b></span></td></tr>`;
     }).join("")}</tbody></table>${against}</section>`;
   }).join(""));
 }
@@ -1109,13 +1143,19 @@ function versions(rows) {
 }
 
 /* ---- health: owner only, counted by the keeper every two minutes ---- */
-let health = null, examined = 0;
+let health = null, examined = 0, trend = [], entries = { doors: [], incidents: [], since: 0 };
 async function askHealth() {
   examined = Date.now();
   try {
     const reply = await fetch("/api/health", { cache: "no-store" });
     if (!reply.ok) throw new Error(await reply.text());
     health = await reply.json();
+    if (page === "health") {
+      const past = await fetch("/api/trend", { cache: "no-store" });
+      if (past.ok) trend = (await past.json()).points;
+    }
+    const log = await fetch("/api/doors", { cache: "no-store" });
+    if (log.ok) entries = await log.json();
     redraw();
   } catch (e) { tell(e.message || "The website did not answer."); }
 }
@@ -1134,6 +1174,9 @@ function checks(h) {
     copy ? [copy.late || copy.missing ? "bad" : "good", "Nightly copy off this server", `${before(copy.at)}, ${num(copy.lines)} lines checked${copy.missing ? `, ${num(copy.missing)} missing in the copy` : ""}${copy.late ? ". Last night's did not come through" : ""}`]
       : ["wait", "Nightly copy off this server", "no note of one yet"],
   ];
+  if (h.doubles) list.push(["wait", "Hands saved twice", num(h.doubles)]);
+  const grown = trend.length > 6 ? (trend.at(-1).logs - trend[0].logs) / (trend.at(-1).at - trend[0].at) * DAY : 0;
+  if (copy?.room) list.push([copy.room < 20e9 ? "bad" : copy.room < 60e9 ? "wait" : "good", "Room on the disk", `${size(copy.room)} at the last copy; the records are ${size(h.logs)}${grown > 0 ? ` and grow by ${size(grown * 1e6)} a day` : ""}`]);
   if (h.total) list.push([h.free < h.total / 10 ? "bad" : "good", "Memory", `${size(h.free)} of ${size(h.total)} free${h.used ? `, the bots use ${size(h.used)}` : ""}`]);
   if (h.started) list.push(["good", "The bots' program", `started ${before(h.started)}`]);
   const order = { bad: 0, wait: 1, good: 2 };
@@ -1170,6 +1213,8 @@ function drawHealth() {
     { name: "Broken lines", hint: "In the whole record, not only the last day", ...warn(5) },
     { name: "Last turn", get: b => b[6], show: b => b[6] ? before(b[6]) : "–" },
   ], health.bots, { key: b => b[0], none: "No records yet." });
+  drawTrends();
+  drawIncidents();
   draw(el("events"), health.events.map(([at, bot, log, hand, what]) => `<li><time class="n dim">${WHEN.format(at)}</time><span><b>${esc(proper(bot))}</b> ${what === "hand not saved" ? "a hand was not saved" : `played a turn safe: ${esc(what)}`}</span>${hand ? `<button data-log="${esc(log)}" data-hand="${esc(hand)}">See the hand</button>` : ""}</li>`).join("") || `<li>Nothing in the last day.</li>`);
   const fit = health.fit;
   draw(el("fitsub"), fit ? `${count(fit.hands, "hand")}, ${before(fit.at)}` : "");
@@ -1184,10 +1229,176 @@ function drawHealth() {
     { name: "Gap", get: h => Math.abs(h[3]), show: h => n(`${h[3] > 0 ? "+" : ""}${h[3].toFixed(1)} ± ${h[4].toFixed(1)}`, Math.abs(h[3]) > Math.max(3, h[4]) ? "down" : "") },
   ], fit.habits, { key: h => h[0] });
 }
+const SORTS = { data: ["safe", "lost", "broken", "copy"], machine: ["slow", "memory", "disk", "update"] };
+const DID = { "in": "Signed in", "wrong key": "Tried a wrong key", "out everywhere": "Signed out everywhere", pause: "Paused the bots", play: "Let the bots play", update: "Pressed an update button" };
+function drawIncidents() {
+  const want = el("inckind").value, open_ = entries.incidents.filter(x => !x.until);
+  const rows = entries.incidents.filter(x => !want || (want === "now" ? !x.until : want === "bot" ? x.kind.startsWith("bot ") : SORTS[want]?.includes(x.kind))).slice(0, 40);
+  draw(el("incsub"), open_.length ? `<span class="down">${count(open_.length, "is", "are")} not over</span>` : entries.incidents.length ? "none right now" : "none so far");
+  el("incseen").hidden = !entries.incidents.some(x => !x.seen);
+  draw(el("incidents"), rows.map(x => `<li><time class="n dim">${WHEN.format(x.from)}</time><span>${x.seen ? "" : `<i class="lamp ${x.until ? "wait" : "bad"}"></i>`}${esc(x.what)}</span><span class="dim">${x.until ? `over after ${span(x.until - x.from)}` : `for ${span(clock() - x.from)}`}</span></li>`).join("") || `<li>Nothing here.</li>`);
+  draw(el("doors"), entries.doors.slice(-12).reverse().map(x => `<li><time class="n dim">${WHEN.format(x.at)}</time><span>${x.what === "wrong key" ? `<i class="lamp wait"></i>` : ""}${DID[x.what] ?? esc(x.what)}</span><span class="dim cut">${esc(x.by)}</span></li>`).join("") || `<li>Nobody yet.</li>`);
+}
+const span = ms => ms < 90 * MINUTE ? count(Math.max(1, Math.round(ms / MINUTE)), "minute") : count(Math.round(ms / HOUR), "hour");
+async function press(path, sure) {
+  if (sure && !confirm(sure)) return false;
+  try {
+    const reply = await fetch(path, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "" });
+    tell(reply.ok ? "" : await reply.text());
+    return reply.ok;
+  } catch { tell("The website did not answer. Please try again."); return false; }
+}
+el("inckind").addEventListener("change", drawIncidents);
+el("incseen").addEventListener("click", async () => { if (await press("/seen")) { for (const x of entries.incidents) x.seen = true; drawIncidents(); } });
+el("outall").addEventListener("click", async () => { if (await press("/signout-everywhere", "Sign out every browser, this one too? You need the owner's key to come back.")) location.reload(); });
+// Points from before a restart of the program are kept, so a slow growth over days can be seen.
+function drawTrends() {
+  if (trend.length < 3) { draw(el("trendsub"), ""); draw(el("trends"), `<p class="dim">A point is added every ten minutes. The graphs start with the third.</p>`); return; }
+  const times = trend.map(p => p.at), marks = state.version.log.filter(e => e.kind === "installed").map(e => e.at), of = key => trend.map(p => p[key]);
+  const some = key => trend.map(p => p.turns ? p[key] : null), gb = mb => `${(mb / 1000).toFixed(1)} GB`;
+  draw(el("trendsub"), `a point every ten minutes, ${count(trend.length, "point")}; upright lines are updates`);
+  const box = (id, title, lines, show) => `<div><h3>${title}</h3>${legend(lines.map(l => [l.name, l.colour]))}${plot(id, times, lines, show, { label: `${title}, ${lines.map(l => `${l.name} now ${show(l.values.at(-1) ?? 0)}`).join(", ")}`, marks })}</div>`;
+  draw(el("trends"),
+    box("trend-ms", "Thinking time", [{ name: "Usual", colour: ONE, values: some("usual") }, { name: "Slow (1 in 20)", colour: TWO, values: some("slow") }], v => `${num(v)} ms`)
+    + box("trend-hands", "Hands an hour", [{ name: "All bots", colour: ONE, values: trend.map(p => p.hands * 6) }], num)
+    + box("trend-mem", "Memory", [{ name: "The bots", colour: ONE, values: of("used") }, { name: "Free", colour: TWO, values: of("free") }], gb)
+    + box("trend-cpu", "Processor, all 16 cores are 100%".replace("16 ", ""), [{ name: "Everything", colour: TWO, values: of("busy") }, { name: "The bots", colour: ONE, values: of("bots") }], v => `${num(v)}%`));
+}
 el("events").addEventListener("click", event => {
   const at = event.target.closest("[data-hand]");
   if (at) { location.hash = "#hands"; replay(at.dataset.log, at.dataset.hand); }
 });
+
+/* ---- the lab: what a job on the server left, for the owner ---- */
+let lab = null, asked_lab = 0;
+async function askLab() {
+  asked_lab = Date.now();
+  try {
+    const reply = await fetch("/api/lab", { cache: "no-store" });
+    if (!reply.ok) throw new Error(await reply.text());
+    lab = await reply.json();
+    redraw();
+  } catch (e) { tell(e.message || "The website did not answer."); }
+}
+const VERDICT = { kept: "good", solved: "good", dropped: "bad" };
+function drawLab() {
+  if (state.owner && Date.now() - asked_lab > 10 * MINUTE) askLab();
+  if (state.owner && Date.now() - counted > 2 * MINUTE) askStats();
+  const known = state.owner && lab;
+  el("labmore").hidden = el("labtools").hidden = !known;
+  if (!known) { draw(el("labsub"), ""); draw(el("tried"), ""); draw(el("labnote"), state.owner ? "Nothing here yet: the daily job on the server fills this page." : "This is for the owner. “Show our cards” opens it with the key."); return; }
+  const want = el("labkind").value, text = el("labfind").value.trim().toLowerCase(), sort = x => x === "solved" ? "kept" : x in VERDICT ? x : "other";
+  const rows = lab.experiments.filter(x => (!want || sort(x.verdict) === want) && (!text || Object.values(x).join(" ").toLowerCase().includes(text)));
+  draw(el("labsub"), `${count(rows.length, "experiment")}, as of ${date(lab.at)}`);
+  draw(el("labnote"), "Failed ones stay here with the reason, so nobody tries them twice.");
+  draw(el("tried"), rows.map(x => `<li><div><h3><i class="lamp ${VERDICT[x.verdict] ?? "wait"}"></i>${esc(x.name)}</h3><p>${esc(x.idea)}.</p><p><b>${esc(x.result)}</b></p><p class="dim">${esc(x.test)}. ${x.note ? `${esc(x.note)}.` : ""}</p></div><span class="dim">${esc(x.verdict)}<br>${esc(x.date)}</span></li>`).join("") || `<li>Nothing fits.</li>`);
+  const names = new Map(state.version.log.filter(e => e.kind === "installed").map(e => [e.text.split(" ")[1]?.slice(0, 7), e.text.replace("Installed ", "")]));
+  table("labversions", [
+    { name: "Version", left: true, show: r => names.has(r[1]) ? versionText(names.get(r[1])) : `<small>${esc(r[1])}</small>` },
+    { name: "Hands", get: r => r[2], show: r => num(r[2]) },
+    { name: "bb/100", hint: "As won, with the 95% interval", get: r => r[4], show: r => r[2] < THIN ? `<span class="dim">too few</span>` : `${n(gain(r[4]), colour(r[4]))} ± ${num(r[5])}` },
+    { name: "Without luck", hint: "All-ins counted as what they bring on average", get: r => r[8], show: r => r[2] < THIN ? "" : `${n(gain(r[8]), colour(r[8]))} ± ${num(r[9])}` },
+  ], stats ? stats.rows.filter(r => r[0] === "version").sort((a, b) => b[6] - a[6]) : [], { key: r => r[1], most: 12, none: "Counting..." });
+  table("nets", ["Net", "Fingerprint", "Job", "In use since", "Learned from", "Passes", "Seed"].map((name, i) => ({ name, left: true, show: r => esc(r[i]) })), lab.nets, { key: r => r[0] });
+  draw(el("gates"), lab.gates.map(g => `<li><span><i class="lamp ${g.state === "pass" ? "good" : "wait"}"></i>${esc(g.name)}: ${esc(g.state)}</span><span class="dim">${esc(g.why)}</span></li>`).join(""));
+}
+el("labkind").addEventListener("change", drawLab);
+el("labfind").addEventListener("input", drawLab);
+
+/* ---- one light for all of it ---- */
+function drawLight() {
+  el("light").hidden = !state.owner;
+  if (!state.owner) return;
+  if (Date.now() - examined > MINUTE) askHealth();
+  // Nothing heard, or heard long ago, is not "good".
+  const known = health && clock() - health.at < 10 * MINUTE, worst = known ? checks(health)[0][0] : "";
+  const hurt = entries.incidents.some(x => !x.until && !x.seen);
+  const away = state.bots.some(b => b.trouble && !resting(b) && !atTable(b));
+  const [lamp, word] = away ? ["bad", "A bot is not playing"] : !known ? ["", "Not known"] : state.paused ? ["wait", "Paused"] : worst === "bad" || hurt ? ["bad", "Needs a look"] : ["good", "All is well"];
+  draw(el("light"), `<i class="lamp ${lamp}"></i><span>${word}</span>`);
+  el("light").ariaLabel = `${word}. To the Health page`;
+}
+
+/* ---- search ---- */
+const PAGE_WORDS = { home: "season bots leaderboard days", table: "live cards thinking", players: "opponents rivals", hands: "replay history search", stats: "results place street version luck opponents", health: "errors backup memory trouble time", updates: "version install changelog", lab: "experiments nets gates versions research", help: "keys meaning explain question", about: "what is this source" };
+let sought = 0;
+function seek() {
+  el("seekfor").value = "";
+  draw(el("found"), "");
+  el("seek").showModal();
+  look();
+}
+async function look() {
+  const text = el("seekfor").value.trim().toLowerCase(), mine = ++sought, has = s => s.toLowerCase().includes(text);
+  const line = (html, what) => `<li>${html}<small class="dim">${what}</small></li>`;
+  const pages = PAGES.filter(p => has(p) || text.length > 2 && has(PAGE_WORDS[p] ?? "")).map(p => line(`<a href="#${p}" data-found>${upper(p)}</a>`, "page"));
+  const bots = text ? state.bots.filter(b => has(b.bot)).map(b => line(`<button data-found data-watch="${esc(b.bot)}">${esc(b.bot)}</button>`, "bot")) : [];
+  const names = new Map();
+  if (text) for (const x of [...state.bots.flatMap(b => b.seats), ...state.rivals, ...(state.season?.top ?? [])]) if (has(x.name)) names.set(x.name.toLowerCase(), x.name);
+  const people = [...names.values()].slice(0, 12).map(name => line(who(name), "player"));
+  const show = hands => { if (mine === sought) draw(el("found"), [...bots, ...people, ...hands, ...pages].join("") || `<li>Nothing found.</li>`); };
+  show([]);
+  // A hand's number: letters a to f, digits and dashes.
+  if (!state.owner || !/^[0-9a-f-]{6,}$/.test(text)) return;
+  try {
+    const reply = await fetch(`/api/hands?${new URLSearchParams({ id: text })}`, { cache: "no-store" });
+    if (reply.ok) show((await reply.json()).hands.slice(0, 8).map(h => line(`<a data-found href="#hands/${encodeURIComponent(h.log)}/${encodeURIComponent(h.id)}">${esc(proper(h.bot))}, ${WHEN.format(h.at)}</a>`, "hand")));
+  } catch { /* the rest was found without it */ }
+}
+el("seekopen").addEventListener("click", seek);
+el("seekfor").addEventListener("input", look);
+el("seek").addEventListener("keydown", event => { if (event.key === "Enter" && event.target === el("seekfor")) { event.preventDefault(); el("found").querySelector("a, button")?.click(); } });
+el("seek").addEventListener("click", event => {
+  const at = event.target.closest("[data-found], [data-who]");
+  if (event.target === el("seek") || at) el("seek").close();
+  if (at?.dataset.watch) { watched = at.dataset.watch; location.hash = "#table"; redraw(); }
+});
+addEventListener("keydown", event => {
+  if (event.key === "/" && state && !event.ctrlKey && !event.metaKey && !event.altKey && !document.querySelector("dialog[open]") && !event.target.closest?.("input, select, textarea")) { event.preventDefault(); seek(); }
+});
+
+/* ---- what Home shows ---- */
+const BOXES = { opsbox: "Operator panel", tiles: "The leader's numbers", moments: "Moments", season: "Season", crewbox: "Bots", foesbox: "Best and worst at our tables", board: "Leaderboard", daybox: "The last hours", daysbox: "Day by day" };
+const first_order = Object.keys(BOXES).map(id => el(id));
+let choice = { off: [], order: [] };
+try { choice = { ...choice, ...JSON.parse(localStorage.getItem("home") ?? "{}") }; } catch { /* private window, or not ours */ }
+// Boxes move among those of their own column.
+function arrange() {
+  const known = id => id in BOXES && el(id);
+  for (const id of Object.keys(BOXES)) el(id).classList.toggle("off", choice.off.includes(id));
+  for (const id of choice.order.filter(known)) el(id).parentNode.append(el(id));
+  // The buttons under all of it stay last.
+  el("home").append(...el("home").querySelectorAll(":scope > .halves, :scope > .row"));
+}
+function drawChoices() {
+  const ids = [...document.querySelectorAll(Object.keys(BOXES).map(id => `#${id}`).join())].map(x => x.id);
+  draw(el("choices"), ids.map(id => `<li data-k="${id}"><label class="check"><input type="checkbox" data-box="${id}" ${choice.off.includes(id) ? "" : "checked"}>${BOXES[id]}</label><button type="button" data-up="${id}" aria-label="${BOXES[id]} further up">&#8593;</button></li>`).join(""));
+}
+function keepChoice() {
+  arrange();
+  try { localStorage.setItem("home", JSON.stringify(choice)); } catch { /* private window: until it is closed */ }
+  drawChoices();
+}
+el("arrange").addEventListener("click", () => { drawChoices(); el("chooser").showModal(); });
+el("chosen").addEventListener("click", () => el("chooser").close());
+el("usualhome").addEventListener("click", () => { choice = { off: [], order: Object.keys(BOXES) }; keepChoice(); choice.order = []; try { localStorage.removeItem("home"); } catch { /* private window */ } });
+el("choices").addEventListener("change", event => {
+  const id = event.target.dataset.box;
+  if (!id) return;
+  choice.off = event.target.checked ? choice.off.filter(x => x !== id) : [...choice.off, id];
+  keepChoice();
+});
+el("choices").addEventListener("click", event => {
+  const id = event.target.closest("[data-up]")?.dataset.up;
+  if (!id) return;
+  const mates = [...el(id).parentNode.children].map(x => x.id).filter(x => x in BOXES), at = mates.indexOf(id);
+  if (at < 1) return;
+  [mates[at - 1], mates[at]] = [mates[at], mates[at - 1]];
+  choice.order = [...choice.order.filter(x => !mates.includes(x)), ...mates];
+  keepChoice();
+  el("choices").querySelector(`[data-up="${id}"]`)?.focus();
+});
+arrange();
 
 /* ---- updates ---- */
 // A version is one line: its id, then what it changes.
@@ -1291,8 +1502,8 @@ document.addEventListener("click", async event => {
 /* ---- pages and news ---- */
 const PAGES = Array.from(document.querySelectorAll("article"), a => a.id);
 const DRAW = {
-  home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawFoes(); },
-  table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, updates: drawUpdates,
+  home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawDays(); drawFoes(); },
+  table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, lab: drawLab, help() {}, about() {}, updates: drawUpdates,
 };
 let page = "home", asked = 0, linked = null;
 function drawAll() {
@@ -1300,6 +1511,7 @@ function drawAll() {
   if (!state) return;
   DRAW[page]();
   drawWho();
+  drawLight();
   // The mark on the menu and the box on the home page tell of a new version.
   if (page !== "updates") drawUpdates();
   count_on();

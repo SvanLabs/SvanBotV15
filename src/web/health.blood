@@ -30,6 +30,8 @@ pub struct Health {
     done: Map<str, i64> = Map.new<str, i64>(),
     /// From when on a bot's hands can be found by their id. Only for bots with older hands, saved without one.
     since: Map<str, i64> = Map.new<str, i64>(),
+    /// Hands that are in a log twice, seen in the last day.
+    doubles: u64 = 0,
     /// The bots' names at the venue by the names of their files.
     names: Map<str, str> = Map.new<str, str>(),
     /// All logs together, in bytes.
@@ -43,6 +45,10 @@ pub struct Machine {
     used: u64 = 0,
     free: u64 = 0,
     total: u64 = 0,
+    /// Processor time since the computer started, all of it and the idle part, and what the bots used, in hundredths of a second.
+    ticks: u64 = 0,
+    idle: u64 = 0,
+    own: u64 = 0,
 }
 
 /// One line of a decision log or a hand log. False when it is broken.
@@ -59,6 +65,7 @@ fn Health.take(mut h: Health, bot: str, decision: bool, line: str) -> bool {
         let at = c.i64_or("t", 0) ?? 0
         if id.is_empty() { h.since.insert(bot.clone(), std.i64.MAX) } else {
             if h.since.lookup(bot) == .Some(std.i64.MAX) { h.since.insert(bot.clone(), at) }
+            if h.done.contains("$bot $id") { h.doubles += 1 }
             h.done.insert("$bot $id", at)
         }
     }
@@ -181,10 +188,10 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
     for (reason, times) in reasons.entries() { why.push("[${quote(reason)},$times]") }
     why.sort()
     let copy = match saved_of(saved) {
-        .Some((at, lines, missing)) => "{\"at\":$at,\"lines\":$lines,\"missing\":$missing,\"late\":${now - at > LATE_MS}}",
+        .Some((at, lines, missing)) => "{\"at\":$at,\"lines\":$lines,\"missing\":$missing,\"late\":${now - at > LATE_MS},\"room\":${std.json.Cursor.new(saved).i64_or("room", 0) ?? 0}}",
         .None => "null",
     }
-    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"events\":[${std.text.join(told, ",")}],\"fit\":$fits,\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
+    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"events\":[${std.text.join(told, ",")}],\"fit\":$fits,\"doubles\":${h.doubles},\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
 }
 
 /// A whole file whose length the system doesn't tell, as those in `/proc`. Empty where there is none.
@@ -208,30 +215,59 @@ fn number_after(text: str, name: str) -> u64 {
     0
 }
 
-/// When a process started, from its `stat` line: the 22nd field, in hundredths of a second after `boot`.
-/// The program's name may hold spaces, so counting begins after its bracket.
-fn start_of(stat: str, boot: u64) -> i64 {
+/// Field `n` of a process's `stat` line. The program's name may hold spaces, so counting begins after its bracket.
+fn stat_field(stat: str, n: u64) -> u64 {
     let cut = stat.rfind(") ") ?? return 0
     let i: u64 = 3
     let rest: str = stat[cut + 2..stat.len()].clone()
     for word in rest.split(" ") {
-        if i == 22 { return ((std.num.parse_u64(word) ?? 0) * 10 + boot * 1000).to_i64() }
+        if i == n { return std.num.parse_u64(word.trim()) ?? 0 }
         i += 1
     }
     0
+}
+
+/// When a process started: the 22nd field, in hundredths of a second after `boot`. 0 when there is none.
+fn start_of(stat: str, boot: u64) -> i64 {
+    if stat.is_empty() { 0 } else { (stat_field(stat, 22) * 10 + boot * 1000).to_i64() }
+}
+
+/// All processor time and the idle part of it (idle and waiting for the disk), from the first line of `/proc/stat`.
+fn spent(stat: str) -> (u64, u64) {
+    let all: u64 = 0
+    let idle: u64 = 0
+    let i: u64 = 0
+    for line in stat.lines() {
+        for word in line.split(" ") {
+            if word.is_empty() || word == "cpu" { continue }
+            let x = std.num.parse_u64(word) ?? 0
+            // What guests used, fields 8 and 9, is in the first two already.
+            if i < 8 { all += x }
+            if i == 3 || i == 4 { idle += x }
+            i += 1
+        }
+        break
+    }
+    (all, idle)
 }
 
 /// Memory, and the bots' program of this same user: others may run a copy for a test.
 pub fn look_at_machine() -> Machine needs { std.sys.Fs } {
     let mem = proc_text("/proc/meminfo")
     let m = Machine { free: number_after(mem, "MemAvailable:") * 1024, total: number_after(mem, "MemTotal:") * 1024 }
+    let whole = proc_text("/proc/stat")
+    let (ticks, idle) = spent(whole)
+    m.ticks = ticks
+    m.idle = idle
     let me = number_after(proc_text("/proc/self/status"), "Uid:")
     let entries = std.sys.Fs.list("/proc") ?? return m
     for e in entries {
         if (std.num.parse_u64(e.name) ?? 0) == 0 || proc_text("/proc/${e.name}/comm").trim() != "svan" { continue }
         let status = proc_text("/proc/${e.name}/status")
         if number_after(status, "Uid:") != me { continue }
-        m.started = start_of(proc_text("/proc/${e.name}/stat"), number_after(proc_text("/proc/stat"), "btime "))
+        let stat = proc_text("/proc/${e.name}/stat")
+        m.started = start_of(stat, number_after(whole, "btime "))
+        m.own = stat_field(stat, 14) + stat_field(stat, 15)
         m.used = number_after(status, "VmRSS:") * 1024
     }
     m

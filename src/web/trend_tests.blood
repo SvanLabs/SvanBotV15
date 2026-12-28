@@ -1,0 +1,36 @@
+namespace svan.web
+
+test "a point every ten minutes, with what happened since, and it survives a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/web")?
+        let t = Trend.open(dir.path())
+        let h = Health { size: 5_000_000 }
+        for ms in [40i64, 10, 700, -1] { h.turns.push(Turn { bot: "me", at: NOW - 5, ms }) }
+        h.turns.push(Turn { bot: "me", at: NOW - STEP_MS, ms: 9000 })
+        h.done.insert("me a", NOW - 9)
+        h.done.insert("me b", NOW - STEP_MS)
+        let was = Machine { started: 7, ticks: 1000, idle: 800, own: 100 }
+        let m = Machine { started: 7, used: 2_500_000_000, free: 9_000_000, ticks: 2000, idle: 1300, own: 350 }
+        assert t.add(h, m, was, NOW)
+        assert t.points[0] == Point { at: NOW, turns: 4, safe: 1, usual: 40, slow: 700, slowest: 700, hands: 1, used: 2500, free: 9, logs: 5, busy: 50, bots: 25 }
+        // Too early for the next one, but not with a clock that was set back.
+        assert !t.add(h, m, m, NOW + STEP_MS - 1) && t.add(h, m, m, NOW - 1)
+        // A restart of the bots or of the computer: the counters say nothing then.
+        assert t.add(h, Machine { started: 8, ticks: 2100, idle: 1400, own: 5 }, m, NOW + STEP_MS) && t.points[2].bots == 0 && t.points[2].busy == 0
+        assert t.add(h, Machine { ticks: 5 }, m, NOW + 2 * STEP_MS) && t.points[3].busy == 0
+        std.sys.write_text("${dir.path()}/web/trend.json", std.json.encode(t))?
+        assert Trend.open(dir.path()).points == t.points
+        std.sys.write_text("${dir.path()}/web/trend.json", "{\"points\":[{")?
+        assert Trend.open(dir.path()).points.is_empty() && std.sys.Fs.exists("${dir.path()}/web/trend.json.damaged")?
+        // A season fits, and the oldest go first.
+        for i in 0..POINTS + 5 { let _ = t.add(h, m, m, NOW + (i.to_i64() + 9) * STEP_MS) }
+        assert t.points.len() == POINTS && t.points[0].at > NOW
+    }
+}
+
+test "processor time is read from the first line, idle and waiting apart" {
+    assert spent("cpu  10 5 20 100 7 1 2 0 50 60\ncpu0 1 1 1 1\n") == (145, 107)
+    assert spent("") == (0, 0) && stat_field("77 (a b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13", 14) == 11
+}

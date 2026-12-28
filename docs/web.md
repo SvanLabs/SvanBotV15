@@ -29,6 +29,8 @@ behind a private network, not on the open internet.
 | `src/web/past.blood` | All hands for the owner: `/api/hands` (by bot, place, end, size, player; 50 at a time) and `/api/hand` (one hand with every thought) |
 | `src/web/stats.blood` | Stats for the owner, `/api/stats`: every hand of the season once, by bot, place, street, stack, players, day and version |
 | `src/web/health.blood` | Health for the owner, `/api/health`: thinking times, turns played safe, missing hands, broken lines, the nightly copy and memory, over the last day |
+| `src/web/trend.blood` | One point every ten minutes, `/api/trend`: thinking times, hands, memory, processor; kept for a season in `<data>/web/trend.json` |
+| `src/web/incidents.blood`, `src/web/doors.blood` | Incidents that the keeper opens and closes; who signed in and what the buttons did; signing out everywhere |
 | `src/web/keeper.blood` | Every two minutes: public standings, the season so far, reads, into `<data>/web/known.json` |
 | `src/web/site.blood`, `main.blood` | Routes, sign-in, start-up |
 | `src/web/push.blood` | Tells every open page what changed, about 30 ms after a bot wrote it |
@@ -58,6 +60,19 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
   the log's actions; what the bot thought comes from its decision log.
 - **Stats** (owner only): big blinds won per 100 hands with a 95% interval, from the hand logs. Hands without a time may be last season's
   and are left out; so the count is below the venue's. Held against the venue over the same 14 hours, every bot's result was within 1.4%.
+- **Search** (key `/`): pages, bots, players, and for the owner a hand by the beginning of its number. Enter opens the first.
+- **The light** (owner only): the worst of the Health checks, on every page. It says "Not known" when the numbers are older than ten minutes.
+- **Home** can hide and move its boxes; the choice stays in the browser. Troubles and updates can't be hidden.
+- **Day by day** and **Against whom** (owner only): from the hand logs; what a hand brought is shared among those it came from or went to,
+  as `svan.sim.foes` does.
+- **Incidents** (owner only, on Health): a bot away for five minutes, slow answers, many safe turns, broken lines, a late or partial copy,
+  little memory or disk. One closes only when its check is good again; "I have seen them" only puts out the light.
+- **Sign out everywhere** ends all sign-ins from before that moment; the owner's live stream gets a new name, so open pages hear nothing more.
+- **What it thought they held** (owner only, live and in the replay): the 169 kinds of hands in four steps for each opponent, as
+  `src/engine/minds.blood` logs them with the decision. An estimate at that moment, never what they really had.
+- **Lab** (owner only): nets, versions, experiments with the failed ones, gates. A job on the server writes `SVAN_LAB` (`/srv/svan/lab.json`).
+- **Help** and **About** are for everyone. Every address is in [api.md](api.md).
+- `tools/browser_check.mjs` opens every page in a real browser, part of `tools/validate.sh` where there is one.
 - **Pause** (owner only, on Home): leaves `<data>/web/paused`. Each bot finishes its hand, leaves the table and rests until the file is
   gone, also through restarts and updates. Not possible while a new version is on trial.
 - **Hands** (owner only): by bot, place, ending, size, our cards, day, version and player, newest or biggest first; `#hands/LOG/ID` opens one.

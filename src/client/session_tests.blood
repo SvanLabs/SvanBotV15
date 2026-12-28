@@ -754,16 +754,30 @@ test "a restarted bot goes on in the running hand as after a lost connection" {
     let _ = s.seat.seen("t1", 7, 2_000)
     let kept = s.running(1_000_000)
     let again = Session.new(5000, "u")
-    again.resume(kept, 1_030_000)
-    // Only what it missed is asked for.
-    let out = sent(again.connected(0))
-    assert out.contains(r#"{"type":"resync_request","table_id":"t1","last_table_seq":7}"#)
-    let .Some(spot) = spot_of(again.handle(BACK, 1_000)) else { assert false; return }
+    // The clock of a program that runs on a computer started days ago.
+    let clock: u64 = 500_000_000
+    again.resume(kept, 1_030_000, clock)
+    // Only what it missed is asked for, and it does not queue for another table.
+    let out = sent(again.connected(clock + 5_000))
+    assert out.len() == 2 && out.contains(r#"{"type":"resync_request","table_id":"t1","last_table_seq":7}"#)
+    let .Some(spot) = spot_of(again.handle(BACK, clock + 5_100)) else { assert false; return }
     let _ = s.connected(30_000)
     let .Some(same) = spot_of(s.handle(BACK, 31_000)) else { assert false; return }
     assert "$spot" == "$same" && spot.call == 50 && spot.acts.len() == 1
-    // Between hands there is nothing to keep.
+    // At no table there is nothing to keep.
     assert Session.new(5000, "t").running(5) == ""
+}
+
+test "a bot restarted between hands follows the hand that began without it" {
+    let s = seated()
+    let _ = s.seat.seen("t1", 4, 2_000)
+    let clock: u64 = 500_000_000
+    let again = Session.new(5000, "u")
+    again.resume(s.running(1_000_000), 1_010_000, clock)
+    assert sent(again.connected(clock + 5_000)).contains(r#"{"type":"resync_request","table_id":"t1","last_table_seq":4}"#)
+    let missed = r#"[{"type":"hand_start","hand_id":"h1","table_seq":5,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h1","table_seq":6,"seat":0,"name":"alice","action":"raise","amount":60,"street":"preflop","stack_before":2000,"stack_after":1940}]"#
+    let .Some(spot) = spot_of(again.handle(BACK.replace("\"replayed_events\":[]", "\"replayed_events\":$missed"), clock + 5_100)) else { assert false; return }
+    assert spot.players.len() == 3 && spot.acts.len() == 1 && spot.call == 50
 }
 
 test "a running hand that is old, damaged or another one is not believed" {
@@ -773,23 +787,35 @@ test "a running hand that is old, damaged or another one is not believed" {
     // Too old, from the future, cut short, empty.
     for (text, now) in [(kept.clone(), 1_000_000 + HELD_MS + 1), (kept.clone(), 999_999), (kept[0..kept.len() / 2].clone(), 1_000_001), ("", 1_000_001)] {
         let q = Session.new(5000, "u")
-        q.resume(text, now)
+        q.resume(text, now, 500_000_000)
         assert q.table.hand.is_none() && q.seat.table.is_empty()
     }
     // The venue is in another hand by now: that one is not known from its start, so it is played safe.
     let q = Session.new(5000, "u")
-    q.resume(kept, 1_000_001)
-    let _ = q.connected(0)
-    assert spot_of(q.handle(BACK.replace("\"h1\"", "\"h2\""), 1_000)).is_none()
+    q.resume(kept, 1_000_001, 500_000_000)
+    let _ = q.connected(500_001_000)
+    assert spot_of(q.handle(BACK.replace("\"h1\"", "\"h2\""), 500_002_000)).is_none()
     // Somebody acted that we did not see: the pot says so.
     let q = Session.new(5000, "u")
-    q.resume(kept, 1_000_001)
-    let _ = q.connected(0)
-    assert spot_of(q.handle(BACK.replace("\"pot\":90", "\"pot\":190"), 1_000)).is_none()
+    q.resume(kept, 1_000_001, 500_000_000)
+    let _ = q.connected(500_001_000)
+    assert spot_of(q.handle(BACK.replace("\"pot\":90", "\"pot\":190"), 500_002_000)).is_none()
 }
 
 test "a turn that does not say of which hand gets no answer" {
     let s = dealt()
     assert feed(mut s, TURN.replace("\"hand_id\":\"h1\",", "")).is_empty()
     assert !feed(mut s, TURN).is_empty()
+}
+
+test "a player who left while our line was down is not dealt into the next hand" {
+    let s = dealt()
+    let _ = s.seat.seen("t1", 7, 2_000)
+    let _ = s.connected(30_000)
+    // Alice is gone. The venue tells of the new hand and of who sits there now, not of her leaving.
+    let back = r#"{"type":"resync_response","table_id":"t1","to_table_seq":15,"replayed_events":[{"type":"hand_start","hand_id":"h2","table_seq":15,"dealer_seat":4,"blinds":{"small_blind":10,"big_blind":20}}],"snapshot":{"hand_id":"h2","street":"preflop","dealer_seat":4,"big_blind":20,"pot":30,"actor_seat":2,"seats":[{"seat":0,"status":"empty"},{"seat":2,"name":"me","stack":1990,"bet":10,"status":"active","in_hand":true},{"seat":4,"name":"carol","stack":2980,"bet":20,"status":"active","in_hand":true}],"hero":{"seat":2,"hole_cards":["Ah","Kd"],"turn_token":"k2","valid_actions":[{"action":"fold"},{"action":"call","amount":10}]}}}"#
+    let .Some(spot) = spot_of(s.handle(back, 31_000)) else { assert false; return }
+    assert spot.players.len() == 2 && spot.players[0].seat == 2 && spot.players[1].seat == 4
+    assert spot.players[0].post == 10 && spot.players[1].post == 20 && spot.players[1].stack == 3000
+    assert svan.engine.Replay.start(spot.players, spot.button, spot.big_blind).is_some()
 }

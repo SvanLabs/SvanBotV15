@@ -60,3 +60,20 @@ test "a crash before the answer is sent: the restarted bot answers once, with th
     let answered = c_sent(again.answer(.Call))
     assert answered.len() == 1 && answered[0].contains(r#""turn_token":"k9""#)
 }
+
+/// The venue took the answer, then we crashed. It refuses the second one, and may do so with a code
+/// we don't know: then one safe answer more, and silence after that, however often it refuses.
+test "a restarted bot whose answer was already taken does not go on answering" {
+    for code in ["action_rejected", "invalid_turn_token"] {
+        let again = c_blind()
+        again.recall(c_dealt().view("me", 5, false))
+        assert c_thinks(c_feed(mut again, C_BLIND_TURN))
+        assert c_sent(again.answer(.Call)).len() == 1
+        let refusal = "{\"type\":\"action_rejected\",\"code\":\"$code\",\"hand_id\":\"h1\"}"
+        let more: u64 = 0
+        for _ in 0..5u64 { more += c_sent(c_feed(mut again, refusal)).len() }
+        assert more == (if code == "action_rejected" { 1 } else { 0 })
+        // The same turn once more, as after another resync: it has had its answer.
+        assert c_feed(mut again, C_BLIND_TURN).is_empty()
+    }
+}

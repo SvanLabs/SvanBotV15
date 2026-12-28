@@ -21,6 +21,8 @@ pub struct Wanted {
     /// A day (UTC) as "2026-12-28", and the beginning of a version's name.
     pub day: str = "",
     pub v: str = "",
+    /// The beginning of the hand's number.
+    pub id: str = "",
     /// The most chips won or lost first, instead of the newest. One page only.
     pub most: bool = false,
     /// Only what ended before this, Unix milliseconds: the next page.
@@ -37,6 +39,7 @@ pub fn Wanted.from(query: str) -> Wanted {
         cards: http.Form.get_cloned(q, "cards") ?? "",
         day: http.Form.get_cloned(q, "day") ?? "",
         v: std.text.lower(http.Form.get_cloned(q, "v") ?? ""),
+        id: std.text.lower(http.Form.get_cloned(q, "id") ?? ""),
         most: http.Form.get_cloned(q, "order") == .Some("most"),
         least: std.num.parse_i64(http.Form.get_cloned(q, "least") ?? "") ?? 0,
         before: std.num.parse_i64(http.Form.get_cloned(q, "before") ?? "") ?? 0,
@@ -135,6 +138,7 @@ fn day_of(at: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: at 
 
 fn Wanted.fits(w: Wanted, h: Hand) -> bool {
     if !w.cards.is_empty() && !holds(h.hole, w.cards) { return false }
+    if !w.id.is_empty() && !std.text.lower(h.id).starts_with(w.id) { return false }
     if !w.day.is_empty() && day_of(h.at) != w.day { return false }
     if !w.v.is_empty() && !h.v.starts_with(w.v) { return false }
     if !w.bot.is_empty() && std.text.lower(h.bot) != w.bot { return false }
@@ -187,7 +191,7 @@ pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.F
         let .Some(i) = next else { break }
         let line = reels[i].lines[reels[i].left].clone()
         // Names are in the line as they are, so most hands without the player need no reading.
-        if w.player.is_empty() || std.text.lower(line).contains(w.player) {
+        if (w.player.is_empty() || std.text.lower(line).contains(w.player)) && (w.id.is_empty() || line.contains(w.id)) {
             if hand_of(reels[i].log, line, ours) is .Some(h) {
                 if w.fits(h) {
                     if out.len() == AT_ONCE && !w.most {

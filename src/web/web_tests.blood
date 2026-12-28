@@ -118,7 +118,7 @@ test "signing in: a wrong key gets nothing, the right one shows the cards" {
         let data = fs.path()
         std.sys.Fs.make_dir_all("$data/live")?
         std.sys.Fs.write_atomic("$data/live/Svanar.json", LIVE.replace("1000000", "${std.sys.Clock.wall().ns / 1_000_000}"))?
-        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }) } {
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json") } {
             assert http.call(.Get, "/").status == 200
             assert !body(http.call(.Get, "/api/state")).contains("AhKs")
             assert http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded", "key=nope").status == 403
@@ -180,7 +180,7 @@ test "only the owner pauses the bots, not during a trial, and pressing twice cha
         let data = fs.path()
         for dir in ["next", "desk", "web"] { std.sys.Fs.make_dir_all("$data/$dir")? }
         std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(svan.update.Status { live: "aaaa Old" }))?
-        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }) } {
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json") } {
             let here = "Host: svanbot\r\nOrigin: http://svanbot\r\n"
             let mine = "$here${signed_in()}\r\n$FORM"
             assert http.call(.Post, "/play", "$here$FORM", "act=pause").status == 403 && !svan.client.paused(data)
@@ -195,6 +195,37 @@ test "only the owner pauses the bots, not during a trial, and pressing twice cha
     }
 }
 
+test "signing out everywhere ends older sign-ins, and the log tells who came without telling a key" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        provide { std.sys.Clock.Test, Site(data, KEY, assets(), Updates {}, "$data/lab.json") } {
+            let here = "Host: svanbot\r\nOrigin: http://svanbot\r\nUser-Agent: Fox<b>${"x".repeat(300)}\r\n"
+            std.sys.Clock.TestControl.advance(std.time.seconds(900))
+            let mine = "$here${signed_in()}\r\n$FORM"
+            assert http.call(.Get, "/api/doors", here).status == 403 && http.call(.Post, "/signout-everywhere", "$here$FORM", "").status == 403
+            assert http.call(.Get, "/api/doors", mine).status == 200 && signed_out_at(data) == 0
+            // Wrong keys leave one line, however many there are, and never keep the owner out.
+            for _ in 0..9 { assert http.call(.Post, "/login", "$here$FORM", "key=wrong").status == 403 }
+            assert http.call(.Post, "/login", "$here$FORM", "key=$KEY").status == 303
+            // The first is `signed_in` above.
+            assert doors(data).len() == 3 && doors(data)[1].what == "wrong key" && doors(data)[2].what == "in" && doors(data)[2].by.len() == 120
+            std.sys.Clock.TestControl.advance(std.time.seconds(5))
+            assert http.call(.Post, "/signout-everywhere", mine, "").status == 202
+            assert http.call(.Get, "/api/doors", mine).status == 403 && http.call(.Get, "/api/hands", mine).status == 403
+            assert owner_topic(data) != "owner 0"
+            let text = std.sys.Fs.read_text("$data/web/doors.jsonl")?
+            assert !text.contains(KEY) && !text.contains("svan15") && text.contains("out everywhere")
+            // Signing in again works.
+            std.sys.Clock.TestControl.advance(std.time.seconds(5))
+            let again = http.call(.Post, "/login", "$here$FORM", "key=$KEY").header("Set-Cookie") ?? ""
+            assert http.call(.Get, "/api/doors", "${here}Cookie: ${again.split(";")[0]}").status == 200
+        }
+    }
+}
+
 test "another website can't press the owner's buttons" {
     provide { std.sys.Host } {
         let fs = std.r#test.TempDir.with_prefix("web")?
@@ -203,7 +234,7 @@ test "another website can't press the owner's buttons" {
         for dir in ["next", "desk"] { std.sys.Fs.make_dir_all("$data/$dir")? }
         std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(svan.update.Status { live: "aaaa Old" }))?
         std.sys.Fs.write_atomic("$data/next/version", "bbbb New\n")?
-        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }) } {
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json") } {
             let mine = "Host: svanbot\r\n${signed_in()}\r\n$FORM"
             for from in ["", "Origin: null\r\n", "Origin: http://evil.example\r\n", "Origin: http://svanbot:9000\r\n", "Origin: http://svanbot.evil.example\r\n"] {
                 assert http.call(.Post, "/update", "$from$mine", "act=install&id=bbbb").status == 403
@@ -221,7 +252,7 @@ test "another website can't press the owner's buttons" {
 
 test "signing in ends after 30 days, says so, and works again with the same key" {
     provide { std.sys.Host } {
-        provide { std.sys.Clock.Test, Site("/nowhere", KEY, assets(), Updates {}) } {
+        provide { std.sys.Clock.Test, Site("/nowhere", KEY, assets(), Updates {}, "/nowhere") } {
             let first = signed_in()
             assert body(http.call(.Get, "/api/state", first)).contains(r#""owner":true,"until":2592000000,"ended":false"#)
             std.sys.Clock.TestControl.advance(std.time.seconds(30 * 86_400 - 1))
@@ -240,7 +271,7 @@ test "signing in ends after 30 days, says so, and works again with the same key"
 
 test "signing out takes the cookie away" {
     provide { std.sys.Host } {
-        provide { Site("/nowhere", KEY, assets(), Updates {}) } {
+        provide { Site("/nowhere", KEY, assets(), Updates {}, "/nowhere") } {
             let out = http.call(.Post, "/logout", "Host: a\r\nOrigin: http://a\r\n${signed_in()}")
             let cookie = out.header("Set-Cookie") ?? ""
             assert out.status == 204 && cookie.starts_with("svan15=;") && cookie.contains("Max-Age=0") && cookie.contains("Path=/")
@@ -269,7 +300,7 @@ test "a player's profile is for the owner, by any spelling of the name" {
         people.players.insert("<b>eve</b> & co", Profile { hands: 7 })
         people.board.insert("far", Rank { rank: 9, name: "Far", score: 1 })
         std.sys.Fs.write_atomic("$data/web/players.json", std.json.encode(people))?
-        provide { Site(data, KEY, assets(), Updates {}) } {
+        provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json") } {
             let eve = "/api/player?name=%3CB%3EEve%3C%2FB%3E+%26%20co"
             let no = http.call(.Get, eve)
             assert no.status == 403 && !body(no).contains("hands")
@@ -298,7 +329,7 @@ test "the stream tells only what changed, and guests nothing private" {
 
 test "a page that asks for the stream gets one, and the rest of the site still answers" {
     let data = "/nowhere"
-    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}), Site(data, KEY, assets(), Updates {}), Live(KEY) } {
+    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}), Site(data, KEY, assets(), Updates {}, "$data/lab.json"), Live(KEY, data) } {
         let r = http.call_exchange(http.TestReq.get("/api/stream"))
         assert r.status == 200 && r.header("content-type") == .Some("text/event-stream")
         assert http.call_exchange(http.TestReq.get("/")).status == 200
