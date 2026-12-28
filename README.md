@@ -1,7 +1,4 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/banner-dark.svg">
-  <img alt="SvanBot V15: a six-max no-limit hold'em bot for OpenPoker.ai, written from scratch in Blood" src="docs/readme/banner-light.svg" width="100%">
-</picture>
+<img alt="SvanBot V15: a six-max no-limit hold'em bot for OpenPoker.ai, written from scratch in Blood" src="docs/readme/banner.webp" width="100%">
 
 <p align="center">
   <a href="https://github.com/SvanLabs/SvanBotV15/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SvanLabs/SvanBotV15/actions/workflows/ci.yml/badge.svg?branch=main"></a>
