@@ -16,7 +16,7 @@ test "each hand counts once in every table, with its interval" {
         let s = Stats {}
         s.catch_up(dir.path(), ["me"], 1000)?
         let text = s.json(9)
-        assert text.starts_with(r#"{"at":9,"unknown":0,"bad":2,"undated":1,"days":[["2026-12-27",[30,"Me","h1","me"],[-50,"Me","h1","me"]]],"rows":["#)
+        assert text.starts_with(r#"{"at":9,"unknown":0,"bad":1,"undated":1,"days":[["2026-12-27",[30,"Me","h1","me"],[-50,"Me","h1","me"]]],"rows":["#)
         // +1.5 and -2.5 big blinds: -50 a hundred hands, and two hands say nothing: ± 392.
         assert text.contains(r#"["all","all",2,-20,-50,392,1798390000500,"#) && text.contains(r#"["place","BTN",2,"#) && text.contains(r#"["until","Before the flop",2,"#)
         assert text.contains(r#"["stack","100 to 200",2,"#) && text.contains(r#"["players","4",2,"#) && text.contains(r#"["bot","me",2,"#) && text.contains(r#"["day","2026-12-27",2,"#)

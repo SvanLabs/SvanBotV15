@@ -77,7 +77,7 @@ pub struct Stats {
     rows: Map<str, Sum> = Map.new<str, Sum>(),
     /// How far each log was read, in bytes.
     seen: Map<str, u64> = Map.new<str, u64>(),
-    /// Hands whose result the log can't tell, and lines that are no hand of ours.
+    /// Hands whose result the log can't tell, and lines that are no hand at all.
     unknown: u64 = 0,
     bad: u64 = 0,
     /// Hands without a time: they may belong to the season before.
@@ -162,10 +162,8 @@ fn Stats.count(mut s: Stats, line: str, ours: Vec<str>, log: str) {
     }
     let me: Option<u64> = .None
     for i in 0..h.players.len() { if ours.contains(std.text.lower(h.players[i].name)) { me = .Some(i) } }
-    let .Some(hero) = me else {
-        s.bad += 1
-        return
-    }
+    // A hand we only watched, having just sat down, is none of ours.
+    let .Some(hero) = me else { return }
     let c = std.json.Cursor.new(line)
     let at = c.i64_or("t", 0) ?? 0
     if at <= 0 { s.undated += 1 }
