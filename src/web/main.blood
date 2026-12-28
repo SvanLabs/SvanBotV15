@@ -38,6 +38,7 @@ priv fn run()
         api: setting("SVAN_API", defaults.api),
         saved: setting("SVAN_SAVED", defaults.saved),
         fit: setting("SVAN_FIT", defaults.fit),
+        lab: setting("SVAN_LAB", defaults.lab),
         port: (std.num.parse_u64(setting("SVAN_WEB_PORT", "")) ?? 8015).to_u16(),
         open: std.sys.Env.var("SVAN_WEB_OPEN") is .Some(_),
     }
@@ -51,7 +52,7 @@ priv fn run()
         scope {
             let keeper = fork { keep(cfg.clone()) }
             let news = fork { pulse(cfg.data.clone(), up) }
-            let served = provide { Site(cfg.data.clone(), key, files, up), Live(key) } {
+            let served = provide { Site(cfg.data.clone(), key, files, up, cfg.lab.clone()), Live(key, cfg.data.clone()) } {
                 try serve(cfg.port, options)
             }
             std.tasks.Task.cancel(move news)

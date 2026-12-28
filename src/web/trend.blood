@@ -1,0 +1,79 @@
+/// How the bots did over the season: one point every ten minutes, kept in `<data>/web/trend.json` through restarts
+/// and updates. For the owner's graphs on the Health page. A point says what happened in the ten minutes before it.
+namespace svan.web
+
+const STEP_MS: i64 = 600_000
+/// Two weeks and a bit.
+const POINTS: u64 = 2200
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Point {
+    /// Unix milliseconds.
+    pub at: i64 = 0,
+    /// Turns, those played safe, and the usual, slow (one in 20 is slower) and slowest answer in milliseconds.
+    pub turns: i64 = 0,
+    pub safe: i64 = 0,
+    pub usual: i64 = 0,
+    pub slow: i64 = 0,
+    pub slowest: i64 = 0,
+    /// Hands finished.
+    pub hands: i64 = 0,
+    /// Megabytes: the bots' program, free memory, and all logs.
+    pub used: i64 = 0,
+    pub free: i64 = 0,
+    pub logs: i64 = 0,
+    /// Parts of a hundred of all processor cores: everything, and the bots alone.
+    pub busy: i64 = 0,
+    pub bots: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct Trend {
+    pub points: Vec<Point> = [],
+}
+
+/// Reads what was kept. A file that makes no sense is set aside, not written over.
+pub fn Trend.open(data: str) -> Trend needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "$data/web/trend.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return Trend {} }
+    std.json.decode<Trend>(std.sys.Fs.read_text(path) ?? "") ?? {
+        std.sys.Stdio.eprintln("trend.json is damaged: kept as trend.json.damaged")
+        std.sys.Fs.rename(path, "$path.damaged") ?? ()
+        Trend {}
+    }
+}
+
+/// Adds a point when ten minutes have passed since the last one. Says whether it did.
+pub fn Trend.add(mut t: Trend, h: Health, m: Machine, was: Machine, now: i64) -> bool {
+    let last: i64 = if t.points.is_empty() { 0 } else { t.points[t.points.len() - 1].at }
+    // A clock set back must not stop it for ever.
+    if now - last < STEP_MS && now >= last { return false }
+    let ms: Vec<i64> = []
+    let p = Point { at: now, logs: mega(h.size), used: mega(m.used), free: mega(m.free) }
+    for x in h.turns {
+        if x.at <= now - STEP_MS || x.at > now { continue }
+        p.turns += 1
+        if x.ms < 0 { p.safe += 1 } else { ms.push(x.ms) }
+    }
+    for (_, at) in h.done.entries() { if at > now - STEP_MS && at <= now { p.hands += 1 } }
+    ms.sort()
+    p.usual = pct_of(ms, 50) ?? 0
+    p.slow = pct_of(ms, 95) ?? 0
+    p.slowest = pct_of(ms, 100) ?? 0
+    // Counters start anew with the computer and with the program.
+    if m.ticks > was.ticks && m.idle >= was.idle {
+        let all = m.ticks - was.ticks
+        p.busy = (100 - std.num.min((m.idle - was.idle) * 100 / all, 100)).to_i64()
+        if m.started == was.started && m.own >= was.own { p.bots = std.num.min((m.own - was.own) * 100 / all, 100).to_i64() }
+    }
+    t.points.push(p)
+    let extra: u64 = if t.points.len() > POINTS { t.points.len() - POINTS } else { 0 }
+    if extra > 0 {
+        let kept: Vec<Point> = []
+        for i in extra..t.points.len() { kept.push(t.points[i]) }
+        t.points = kept
+    }
+    true
+}
+
+fn mega(bytes: u64) -> i64 { (bytes / 1_000_000).to_i64() }

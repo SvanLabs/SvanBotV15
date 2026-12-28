@@ -1,0 +1,41 @@
+namespace svan.engine
+
+/// The step of kind `at` in a grid.
+priv fn step(grid: str, at: u64) -> u64 {
+    let v = LETTERS.find(grid[at / 3..at / 3 + 1]) ?? 99
+    (v >> ((2 - at % 3) * 2).to_u32()) & 3
+}
+
+priv fn at(text: str) -> u64 {
+    let c = svan.poker.parse_cards(text) ?? []
+    kind_of(c[0], c[1])
+}
+
+test "each pair of cards has its place in the grid" {
+    assert at("AsAh") == 0 && at("2s2h") == 168 && at("AsKs") == 1 && at("KsAs") == 1 && at("AsKh") == 13 && at("KhAs") == 13 && at("3s2s") == 11 * 13 + 12
+}
+
+test "after a big raise and a call the others hold strong hands, and our own cards are in nobody's" {
+    let e = Engine.new()
+    let players: Vec<svan.api.Player> = [
+        svan.api.Player { seat: 1, name: "a", stack: 2000, post: 10 },
+        svan.api.Player { seat: 4, name: "b", stack: 2000, post: 20 },
+        svan.api.Player { seat: 7, name: "c", stack: 2000, post: 0 },
+    ]
+    let raise = svan.api.Act { seat: 7, street: 0, kind: .Raise, added: 300, forced: false }
+    let spot = svan.api.Spot {
+        hero: 1, button: 7, big_blind: 20, players, hole: svan.poker.parse_cards("AsAh") ?? [],
+        board: [], acts: [raise], call: 290, min_raise_to: 580, max_raise_to: 2000,
+    }
+    let _ = e.decide(spot)
+    let m = e.minds()
+    assert m.len() == 2 && m[0].seat == 4 && m[1].seat == 7 && m[0].grid.len() == 57 && m[1].grid.len() == 57
+    // The big blind has done nothing yet: all hands. The raiser has a part of them, kings more than seven-two.
+    assert m[0].share >= 95 && m[1].share < 60
+    assert step(m[1].grid, 14) > step(m[1].grid, 12 * 13 + 7) && step(m[0].grid, 14) == 3
+    // One ace is left to them at most two ways, but aces are still a kind they can hold.
+    assert step(m[0].grid, 0) == 3
+    // A spot that makes no sense leaves nothing from the one before.
+    let _ = e.decide(svan.api.Spot { hero: 1, button: 7, big_blind: 20, players: spot.players.clone(), hole: [], board: [], acts: [], call: 0, min_raise_to: 0, max_raise_to: 0 })
+    assert e.minds().is_empty()
+}

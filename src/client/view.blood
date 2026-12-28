@@ -106,9 +106,17 @@ fn Session.explain(mut s: Session, e: svan.engine.Engine, move_: svan.api.Move) 
     s.think = ""
     if thought {
         let win = e.win() ?? 0.0
-        s.think = "{\"move\":${name_json(chosen)},\"win\":${win},\"samples\":${e.samples()},\"options\":${array(rows)}}"
+        s.think = "{\"move\":${name_json(chosen)},\"win\":${win},\"samples\":${e.samples()},\"options\":${array(rows)}${minds_json(e.minds())}}"
     }
     (s.answer(move_), thought)
+}
+
+/// What we thought the others held: `,"others":[[seat,share,"grid"],..]`. Those of whom we know nothing yet are
+/// left out, and with more than three it says too little to keep.
+fn minds_json(minds: Vec<svan.engine.Mind>) -> str {
+    let told: Vec<str> = []
+    for m in minds { if m.share < 97 { told.push("[${m.seat},${m.share},${name_json(m.grid)}]") } }
+    if told.is_empty() || told.len() > 3 { "" } else { ",\"others\":${array(told)}" }
 }
 
 /// Why the last decision was made, as one JSON line: the spot, and what each option was worth.

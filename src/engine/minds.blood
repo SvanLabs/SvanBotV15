@@ -1,0 +1,68 @@
+/// What the engine thought the others held when it decided, small enough for the log: the 169 kinds of
+/// starting hands in four steps each, 57 letters a player. An estimate made at that moment, from what
+/// everyone at the table could see.
+namespace svan.engine
+
+const KINDS: u64 = 169
+const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+/// One opponent as we saw them.
+@derive(Eq, Show)
+pub struct Mind {
+    pub seat: u8
+    /// How many of a hundred possible hands they still held, each counted by how likely it was.
+    pub share: u64
+    /// Three kinds to a letter, two bits each: 0 hardly ever, 3 as likely as the likeliest. Rows from aces down;
+    /// right of the diagonal suited, left of it not.
+    pub grid: str
+}
+
+/// The place of two cards in the 13 by 13 grid.
+pub fn kind_of(a: u8, b: u8) -> u64 {
+    let x: u64 = 12 - (a >> 2).to_u64()
+    let y: u64 = 12 - (b >> 2).to_u64()
+    let high = std.num.min(x, y)
+    let low = std.num.max(x, y)
+    if a & 3 == b & 3 { high * 13 + low } else { low * 13 + high }
+}
+
+/// The hands of everyone still in but `hero`. `seats` are their places at the venue's table.
+fn Track.minds(k: Track, combos: Combos, seats: [u8], hero: u64, ours: [u8]) -> Vec<Mind> {
+    let out: Vec<Mind> = []
+    let known = k.seen
+    for c in ours { known |= svan.poker.card_bit(c) }
+    for i in 0..k.g.t.n {
+        if i == hero || !k.g.t.live(i) { continue }
+        let sum: [f32; 169] = [0.0f32; 169]
+        let ways: [f32; 169] = [0.0f32; 169]
+        let most: f32 = 0.0
+        for a in 0u8..52 { for b in 0u8..a {
+            if known & (svan.poker.card_bit(a) | svan.poker.card_bit(b)) != 0 { continue }
+            let w = k.weight[COMBOS * i + combos.of(a, b)]
+            let at = kind_of(a, b)
+            sum[at] += w
+            ways[at] += 1.0
+            most = std.num.max(most, w)
+        } }
+        if most <= 0.0 { continue }
+        let all: f32 = 0.0
+        let held: f32 = 0.0
+        let text: str = ""
+        let bits: u64 = 0
+        for at in 0..KINDS {
+            all += ways[at]
+            held += sum[at] / most
+            let x: f32 = if ways[at] > 0.0 { sum[at] / ways[at] / most } else { 0.0 }
+            let step: u64 = if x < 0.04 { 0 } else if x < 0.3 { 1 } else if x < 0.65 { 2 } else { 3 }
+            bits = bits * 4 + step
+            if at % 3 == 2 || at + 1 == KINDS {
+                // The last letter holds one kind only.
+                if at % 3 == 0 { bits *= 16 }
+                text.push(LETTERS[bits..bits + 1])
+                bits = 0
+            }
+        }
+        out.push(Mind { seat: seats[i], share: std.f32.round(100.0 * held / all).to_u64(), grid: text })
+    }
+    out
+}

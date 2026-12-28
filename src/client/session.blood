@@ -166,19 +166,23 @@ struct Running {
 /// The venue holds a seat for two minutes. What is older is of no use.
 const HELD_MS: i64 = 110_000
 
-/// What to keep of the running hand; empty between hands.
+/// What to keep of our seat and the running hand; empty when we are at no table. Between hands too: the next
+/// one may start while we are away, and then only its missed events must be asked for.
 pub fn Session.running(s: Session, now: i64) -> str {
-    if s.table.hand.is_none() || s.seat.table.is_empty() { return "" }
+    if s.seat.table.is_empty() { return "" }
     std.json.encode(Running { at: now, id: s.seat.table.clone(), seq: s.seat.seq, table: s.table.clone() })
 }
 
 /// Goes on in the hand we were restarted in, as after a lost connection: the venue is asked only for what
-/// we missed, and the hand counts as known only if it accounts for the pot.
-pub fn Session.resume(mut s: Session, text: str, now: i64) {
+/// we missed, and the hand counts as known only if it accounts for the pot. `now` is Unix time, `clock` the
+/// one that the session's other calls use: the seat was last heard of as long ago as the file is old.
+pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
     let r = std.json.decode<Running>(text) ?? return
-    if now - r.at > HELD_MS || now < r.at || r.id.is_empty() || r.table.hand.is_none() { return }
-    s.seat.joined(r.id, 0)
+    if now - r.at > HELD_MS || now < r.at || r.id.is_empty() { return }
+    s.seat.joined(r.id, clock)
     s.seat.seq = r.seq
+    let age = (now - r.at).to_u64()
+    s.seat.last_seen = if clock > age { clock - age } else { 0 }
     s.table = r.table.clone()
     if r.table.hand is .Some(h) { s.hole = h.hole.clone() }
 }

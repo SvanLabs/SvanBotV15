@@ -64,7 +64,7 @@ priv fn asked_to_stop(stop: std.sync.Atomic<bool>) -> bool { stop.load(std.sync.
 
 /// The state a bot keeps across connections.
 struct Player {
-    /// The newest table event the running hand on disk holds, -1 between hands.
+    /// The newest table event in what we keep of our seat on disk, -1 at no table.
     kept_seq: i64 = 0,
     /// Our number in the crew.
     i: u64 = 0,
@@ -113,14 +113,14 @@ fn Player.remember(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
     say(p.bot.name, "knows ${p.engine.known().1} players")
     // Nothing has been published yet, so this is still the last picture before the restart.
     p.session.recall(std.sys.Fs.read_text(p.view_path()) ?? "")
-    p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000)
+    p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000, now_ms())
 }
 
 priv fn Player.running_path(p: Player) -> str { "${p.cfg.data_dir}/running-${p.bot.name}.json" }
 
 /// Keeps the running hand on disk, when something in it is new.
 priv fn Player.keep_running(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let seq = if p.session.table.hand.is_none() { -1 } else { p.session.seat.seq }
+    let seq = if p.session.seat.table.is_empty() { -1 } else { p.session.seat.seq }
     if seq == p.kept_seq && seq < 0 { return }
     p.kept_seq = seq
     let text = p.session.running(std.sys.Clock.wall().ns / 1_000_000)

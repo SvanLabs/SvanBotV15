@@ -1,0 +1,113 @@
+/// The venue's messages, read by `Session.handle`. Garbage, turns cut short, turns with a field left
+/// out, and random turns with odd values must never crash the bot, and no answer may carry a value
+/// the venue did not send (TKT-0055 gap G3, venue side). Helpers are prefixed `fz_`: names in a
+/// namespace are shared by all its files.
+namespace svan.client
+
+priv fn fz_feed(mut s: Session, text: str) -> Vec<Out> { s.handle(text, 1_000) }
+
+/// The text of every message the bot sends.
+priv fn fz_answers(outs: Vec<Out>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in outs {
+        if o is .Send(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+/// A table we are seated at, with a hand dealt to us: the state a turn is answered in.
+priv fn fz_dealt() -> Session {
+    let s = Session.new(5000, "t")
+    let _ = s.connected(0)
+    let _ = fz_feed(mut s, r#"{"type":"lobby_joined","position":1}"#)
+    let _ = fz_feed(mut s, r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":2,"name":"me","stack":2000},{"seat":4,"name":"carol","stack":3000}]}"#)
+    let _ = fz_feed(mut s, r#"{"type":"hand_start","hand_id":"h1","table_id":"t1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)
+    let _ = fz_feed(mut s, r#"{"type":"hole_cards","hand_id":"h1","cards":["Ah","Kd"]}"#)
+    let _ = fz_feed(mut s, r#"{"type":"player_action","hand_id":"h1","table_id":"t1","seat":0,"name":"alice","action":"raise","amount":60,"street":"preflop","stack":1940,"stack_before":2000,"stack_after":1940,"pot":90}"#)
+    s
+}
+
+/// The fields of a turn as the venue sends them, each with its name.
+priv fn fz_pieces() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("hand_id", r#""hand_id":"h1""#))
+    out.push(("turn_token", r#""turn_token":"k1""#))
+    out.push(("valid_actions", r#""valid_actions":[{"action":"fold"},{"action":"call","amount":50},{"action":"raise","min":100,"max":2000},{"action":"all_in","amount":2000}]"#))
+    out.push(("pot", r#""pot":90"#))
+    out.push(("community_cards", r#""community_cards":[]"#))
+    out.push(("players", r#""players":[{"seat":0,"name":"alice","stack":1940},{"seat":2,"name":"me","stack":1990},{"seat":4,"name":"carol","stack":2980}]"#))
+    out
+}
+
+/// A turn with the named field left out. An empty name leaves nothing out.
+priv fn fz_turn_without(skip: str) -> str {
+    let parts: Vec<str> = []
+    for (name, piece) in fz_pieces() {
+        if name != skip { parts.push(piece.clone()) }
+    }
+    "{\"type\":\"your_turn\",${std.text.join(parts, ",")}}"
+}
+
+/// Random printable bytes, as garbage from the venue would look: none of it is a turn.
+test "garbage from the venue never crashes the bot or gets an answer" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    let s = fz_dealt()
+    for _ in 0..300u64 {
+        let bytes = std.bytes.Bytes.new()
+        for _i in 0..r.below(160) { bytes.push_byte((32 + r.below(95)).to_u8()) }
+        let outs = fz_feed(mut s, bytes.to_str() ?? "")
+        assert fz_answers(outs).is_empty()
+    }
+}
+
+/// A turn cut short at any byte is not a turn: nothing is answered and nothing crashes. The whole
+/// turn is taken (thought about or answered), so the test does not pass for an empty reason.
+test "a turn cut short at any byte is ignored, the whole turn is taken" {
+    let s = fz_dealt()
+    let whole = fz_turn_without("")
+    for i in 0..whole.len() {
+        let outs = fz_feed(mut s, whole[0..i])
+        assert fz_answers(outs).is_empty()
+    }
+    let outs = fz_feed(mut s, whole)
+    assert !outs.is_empty()
+}
+
+/// A turn with one field left out. Without a hand or a turn token there is no answer at all. With
+/// the offered actions left out, the only answer is a fold. Any answer carries the hand and the
+/// token the venue sent, never empty or made-up ones.
+test "a turn with a field left out is never answered with a made-up value" {
+    for (skip, _piece) in fz_pieces() {
+        let s = fz_dealt()
+        let answers = fz_answers(fz_feed(mut s, fz_turn_without(skip)))
+        if skip == "hand_id" || skip == "turn_token" { assert answers.is_empty() }
+        for answer in answers {
+            assert answer.contains("\"hand_id\":\"h1\"") && answer.contains("\"turn_token\":\"k1\"")
+            if skip == "valid_actions" { assert answer.contains("\"action\":\"fold\"") }
+        }
+    }
+}
+
+/// Random turns: a hand or a token may be empty, amounts may be negative or huge, actions may be
+/// unknown. No turn may crash the bot, and any answer carries the venue's hand and token.
+test "random turns with odd values never crash the bot or get an empty answer" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    let names = ["fold", "check", "call", "raise", "bet", "all_in", "xyz", ""]
+    for _ in 0..200u64 {
+        let s = fz_dealt()
+        let acts: Vec<str> = []
+        for _i in 0..r.below(5) {
+            let name = names[r.below(8)]
+            let amount = r.below(4_000).to_i64() - 300
+            let big = (r.below(1_000_000) * 1_000_000).to_i64()
+            acts.push("{\"action\":\"$name\",\"amount\":$amount,\"min\":$big,\"max\":${r.below(4_000).to_i64()}}")
+        }
+        let hand = if r.below(5) == 0 { "" } else { "h1" }
+        let token = if r.below(5) == 0 { "" } else { "k1" }
+        let pot = r.below(1_000).to_i64()
+        let text = "{\"type\":\"your_turn\",\"hand_id\":\"$hand\",\"turn_token\":\"$token\",\"valid_actions\":[${std.text.join(acts, ",")}],\"pot\":$pot,\"community_cards\":[],\"players\":[]}"
+        for answer in fz_answers(fz_feed(mut s, text)) {
+            assert answer.contains("\"hand_id\":\"h1\"") && answer.contains("\"turn_token\":\"k1\"")
+        }
+    }
+}

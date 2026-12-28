@@ -8,6 +8,8 @@ pub struct Engine {
     priv hands: u64
     priv turns: u64
     priv last: Option<Thought>
+    /// The others' hands as we saw them in the last decision.
+    priv others: Vec<Mind>
     /// No new round of thinking starts after this long. The venue gives 45 seconds.
     pub patience_ms: u64
     /// Work per round of `decide`. Less of it is for measuring many hands; the live client always takes `ROUND`.
@@ -41,7 +43,7 @@ pub fn Engine.new() -> Engine {
     for text in MORE_POLICIES { if Policy.load(text) is .Some(p) { more.push(p) } }
     Engine {
         brain: Brain { policy: move net, more: move more, own: move own, combos: Combos.new(), personal: true },
-        book: Book.new(), hands: 0, turns: 0, last: .None, patience_ms: 1500, round: ROUND,
+        book: Book.new(), hands: 0, turns: 0, last: .None, others: [], patience_ms: 1500, round: ROUND,
     }
 }
 
@@ -99,6 +101,9 @@ pub fn Engine.options(e: Engine) -> Vec<Weighed> {
     out
 }
 
+/// What we thought the others held when we last decided. Empty if the spot made no sense.
+pub fn Engine.minds(e: Engine) -> Vec<Mind> { e.others.clone() }
+
 /// Imagined hands behind the last decision.
 pub fn Engine.samples(e: Engine) -> u64 {
     if e.last is .Some(t) { t.samples } else { 0 }
@@ -138,9 +143,13 @@ fn Engine.follow(e: Engine, spot: svan.api.Spot) -> Option<Track> {
 /// What `decide` works from: the hand so far and our cards. `None` when it makes no sense.
 fn Engine.read(mut e: Engine, spot: svan.api.Spot) -> Option<(Track, u64)> {
     e.last = .None
+    e.others = []
     e.turns += 1
     if spot.hole.len() != 2 || spot.hole[0] > 51 || spot.hole[1] > 51 || spot.hole[0] == spot.hole[1] { return .None }
     let .Some(k) = e.follow(spot) else { return .None }
+    let seats: Vec<u8> = []
+    for p in spot.players { seats.push(p.seat) }
+    e.others = k.minds(e.brain.combos, seats.view_of(), k.g.t.actor, spot.hole.view_of())
     .Some((move k, e.brain.combos.of(spot.hole[0], spot.hole[1])))
 }
 

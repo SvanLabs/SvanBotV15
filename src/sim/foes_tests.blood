@@ -1,0 +1,22 @@
+namespace svan.sim.foes
+
+test "what we win comes from all who paid, what we lose goes to those still in" {
+    // We put in 100; one folded 20, one stayed with 100, one is all-in for 50.
+    let put: [i64; 4] = [100, 20, 100, 50]
+    let out: [bool; 4] = [false, true, false, false]
+    assert split(170.0, put, out, 0) == [0.0, 20.0, 100.0, 50.0]
+    assert split(-90.0, put, out, 0) == [0.0, 0.0, -60.0, -30.0]
+    assert split(0.0, put, out, 0) == [0.0, 0.0, 0.0, 0.0]
+}
+
+test "every chip has an owner, and our own bots are no opponents" {
+    let hand = r#"{"deal":{"btn":3,"seats":[[0,"a",990,10],[1,"b",1980,20],[2,"Us",2000,0],[3,"Me",2000,0]]},"bb":20,"b":"","a":[[2,"f",0],[3,"r",60],[0,"f",0],[1,"f",0]],"cuts":[],"sd":{},"won":[3],"t":5,"id":"h","v":"x"}"#
+    let foes = count("$hand\nnonsense\n$hand\n", ["me", "us"])
+    let .Some(a) = foes.lookup("a") else { assert false; return }
+    let .Some(b) = foes.lookup("b") else { assert false; return }
+    assert foes.len() == 2 && a.hands == 2 && b.hands == 2
+    // 30 chips a hand, 10 of them from the small blind.
+    assert a.won == 1.0 && b.won == 2.0 && a.by_street[0] == 1.0
+    let text = report(foes, 2)
+    assert text.contains("\na\t2\t50 ± 0\t1\t0%\t0%\t1 0 0 0\t") && text.contains("\nthe other 0\t0\t")
+}

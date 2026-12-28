@@ -1,0 +1,54 @@
+namespace svan.web
+
+priv fn said(s: Incidents) -> str {
+    let out: Vec<str> = []
+    for x in s.list { out.push("${x.kind} ${x.from}-${x.until}") }
+    std.text.join(out, ", ")
+}
+
+test "an incident opens once, is brought up to date, and closes only when the check is good again" {
+    let s = Incidents {}
+    s.hear([("slow", "21 s")], 10)
+    s.hear([("slow", "30 s"), ("copy", "late")], 20)
+    assert said(s) == "copy 20-0, slow 10-0" && s.list[1].what == "30 s"
+    s.hear([("copy", "late")], 30)
+    assert said(s) == "copy 20-0, slow 10-30"
+    // The same again is a new one.
+    s.hear([("copy", "late"), ("slow", "22 s")], 40)
+    assert said(s) == "slow 40-0, copy 20-0, slow 10-30"
+    for i in 0..KEPT + 9 { s.hear([("x$i", "")], 50) }
+    assert s.list.len() == KEPT
+}
+
+test "a bot that is away for five minutes is an incident, one that rests or is paused is not" {
+    let here = std.json.encode(Bot { bot: "A", at: NOW, state: "playing" })
+    let gone = std.json.encode(Bot { bot: "A", at: NOW, state: "offline", trouble: "cannot connect" })
+    let rests = std.json.encode(Bot { bot: "A", at: NOW, state: "offline", trouble: "Resting: paused by the owner on the website." })
+    let s = Incidents {}
+    assert s.missing([gone.clone()], false, NOW).is_empty() && s.missing([gone.clone()], false, NOW + AWAY_LONG_MS - 1).is_empty()
+    assert s.missing([gone.clone()], false, NOW + AWAY_LONG_MS) == [("bot A", "A is not playing: cannot connect")]
+    assert s.missing([gone.clone()], true, NOW + AWAY_LONG_MS).is_empty()
+    // The time begins anew after a rest, and after it was back.
+    assert s.missing([gone.clone()], false, NOW + 2 * AWAY_LONG_MS).is_empty()
+    assert s.missing([rests], false, NOW + 9 * AWAY_LONG_MS).is_empty() && s.away.is_empty()
+    assert s.missing([here.clone()], false, NOW).is_empty()
+    // Its file grows old when the whole program is gone.
+    assert s.missing([here.clone()], false, NOW + SILENT_MS + 1).is_empty() && s.missing([here], false, NOW + SILENT_MS + 1 + AWAY_LONG_MS).len() == 1
+}
+
+test "what the numbers of the day say is wrong" {
+    let h = Health {}
+    let ok = "{\"at\":${NOW - 5},\"lines\":7,\"missing\":0,\"room\":700000000000}"
+    let m = Machine { free: 50, total: 100 }
+    assert h.wrong(m, ok, NOW).is_empty() && h.wrong(Machine {}, "", NOW).is_empty()
+    for _ in 0..5 { h.turns.push(Turn { bot: "me", at: NOW - 5, ms: -1 }) }
+    h.turns.push(Turn { bot: "me", at: NOW - 5, ms: 21_000 })
+    // Longer ago than an hour.
+    h.turns.push(Turn { bot: "me", at: NOW - 3_600_000, ms: 40_000 })
+    h.broken.insert("hands-Me.jsonl", 2)
+    let bad = "{\"at\":${NOW - LATE_MS - 1},\"lines\":7,\"missing\":3,\"room\":5000000000}"
+    let kinds: Vec<str> = []
+    for w in h.wrong(Machine { free: 9, total: 100 }, bad, NOW) { kinds.push(w.0.clone()) }
+    assert kinds == ["slow", "safe", "broken", "copy", "copy", "disk", "memory"]
+    assert h.wrong(m, ok, NOW)[0].1 == "An answer took 21 seconds; the venue allows 45"
+}

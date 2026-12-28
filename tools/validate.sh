@@ -53,6 +53,7 @@ number tests_not_passed "$(sed -n 's/.* failed=\([0-9]*\) skipped=\([0-9]*\) ref
 run bot-check target/svan --check && ok "the bot plays a spot by itself"
 run web-check env SVAN_PAGE=src/web/page target/svan-web --check && ok "the page is whole"
 run page-check node tools/page_check.mjs && ok "the page lets no stranger's text become HTML"
+if command -v node >/dev/null; then said=$(node tools/browser_check.mjs 2>&1) && ok "every page in a browser: $said" || fail "the pages in a browser: $(echo "$said" | head -5)"; fi
 # The nets built into the program are the ones in models/, which are the ones that were measured.
 run nets tools/build_nets.py check && ok "$(tail -1 "$log/nets.log")"
 
@@ -102,6 +103,7 @@ echo "== documents and services"
 missing=$(grep -rhoE 'svan(\.[a-z]+)+\.main\b' README.md docs/*.md | sort -u | while read -r m; do
     f=src/$(echo "${m#svan.}" | sed 's/\.main$//; s,\.,/,g'); [ "$m" = svan.main ] || [ -f "$f.blood" ] || [ -f "$f/main.blood" ] || echo "$m"; done)
 [ -z "$missing" ] && ok "every program the documents name exists" || fail "named in the documents but gone: $missing"
+said=$(tools/api_check.py) && ok "$said" || fail "$said"
 for d in src/*/; do d=$(basename "$d"); grep -q "\`src/$d\`" docs/layout.md || fail "src/$d is not in docs/layout.md"; done
 if command -v systemd-analyze >/dev/null; then
     wrong=$(systemd-analyze verify deploy/*.service 2>&1 | grep 'deploy/svan-' || true)

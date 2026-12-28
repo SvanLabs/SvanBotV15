@@ -36,6 +36,8 @@ pub struct Setup {
     pub saved: str = "/srv/svan/saved.json",
     /// The daily look at how well the nets foresee the players.
     pub fit: str = "/srv/svan/fit.json",
+    /// Nets, experiments and gates for the Lab page.
+    pub lab: str = "/srv/svan/lab.json",
     /// Listen on every address, not only this machine's own.
     pub open: bool = false,
 }
@@ -85,6 +87,8 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
     let seen_ops = Map.new<str, u64>()
     let stats = Stats {}
     let health = Health {}
+    let trend = Trend.open(cfg.data)
+    let was = look_at_machine()
     let recent = Map.new<str, Vec<Tick>>()
     while !std.tasks.scope_cancelled() {
         let ours = names_of(live_files(cfg.data))
@@ -102,8 +106,20 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
         try { read_ops(cfg.data, wall_ms(), mut seen_ops, mut recent, mut known.ops)? } catch { e => std.sys.Stdio.eprintln("decision logs: $e") }
         try {
             health.catch_up(cfg.data, wall_ms())?
-            let text = health.json(wall_ms(), std.sys.Fs.read_text(cfg.saved) ?? "", look_at_machine(), std.sys.Fs.read_text(cfg.fit) ?? "")
+            let machine = look_at_machine()
+            let text = health.json(wall_ms(), std.sys.Fs.read_text(cfg.saved) ?? "", machine, std.sys.Fs.read_text(cfg.fit) ?? "")
             std.sys.Fs.write("${cfg.data}/web/health.json", std.bytes.of_str(text))?
+            let troubles = Incidents.open(cfg.data)
+            let wrong = troubles.missing(live_files(cfg.data), svan.client.paused(cfg.data), wall_ms())
+            wrong.append_move(health.wrong(machine, std.sys.Fs.read_text(cfg.saved) ?? "", wall_ms()))
+            troubles.hear(wrong, wall_ms())
+            let looked = std.num.parse_i64((std.sys.Fs.read_text("${cfg.data}/web/incidents-seen") ?? "0").trim()) ?? 0
+            for i in 0..troubles.list.len() { if troubles.list[i].from <= looked { troubles.list[i].seen = true } }
+            std.sys.Fs.write("${cfg.data}/web/incidents.json", std.bytes.of_str(std.json.encode(troubles)))?
+            if trend.add(health, machine, was, wall_ms()) {
+                was = machine
+                std.sys.Fs.write("${cfg.data}/web/trend.json", std.bytes.of_str(std.json.encode(trend)))?
+            }
         } catch { e => std.sys.Stdio.eprintln("health: $e") }
         known.meet(people.players, ours)
         people.field = usual(people.players, ours)

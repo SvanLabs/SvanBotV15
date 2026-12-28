@@ -52,6 +52,26 @@ fn rate(hands: u64, won: f64, square: f64) -> (f64, f64) {
     (mean * 100.0, spread * 196.0)
 }
 
+/// One hand by its chips and where to find it.
+struct Mark {
+    chips: i64,
+    log: str,
+    id: str,
+    bot: str,
+}
+
+struct Ends {
+    best: Mark,
+    worst: Mark,
+}
+
+fn Mark.json(m: Mark) -> str {
+    "[${m.chips},${quote(m.log)},${quote(m.id)},${quote(m.bot)}]"
+}
+
+/// Hands together an opponent needs for a row.
+const TOGETHER: u64 = 100
+
 pub struct Stats {
     /// "place BTN", "bot svanar" and so on: the group, a space, the row.
     rows: Map<str, Sum> = Map.new<str, Sum>(),
@@ -62,6 +82,8 @@ pub struct Stats {
     bad: u64 = 0,
     /// Hands without a time: they may belong to the season before.
     undated: u64 = 0,
+    /// The best and the worst hand of each day.
+    ends: Map<str, Ends> = Map.new<str, Ends>(),
     /// When the season began. Older hands don't count.
     from: i64 = 0,
 }
@@ -107,8 +129,32 @@ fn first_round(h: svan.api.Record, me: u64) -> str {
     did
 }
 
+/// Shares the hand among those it came from or went to, as `svan.sim.foes` does.
+fn Stats.against(mut s: Stats, h: svan.api.Record, me: u64, ours: Vec<str>, take: Take) {
+    let put: Vec<i64> = []
+    let out: Vec<bool> = []
+    for p in h.players {
+        let sum = p.post
+        let gone = false
+        for a in h.acts {
+            if a.seat != p.seat { continue }
+            sum += a.added
+            if a.kind is .Fold { gone = true }
+        }
+        put.push(sum)
+        out.push(gone)
+    }
+    let won = svan.sim.foes.split(take.chips.to_f64(), put, out, me)
+    let fair = svan.sim.foes.split(take.fair, put, out, me)
+    for i in 0..h.players.len() {
+        let name = std.text.lower(h.players[i].name)
+        if i == me || ours.contains(name) { continue }
+        s.put("foe $name", Take { chips: rounded(won[i]), fair: fair[i], bb: take.bb, at: take.at })
+    }
+}
+
 /// Counts one line of a log. `ours` are our bots' names in lower case.
-fn Stats.count(mut s: Stats, line: str, ours: Vec<str>) {
+fn Stats.count(mut s: Stats, line: str, ours: Vec<str>, log: str) {
     let read = try svan.engine.read_hand(std.bytes.of_str(line).view_of())
     let .Ok(h) = move read else {
         s.bad += 1
@@ -135,6 +181,13 @@ fn Stats.count(mut s: Stats, line: str, ours: Vec<str>) {
     s.put("bot ${std.text.lower(h.players[hero].name)}", take)
     let version = c.str_or("v", "") ?? ""
     let when = std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000 })
+    let day: str = when[0..10].clone()
+    let mark = Mark { chips, log: log.clone(), id: c.str_or("id", "") ?? "", bot: std.text.lower(h.players[hero].name) }
+    let ends = s.ends.lookup(day) ?? Ends { best: mark.clone(), worst: mark.clone() }
+    if chips > ends.best.chips { ends.best = mark.clone() }
+    if chips < ends.worst.chips { ends.worst = mark.clone() }
+    s.ends.insert(day, ends)
+    s.against(h, hero, ours, take)
     // All bots together, and each by itself: "svanar/place BTN".
     for whose in ["", "${std.text.lower(h.players[hero].name)}/"] {
         s.put("${whose}place ${place_of(h, hero)}", take)
@@ -154,6 +207,7 @@ pub fn Stats.catch_up(mut s: Stats, data: str, ours: Vec<str>, from: i64) needs 
     for e in std.sys.Fs.list(data)? {
         if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
         let at = s.seen.lookup(e.name) ?? 0
+        let log: str = e.name["hands-".len()..e.name.len() - ".jsonl".len()].clone()
         let fd: std.os.Fd = std.sys.Fs.open("$data/${e.name}", std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
         loop {
@@ -164,7 +218,7 @@ pub fn Stats.catch_up(mut s: Stats, data: str, ours: Vec<str>, from: i64) needs 
             for i in 0u64..b.len {
                 if b[i] != 10 { continue }
                 let line = std.text.from_utf8_slice(b[from..i]) ?? ""
-                if !line.is_empty() { s.count(line, ours) }
+                if !line.is_empty() { s.count(line, ours, log) }
                 from = i + 1
             }
             if from == 0 { break }
@@ -177,11 +231,12 @@ pub fn Stats.catch_up(mut s: Stats, data: str, ours: Vec<str>, from: i64) needs 
 fn rounded(x: f64) -> i64 { std.f64.round(x).to_i64() }
 
 /// `{"at":..,"unknown":..,"bad":..,"undated":..,"rows":[["place","BTN",hands,chips,rate,±,last,chips,rate,±],...]}`,
-/// the last three without the luck of all-ins.
+/// the last three without the luck of all-ins, and `"days":[["2026-12-28",best,worst],..]` with a hand as [chips,log,id,bot].
 pub fn Stats.json(s: Stats, now: i64) -> str {
     let rows: Vec<str> = []
     for (name, sum) in s.rows.entries() {
         let cut = name.find(" ") ?? continue
+        if name.starts_with("foe ") && sum.hands < TOGETHER { continue }
         let (won, wide) = rate(sum.hands, sum.won, sum.square)
         let (fair, fair_wide) = rate(sum.hands, sum.fair, sum.fair_square)
         let group = std.json.Value.Str { value: name[0..cut].clone() }.encode()
@@ -189,5 +244,8 @@ pub fn Stats.json(s: Stats, now: i64) -> str {
         rows.push("[$group,$row,${sum.hands},${sum.chips},${rounded(won)},${rounded(wide)},${sum.last},${rounded(sum.fair_chips)},${rounded(fair)},${rounded(fair_wide)}]")
     }
     rows.sort()
-    "{\"at\":$now,\"unknown\":${s.unknown},\"bad\":${s.bad},\"undated\":${s.undated},\"rows\":[${std.text.join(rows, ",")}]}"
+    let days: Vec<str> = []
+    for (day, e) in s.ends.entries() { days.push("[${quote(day)},${e.best.json()},${e.worst.json()}]") }
+    days.sort()
+    "{\"at\":$now,\"unknown\":${s.unknown},\"bad\":${s.bad},\"undated\":${s.undated},\"days\":[${std.text.join(days, ",")}],\"rows\":[${std.text.join(rows, ",")}]}"
 }

@@ -154,6 +154,9 @@ thead th { white-space: nowrap }
 .watch { display: grid; grid-template-columns: 1fr 360px; gap: 18px; margin-top: 14px; align-items: stretch }
 .watch > * { min-width: 0 }
 .watch .box { margin: 0 }
+/* The table keeps its own shape however long the thoughts are; those scroll beside it. */
+:is(#felt, #again) { align-self: start; width: 100% }
+@media (min-width: 1061px) { .watch { position: relative } :is(#mind, #then) { position: absolute; inset: 0 0 0 auto; width: 360px; overflow: auto } }
 /* Everything on the felt is sized in parts of its width, so it scales as one. */
 :is(#felt, #again) { container: felt / inline-size; position: relative; aspect-ratio: 16 / 9.6; border-radius: var(--round); overflow: hidden; border: 1px solid var(--edge); background: radial-gradient(ellipse 75% 70% at 50% 42%, #3a2f22, #17130e 62%, #0a0807) }
 .chair { position: absolute; left: var(--x); top: var(--y); width: 16cqw; height: 13cqw; transform: translate(-50%, -50%) rotate(calc(180deg - var(--r))); border-radius: 7cqw 7cqw 2.6cqw 2.6cqw; background: url(/leather.webp), radial-gradient(ellipse 70% 80% at 50% 30%, #4b2a20, #27140f 70%, #160b08); background-size: 160px 160px, auto; box-shadow: 0 1.2cqw 2.6cqw #000b, inset 0 .5cqw .7cqw #ffffff26, inset 0 -1cqw 1.4cqw #000a }
@@ -476,3 +479,41 @@ dialog input { display: block; width: 100% }
   #log li > small { margin-left: auto }
 }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important } }
+
+/* the light, the search, what Home shows */
+#light { display: flex; align-items: center; min-height: 44px; color: var(--dim); text-decoration: none; white-space: nowrap }
+#light:hover { color: var(--text) }
+#seekopen { padding: 0 12px }
+#seekopen svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round }
+#seek { width: min(560px, 94vw); max-width: none; margin-top: 12vh }
+#found { max-height: 46vh; overflow: auto; margin-top: 10px }
+#found li > :first-child { flex: 1; min-width: 0; text-align: left }
+.off { display: none !important }
+.check { display: flex; align-items: center; gap: 10px; flex: 1 }
+.check input { display: inline-block; width: 20px; height: 20px }
+.plot .moment { stroke: var(--brass); stroke-width: 1; stroke-dasharray: 2 4; opacity: .5; vector-effect: non-scaling-stroke }
+#trends h3 { margin: 14px 0 4px }
+#events li > span, .events li > :nth-child(2) { flex: 1; min-width: 0 }
+#events li > time, .events li > time { flex: none }
+.events li > :last-child { max-width: 40% }
+@media (max-width: 640px) {
+  /* The lamp alone; its words are on the Health page and read aloud. */
+  #light span { display: none }
+  #light .lamp { margin: 0 4px }
+  #seekopen { padding: 0 9px }
+}
+#tried li { align-items: start }
+#tried li > :first-child { flex: 1; min-width: 0; text-align: left }
+#tried li > :last-child { text-align: right; white-space: nowrap; font-size: 14px }
+#tried h3 { margin: 0 }
+#tried p { margin: 4px 0 0 }
+.plain span { max-width: 70ch }
+footer a { margin-left: 14px }
+@media (max-width: 460px) { nav a { font-size: 11px } nav svg { width: 18px; height: 18px } }
+.minds figure { margin: 10px 0 0 }
+.minds figcaption { margin-bottom: 6px }
+.grid13 { display: grid; grid-template-columns: repeat(13, 1fr); gap: 1px; max-width: 300px; aspect-ratio: 1 }
+.grid13 i { background: #2a2f22; border-radius: 2px }
+.grid13 .s1 { background: #4b5a2f }
+.grid13 .s2 { background: #8a7a34 }
+.grid13 .s3 { background: var(--brass) }

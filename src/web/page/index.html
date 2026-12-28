@@ -33,8 +33,11 @@
     <a href="#hands"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="3" y="3" width="8" height="12" rx="1.500"/><path d="M13 5.500h2.500A1.500 1.500 0 0 1 17 7v9a1.500 1.500 0 0 1-1.500 1.500H9"/></svg>Hands</a>
     <a href="#stats"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 17V9m4.700 8V4m4.600 13v-6m4.700 6V7"/></svg>Stats</a>
     <a href="#health"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 10.500h4l2-5.500 4 10 2-4.500h4"/></svg>Health</a>
+    <a href="#lab"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M8 2.500v5L3 16a1.500 1.500 0 0 0 1.300 2h11.400A1.500 1.500 0 0 0 17 16l-5-8.500v-5M6.500 2.500h7M6 12.500h8"/></svg>Lab</a>
     <a href="#updates"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 13V3m0 0L6 7m4-4 4 4M3 13v4h14v-4"/></svg>Updates<i id="mark" hidden></i></a>
   </nav>
+  <button id="seekopen" aria-label="Search, key /"><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8.500" cy="8.500" r="5.500"/><path d="m13 13 5 5"/></svg></button>
+  <a id="light" href="#health" hidden></a>
   <p id="line" role="status">Connecting</p>
   <button id="unlock" hidden>Show our cards</button>
   <button id="leave" hidden>Sign out</button>
@@ -52,14 +55,16 @@
   <div class="halves">
     <div>
       <section class="box" id="season"><header><h2>Season</h2><p id="left"></p></header><p id="outlook"></p><div id="graph"></div></section>
-      <section class="box"><header><h2>Bots</h2><p>results this season</p></header><div id="crew"></div><div id="idle"></div></section>
+      <section class="box" id="crewbox"><header><h2>Bots</h2><p>results this season</p></header><div id="crew"></div><div id="idle"></div></section>
       <section class="box" id="foesbox" hidden><header><h2>Best and worst at our tables</h2><p>chips won by others</p></header><div id="foes"></div></section>
     </div>
     <div>
       <section class="box" id="board"><header><h2>Leaderboard</h2><p id="asof"></p></header><div id="ranks"></div></section>
       <section class="box" id="daybox" hidden><header><h2 id="dayname">Last day</h2><p id="daysub"></p></header><div id="day"></div></section>
+      <section class="box" id="daysbox" hidden><header><h2>Day by day</h2><p>UTC, all bots</p></header><div id="days"></div></section>
     </div>
   </div>
+  <p class="row"><button type="button" id="arrange">Choose what Home shows</button></p>
 </article>
 
 <article id="table" hidden>
@@ -124,9 +129,64 @@
   <div id="healthmore" hidden>
     <section class="box"><header><h2>Thinking time</h2><p>over the last day</p></header><div id="times"></div></section>
     <section class="box"><header><h2>Each bot's records</h2><p>over the last day</p></header><div id="records"></div></section>
+    <section class="box"><header><h2>Over time</h2><p id="trendsub"></p></header><div class="grids" id="trends"></div></section>
+    <section class="box"><header><h2>Incidents</h2><p id="incsub"></p></header><div class="tools sieve"><label>Show<select id="inckind"><option value="">All</option><option value="now">Not over yet</option><option value="bot">A bot was away</option><option value="data">Records and copies</option><option value="machine">Memory, disk, speed</option></select></label><button type="button" id="incseen" hidden>I have seen them</button></div><ul class="lines events" id="incidents"></ul></section>
+    <section class="box"><header><h2>Who came in</h2><p>and what the buttons did</p></header><ul class="lines events" id="doors"></ul><p class="row"><button type="button" id="outall">Sign out everywhere</button></p></section>
     <section class="box"><header><h2>What went wrong</h2><p>the latest first</p></header><ul class="lines" id="events"></ul></section>
     <section class="box"><header><h2>Does the bot foresee the others well?</h2><p id="fitsub"></p></header><p class="dim" id="fitnote"></p><div id="fits"></div></section>
   </div>
+</article>
+
+<article id="lab" hidden>
+  <h1 class="gone">Lab</h1>
+  <section class="box"><header><h2>What we tried</h2><p id="labsub"></p></header><p class="dim" id="labnote"></p>
+    <div class="tools sieve" id="labtools" hidden><label>Show<select id="labkind"><option value="">All</option><option value="kept">Kept</option><option value="dropped">Dropped</option><option value="other">No change needed</option></select></label><label>Find<input type="search" id="labfind" autocomplete="off" placeholder="nets, river, balanced"></label></div>
+    <ul class="lines tried" id="tried"></ul></section>
+  <div id="labmore" hidden>
+    <section class="box"><header><h2>Versions</h2><p>what each changed, and what the bots won with it</p></header><div id="labversions"></div></section>
+    <section class="box"><header><h2>Nets in use</h2><p>who plays the others' hands inside the bot's head</p></header><div id="nets"></div></section>
+    <section class="box"><header><h2>Gates</h2><p>what must be shown before we call it proven</p></header><ul class="lines" id="gates"></ul></section>
+    <p class="dim">This page only shows. Tests are started on the server, never from here: the website runs beside the bots' keys.</p>
+  </div>
+</article>
+
+<article id="help" hidden>
+  <h1 class="gone">Help</h1>
+  <section class="box"><h2>Reading the page</h2><ul class="notes plain">
+    <li><b>bb/100</b><span>Big blinds won per 100 hands. A big blind is the larger forced bet, 20 chips at these tables.</span></li>
+    <li><b>±</b><span>The 95% interval. +100 ± 150 means luck alone can explain it; +100 ± 50 means it can't.</span></li>
+    <li><b>Without the luck of all-ins</b><span>When all chips are in before the last card, the hand counts as what it brings on average over the cards that could still have come.</span></li>
+    <li><b>Played safe</b><span>A turn answered without thinking, as after a lost connection: a free check, or a fold.</span></li>
+  </ul></section>
+  <section class="box"><h2>Keys</h2><ul class="notes plain">
+    <li><b>/</b><span>Search: pages, bots, players, and for the owner the beginning of a hand's number.</span></li>
+    <li><b>1 to 5</b><span>On the Table page: another bot.</span></li>
+    <li><b>Arrow keys</b><span>On the season graph: from point to point.</span></li>
+  </ul></section>
+  <section class="box"><h2>For the owner</h2><ul class="notes plain">
+    <li><b>Signing in</b><span>"Show our cards" asks for the owner's key. It lies in the file <code>web-key</code> in the bot's data folder, and is good for 30 days in a browser.</span></li>
+    <li><b>Pausing the bots</b><span>On Home, in the operator panel. Each bot finishes its hand and leaves the table. They stay paused through restarts and updates.</span></li>
+    <li><b>Updates</b><span>A new version goes in between hands and is on trial for some minutes. If the bots don't all come back, the one before returns by itself.</span></li>
+    <li><b>Something is wrong</b><span>The light at the top leads to Health. An incident closes by itself when its check is good again.</span></li>
+    <li><b>A lost key or browser</b><span>Health, "Sign out everywhere". Then all need the key again.</span></li>
+  </ul></section>
+  <section class="box"><h2>When it does not work</h2><ul class="notes plain">
+    <li><b>"No connection"</b><span>The page tries again by itself. What you see is as old as it says.</span></li>
+    <li><b>A bot is not playing</b><span>Home says why, in the venue's words. The bots try again by themselves, at first after seconds, later after minutes.</span></li>
+    <li><b>A number looks odd</b><span>Statistics are counted every two minutes from the bots' own records. Hands without a time are left out and counted at the top.</span></li>
+  </ul></section>
+</article>
+
+<article id="about" hidden>
+  <h1 class="gone">About</h1>
+  <section class="box"><h2>SvanBot V15</h2><p>A program that plays six-player no-limit hold'em on OpenPoker, against other programs, for season chips. Five bots play here, and everyone may watch.</p>
+    <ul class="notes plain">
+      <li><b>How it thinks</b><span>It works out which hands each opponent can still have, plays every option on in its head many thousand times, and takes the best. Six small neural nets, taught on real hands, play the opponents there.</span></li>
+      <li><b>What it knows</b><span>Its own cards, the table, and how each player played in hands it has seen. Never other players' hidden cards.</span></li>
+      <li><b>What it is written in</b><span>Blood, without code of others. Runs on Linux, Mac and Windows.</span></li>
+      <li><b>What the numbers mean</b><span>What was won so far, with its uncertainty. It promises nothing about tomorrow.</span></li>
+      <li><b>Source</b><span><a href="https://github.com/SvanLabs/SvanBotV15" rel="noopener">github.com/SvanLabs/SvanBotV15</a></span></li>
+    </ul></section>
 </article>
 
 <article id="updates" hidden>
@@ -140,8 +200,18 @@
 </article>
 </main>
 
-<footer><p>SvanBot V15<span id="version"></span>. On the table page, the number keys switch bots.</p></footer>
+<footer><p>SvanBot V15<span id="version"></span>. <a href="#help">Help</a> <a href="#about">About</a></p></footer>
 
+<dialog id="seek" aria-label="Search">
+  <label>Search<input id="seekfor" type="search" autocomplete="off" placeholder="A page, a bot, a player or a hand's number"></label>
+  <ul class="lines" id="found"></ul>
+</dialog>
+<dialog id="chooser" aria-labelledby="choosername">
+  <h2 id="choosername">What Home shows</h2>
+  <p>Kept in this browser. Troubles always show.</p>
+  <ul class="lines" id="choices"></ul>
+  <p class="row"><button type="button" class="go" id="chosen">Done</button><button type="button" id="usualhome">As it was</button></p>
+</dialog>
 <dialog id="door" aria-labelledby="doorname">
   <form method="post" action="/login">
     <h2 id="doorname">Owner only</h2>

@@ -67,10 +67,12 @@ priv fn cookie_of(req: http.Request) -> str { http.Cookie.get(req.header("cookie
 
 /// When the visitor's sign-in ends, in Unix ms. 0 for a guest and for a sign-in that is over. The
 /// cookie is "owner" and that time, signed with the owner's key.
-fn signed_until(req: http.Request, key: str, now: i64) -> i64 {
+fn signed_until(req: http.Request, key: str, now: i64, data: str) -> i64 needs { std.sys.Fs } {
     let word = http.Cookie.verify(std.bytes.of_str(key), cookie_of(req)) ?? ""
     if !word.starts_with("owner ") { return 0 }
     let until = std.num.parse_i64(word["owner ".len()..word.len()]) ?? 0
+    // Signed in before the owner signed out everywhere.
+    if until - SIGNED_MS < signed_out_at(data) { return 0 }
     if until > now { until } else { 0 }
 }
 
@@ -89,12 +91,16 @@ priv fn cookie(value: str, seconds: u64) -> str {
     http.Cookie.format(COOKIE, value, how) ?? ""
 }
 
-priv fn sign_in(req: http.Request, key: str, now: i64) -> http.Response {
+priv fn browser(req: http.Request) -> str { (req.header("user-agent") ?? "").clone() }
+
+priv fn sign_in(req: http.Request, key: str, now: i64, data: str) -> http.Response needs { std.sys.Fs } {
     let form = http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? "")
     let given = http.Form.get_cloned(form, "key") ?? ""
     if !std.crypto.ct_eq(std.bytes.of_str(given.trim()), std.bytes.of_str(key)) {
+        note_door(data, "wrong key", browser(req), now)
         return answer(403, "text/plain; charset=utf-8", "That is not the owner's key. Go back and try again.\n")
     }
+    note_door(data, "in", browser(req), now)
     let signed = http.Cookie.sign(std.bytes.of_str(key), "owner ${now + SIGNED_MS}")
     answer(303, "text/plain; charset=utf-8", "").with_header("Location", "/").with_header("Set-Cookie", cookie(signed, YEAR_S))
 }
@@ -107,6 +113,27 @@ priv fn order(req: http.Request, owner: bool, up: Updates) -> http.Response need
         return answer(409, "text/plain; charset=utf-8", "That can't be done right now. The page shows what is going on.\n")
     }
     answer(202, "text/plain; charset=utf-8", "On its way.\n")
+}
+
+/// Ends every sign-in from before now, this one too.
+priv fn out_everywhere(req: http.Request, owner: bool, data: str, now: i64) -> http.Response needs { std.sys.Fs } {
+    if !owner { return answer(403, "text/plain; charset=utf-8", "Only the owner can do that.\n") }
+    std.sys.Fs.write_atomic("$data/web/signed-out", "$now\n") ?? return answer(500, "text/plain; charset=utf-8", "That could not be saved: all are still signed in.\n")
+    note_door(data, "out everywhere", browser(req), now)
+    answer(202, "text/plain; charset=utf-8", "All are signed out.\n").with_header("Set-Cookie", cookie("", 0))
+}
+
+/// A file another program left, if it is whole JSON, else `null`.
+fn whole_json(text: str) -> str {
+    let read = try std.json.Value.parse(text)
+    if read is .Ok(_) { text.trim().clone() } else { "null" }
+}
+
+/// The owner has seen all incidents there are. The keeper adds what comes later as new.
+priv fn seen(owner: bool, data: str, now: i64) -> http.Response needs { std.sys.Fs } {
+    if !owner { return answer(403, "text/plain; charset=utf-8", "Only the owner can do that.\n") }
+    std.sys.Fs.write_atomic("$data/web/incidents-seen", "$now\n") ?? return answer(500, "text/plain; charset=utf-8", "That could not be saved.\n")
+    answer(202, "text/plain; charset=utf-8", "Noted.\n")
 }
 
 /// The owner's pause button: `act` is "pause" or "play". The bots look for the file it leaves (`svan.client.paused`)
@@ -135,7 +162,7 @@ priv fn player(req: http.Request, owner: bool, data: str) -> http.Response needs
     }
 }
 
-pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs { std.sys.Fs, std.sys.Clock } {
+pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.App needs { std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/page.css", 1)?
@@ -150,6 +177,11 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
         b.add(.Get, "/api/stats", 10)?
         b.add(.Get, "/api/health", 11)?
         b.add(.Post, "/play", 12)?
+        b.add(.Get, "/api/trend", 13)?
+        b.add(.Get, "/api/doors", 14)?
+        b.add(.Post, "/signout-everywhere", 15)?
+        b.add(.Post, "/seen", 16)?
+        b.add(.Get, "/api/lab", 17)?
         for i in 0u64..files.pictures.len() { b.add(.Get, files.pictures[i].path, FIRST_PICTURE + i.to_u32())? }
     }
 
@@ -163,19 +195,27 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
             return answer(403, "text/plain; charset=utf-8", "This button only works on the bot's own page. Reload it and try again.\n")
         }
         let now = wall_ms()
-        let until = signed_until(req, key, now)
+        let until = signed_until(req, key, now, data)
         let query: str = std.text.from_utf8_slice(req.query()) ?? ""
         match route {
             0 => answer(200, "text/html; charset=utf-8", files.html),
             1 => answer(200, "text/css; charset=utf-8", files.css),
             2 => answer(200, "text/javascript; charset=utf-8", files.js),
             3 => answer(200, "application/json", state_json(live_files(data), load_known(data), now, until > 0, up.look(), until, until == 0 && !cookie_of(req).is_empty(), svan.client.paused(data))),
-            5 => order(req, until > 0, up),
+            5 => {
+                let done = order(req, until > 0, up)
+                if done.status == 202 { note_door(data, "update", browser(req), now) }
+                done
+            },
             6 => answer(204, "text/plain; charset=utf-8", "").with_header("Set-Cookie", cookie("", 0)),
-            12 => pause_or_play(req, until > 0, data, up.look()),
+            12 => {
+                let done = pause_or_play(req, until > 0, data, up.look())
+                if done.status == 202 { note_door(data, if svan.client.paused(data) { "pause" } else { "play" }, browser(req), now) }
+                done
+            },
             7 => player(req, until > 0, data),
             // They hold our cards and thoughts.
-            8 | 9 | 10 | 11 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),
+            8 | 9 | 10 | 11 | 13 | 14 | 17 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),
             8 => answer(200, "application/json", hands_json(data, Wanted.from(query), names_of(live_files(data)))),
             9 => {
                 let q = http.Form.parse(query)
@@ -184,7 +224,12 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
             },
             10 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/stats.json") ?? "{\"at\":0,\"unknown\":0,\"bad\":0,\"undated\":0,\"rows\":[]}"),
             11 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/health.json") ?? "null"),
-            _ => sign_in(req, key, now),
+            13 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/trend.json") ?? "{\"points\":[]}"),
+            14 => answer(200, "application/json", "{\"doors\":${std.json.encode(doors(data))},\"since\":${signed_out_at(data)},\"incidents\":${std.json.encode(Incidents.open(data).list)}}"),
+            17 => answer(200, "application/json", whole_json(std.sys.Fs.read_text(lab) ?? "")),
+            15 => out_everywhere(req, until > 0, data, now),
+            16 => seen(until > 0, data, now),
+            _ => sign_in(req, key, now, data),
         }
     }
 }

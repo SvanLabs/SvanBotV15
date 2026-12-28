@@ -1,0 +1,50 @@
+/// Who came in, and what the owner's buttons did: `<data>/web/doors.jsonl`, the last few hundred lines, for the
+/// owner. And the moment from which on older sign-ins no longer count, `<data>/web/signed-out`. Never a key or a cookie.
+namespace svan.web
+
+const LINES: u64 = 400
+/// Wrong keys in a row leave one line this often, or a stranger could push everything else out.
+const AGAIN_MS: i64 = 60_000
+
+@derive(std.Json, Eq, Show)
+pub struct Door {
+    /// Unix milliseconds.
+    pub at: i64,
+    /// "in", "wrong key", "out everywhere", "pause", "play", or "update" with what was asked.
+    pub what: str,
+    /// What the browser calls itself, cut short.
+    pub by: str = "",
+}
+
+pub fn doors(data: str) -> Vec<Door> needs { std.sys.Fs } {
+    let out: Vec<Door> = []
+    for line in (std.sys.Fs.read_text("$data/web/doors.jsonl") ?? "").lines() {
+        out.push(std.json.decode<Door>(line) ?? continue)
+    }
+    out
+}
+
+/// The first 120 letters. A browser's name is plain ASCII; anything else is left out whole.
+fn short(text: str) -> str {
+    if text.len() <= 120 { return text.clone() }
+    let bytes = std.bytes.of_str(text)
+    std.text.from_utf8_slice(bytes.view_of()[0..120]) ?? ""
+}
+
+pub fn note_door(data: str, what: str, by: str, now: i64) needs { std.sys.Fs } {
+    let all = doors(data)
+    if !all.is_empty() {
+        let last = all[all.len() - 1].clone()
+        if what == "wrong key" && last.what == what && now - last.at < AGAIN_MS && now >= last.at { return }
+    }
+    all.push(Door { at: now, what: what.clone(), by: short(by) })
+    let text = ""
+    let from: u64 = if all.len() > LINES { all.len() - LINES } else { 0 }
+    for i in from..all.len() { text.push("${std.json.encode(all[i])}\n") }
+    std.sys.Fs.write_atomic("$data/web/doors.jsonl", text) ?? ()
+}
+
+/// Sign-ins from before this moment are over. 0 when nobody ever signed out everywhere.
+pub fn signed_out_at(data: str) -> i64 needs { std.sys.Fs } {
+    std.num.parse_i64((std.sys.Fs.read_text("$data/web/signed-out") ?? "0").trim()) ?? 0
+}
