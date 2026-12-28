@@ -29,23 +29,30 @@ pub struct Weighed {
 /// Work per round, and the most rounds for one decision.
 const ROUND: Effort = Effort { boards: 48, samples: 1200, runs: 8 }
 const ROUNDS: u64 = 10
-/// The most rounds when several cores think along. 80 won 31 chips a table more over 3,000 tables
-/// (95% interval 3 to 59), but -1 (-21 to 20) over 6,000 fresh ones: more thinking does not pay yet.
-const WIDE_ROUNDS: u64 = 10
+/// The most rounds when several cores think along: one alone, then twice as many as there are cores.
+/// The owner wants the computer used. More rounds were not shown to win more: 80 brought 31 chips a
+/// table over 3,000 tables (95% interval 3 to 59), but -1 (-21 to 20) over 6,000 fresh ones.
+const WIDE_ROUNDS: u64 = 33
 
 pub fn Engine.new() -> Engine {
     let net = Policy.load(FIELD_POLICY) ?? Policy.new(0)
     let own = Policy.load(OWN_POLICY)
+    let more: Vec<Policy> = []
+    for text in MORE_POLICIES { if Policy.load(text) is .Some(p) { more.push(p) } }
     Engine {
-        brain: Brain { policy: move net, own: move own, combos: Combos.new() },
+        brain: Brain { policy: move net, more: move more, own: move own, combos: Combos.new(), personal: true },
         book: Book.new(), hands: 0, turns: 0, last: .None, patience_ms: 1500, round: ROUND,
     }
 }
 
-/// Whether this build can play: both nets are whole, and a plain spot is thought through to a
+/// From here on every board is looked up in memory instead of ranked anew.
+pub fn Engine.look_up(mut e: Engine, move table: Atlas) { e.brain.atlas = .Some(move table) }
+
+/// Whether this build can play: all nets are whole, and a plain spot is thought through to a
 /// sensible answer. The updater asks before it lets a version near a table.
 pub fn self_test() -> bool {
     if Policy.load(FIELD_POLICY).is_none() || Policy.load(OWN_POLICY).is_none() { return false }
+    for text in MORE_POLICIES { if Policy.load(text).is_none() { return false } }
     let players: Vec<svan.api.Player> = [
         svan.api.Player { seat: 0, name: "a", stack: 2000, post: 10 },
         svan.api.Player { seat: 1, name: "b", stack: 2000, post: 20 },

@@ -19,6 +19,28 @@ test "parse_cards empty" {
     assert (r ?? []).len() == 0
 }
 
+/// Any set of distinct cards survives the trip to text and back, in order. The single-card
+/// round trip above cannot see a dropped or duplicated card in a longer hand (TKT-0055 G2).
+test "any card set survives text" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..500u64 {
+        let n = r.below(8)
+        let cards: Vec<u8> = []
+        let used: u64 = 0
+        while cards.len() < n {
+            let c = r.below(52).to_u8()
+            let bit = card_bit(c)
+            if used & bit == 0 {
+                used |= bit
+                cards.push(c)
+            }
+        }
+        let back = parse_cards(cards_text(cards)) ?? fail std.NotFound {}
+        assert back.len() == cards.len() && set_of(back) == set_of(cards)
+        for i in 0..cards.len() { assert back[i] == cards[i] }
+    }
+}
+
 test "Rng deterministic" {
     let r1 = Rng.new(42)
     let r2 = Rng.new(42)

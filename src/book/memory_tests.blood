@@ -87,3 +87,37 @@ test "a book that is not ours gives an empty book" {
     assert m.clock == 0
     assert Memory.load("").len() == 0
 }
+
+priv fn same_reading(a: Reading, b: Reading) -> bool {
+    if a.effective != b.effective || a.sure != b.sure { return false }
+    for k in 0..4 { if a.group[k] != b.group[k] { return false } }
+    for k in 0..12 { if a.face_fold[k] != b.face_fold[k] || a.face_raise[k] != b.face_raise[k] || a.face_band[k] != b.face_band[k] { return false } }
+    for k in 0..3 { if a.enter[k] != b.enter[k] { return false } }
+    for k in 0..6 { if a.unbet[k] != b.unbet[k] { return false } }
+    true
+}
+
+/// Any book built by legal operations survives save/load: same clock, same players, same
+/// readings for everyone in it (and for a stranger), and saving the loaded book again is
+/// stable. Counts fade as the clock moves, so the saved numbers are fractional, not just
+/// integers (TKT-0055 gaps G2/G6, stored-state side).
+test "any book survives save and load" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    let names: [str; 4] = ["ann", "bo", "cy", "di"]
+    for _ in 0..100u64 {
+        let m = Memory.new()
+        for _i in 0..200u64 {
+            let name = names[r.below(4)]
+            let pick = r.below(10)
+            if pick < 4 { m.face(name, r.below(3), r.below(4), r.below(3)) }
+            else if pick < 6 { m.enter(name, r.below(3), r.below(2) == 0) }
+            else if pick < 8 { m.unbet(name, r.below(3), r.below(2) == 0, r.below(2) == 0) }
+            else { m.tick() }
+        }
+        let back = Memory.load(m.save())
+        assert back.clock == m.clock && back.len() == m.len()
+        for name in names { assert same_reading(back.read(name), m.read(name)) }
+        assert same_reading(back.read("stranger"), m.read("stranger"))
+        assert Memory.load(back.save()).save() == back.save()
+    }
+}

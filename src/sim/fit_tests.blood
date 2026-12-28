@@ -4,6 +4,10 @@ fn choice(street: u64, facing: bool, raises: u64, did: u64) -> svan.sim.people.C
     svan.sim.people.Choice { street, facing, raises, led: false, did, fold: 0.25, raise: 0.5 }
 }
 
+fn choice2(street: u64, facing: bool, raises: u64, did: u64, led: bool) -> svan.sim.people.Choice {
+    svan.sim.people.Choice { street, facing, raises, led, did, fold: 0.25, raise: 0.5 }
+}
+
 test "each decision counts for the habits it shows" {
     let first = told(choice(0, true, 0, 2))
     assert first.len() == 2 && first[0].0 == 0 && first[0].1 == 1.0 && first[0].2 == 0.75 && first[1].0 == 1
@@ -18,4 +22,52 @@ test "a gap is seen minus said, and one player is one sample" {
     assert even.1 == 0.5 && even.2 == 0.5 && even.3 == 0.0
     let apart = gap([Tally { n: 10.0, did: 10.0, said: 5.0 }, Tally { n: 10.0, did: 0.0, said: 5.0 }])
     assert apart.1 == apart.2 && apart.3 > 0.5
+}
+
+test "gap with no players or one player has margin 1" {
+    let empty = gap([])
+    assert empty.0 == 0.0 && empty.1 == 0.0 && empty.2 == 0.0 && empty.3 == 1.0
+    let one = gap([Tally { n: 5.0, did: 2.0, said: 1.0 }])
+    assert one.0 == 5.0 && one.1 == 0.4 && one.2 == 0.2 && one.3 == 1.0
+}
+
+test "told returns only valid habit indices, at most two, never duplicated" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    for _ in 0..500u64 {
+        let street = r.below(5)
+        let raises = r.below(5)
+        let did = r.below(3)
+        let facing = r.below(2) == 0
+        let led = r.below(2) == 0
+        let ts = told(choice2(street, facing, raises, did, led))
+        assert ts.len() <= 2
+        for i in 0..ts.len() {
+            assert ts[i].0 < 14u64
+            assert ts[i].1 == 0.0 || ts[i].1 == 1.0
+            for j in i + 1..ts.len() {
+                assert ts[i].0 != ts[j].0
+            }
+        }
+    }
+}
+
+test "gap rates stay in range and margin is non-negative" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    for _ in 0..300u64 {
+        let players = 2 + r.below(5)
+        let tallies: Vec<Tally> = []
+        let nsum: f64 = 0.0
+        for _p in 0..players {
+            let n = 1 + r.below(10)
+            let did = r.below(n + 1)
+            let said = r.below(n + 1)
+            tallies.push(Tally { n: n.to_f64(), did: did.to_f64(), said: said.to_f64() })
+            nsum += n.to_f64()
+        }
+        let (n, seen, saidr, margin) = gap(tallies)
+        assert n == nsum
+        assert seen >= 0.0 && seen <= 1.0
+        assert saidr >= 0.0 && saidr <= 1.0
+        assert margin >= 0.0
+    }
 }

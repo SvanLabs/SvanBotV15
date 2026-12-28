@@ -69,6 +69,8 @@ struct Player {
     looked: u64 = 0,
     /// Off while a memory of players lies on the disk that we could neither read nor move away.
     saves: bool = true,
+    /// How far we have learned from each bot's hand log.
+    marks: Map<str, u64> = Map.new<str, u64>(),
 }
 
 /// Save what we know about players this often.
@@ -76,18 +78,23 @@ const SAVE_HANDS: u64 = 25
 
 priv fn Player.book_path(p: Player) -> str { "${p.cfg.data_dir}/players-${p.bot.name}.book" }
 
-/// Loads our own memory of players, then whatever the shipped book (last season and before) and
-/// our other bots' books know better. All of it was seen in public at the tables.
+/// Loads our own memory of players and learns what has come into any bot's log since. Without a memory that
+/// says how far it had read, everything is learned anew: the shipped book (last season and before), then
+/// every log. Last, whatever an older memory knows better. All of it was seen in public at the tables.
 fn Player.remember(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let own = p.book_path()
+    let text: str = ""
     if std.sys.Fs.exists(own) ?? true {
-        let text = std.sys.Fs.read_text(own) ?? ""
-        if svan.engine.Book.sound(text) { p.engine.load(text) } else {
-            p.set_aside(own)
-            // The lines that are whole are still right.
-            p.engine.fill(text)
-        }
+        text = std.sys.Fs.read_text(own) ?? ""
+        if svan.engine.Book.sound(text) { p.marks = marks_of(text) } else { p.set_aside(own) }
     }
+    if p.marks.len() > 0 { p.engine.load(text) } else {
+        p.engine.fill(std.sys.Fs.read_text(p.cfg.seed_book) ?? "")
+        p.catch_up()
+        // What an older memory knows better, and of a damaged one the lines that are whole.
+        p.engine.fill(text)
+    }
+    p.catch_up()
     let others: Vec<str> = [p.cfg.seed_book.clone()]
     let entries = std.sys.Fs.list(p.cfg.data_dir) ?? []
     for e in entries {
@@ -118,10 +125,25 @@ priv fn Player.set_aside(mut p: Player, own: str) needs { std.sys.Fs, std.sys.St
     }
 }
 
+/// Learns the hands that came into our bots' logs since the last time.
+fn Player.catch_up(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let me: Vec<str> = [std.text.lower(p.bot.name), std.text.lower(p.session.called)]
+    try { let _ = learn_logs(mut p.engine, mut p.marks, p.cfg.data_dir, "hands-${p.bot.name}.jsonl", me)? } catch { e => say(p.bot.name, "reading the hand logs: $e") }
+}
+
 fn Player.save(p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if !p.saves { return }
     let text = p.engine.save()
+    text.push(marks_text(p.marks))
     try { replace_private(p.book_path(), text, true)? } catch { e => say(p.bot.name, "saving players: $e") }
+}
+
+/// Where the ranking of every board is kept. Each bot holds its own copy in memory, 450 MB.
+pub fn boards_path(cfg: Settings) -> str { "${cfg.data_dir}/boards.bin" }
+
+/// Works the table of boards out if there is no whole one yet, so that the bots only have to read it.
+pub fn lay_out_boards(cfg: Settings) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try { let _ = svan.engine.Atlas.keep(svan.engine.Combos.new(), boards_path(cfg))? } catch { e => std.sys.Stdio.eprintln("table of boards: $e") }
 }
 
 /// Plays one bot until asked to stop: connect, play until the socket fails, wait, repeat.
@@ -133,6 +155,8 @@ pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<
     let prefix = "v15-${std.sys.Clock.now()}-${bot.name}"
     let buy_in = cfg.buy_in
     let p = Player { bot, cfg, i, session: Session.new(buy_in, prefix), engine: svan.engine.Engine.new() }
+    if svan.engine.Atlas.read(svan.engine.Combos.new(), boards_path(p.cfg)) is .Some(table) { p.engine.look_up(move table) }
+    else { say(p.bot.name, "no table of boards: every board is ranked anew, which is slower") }
     p.remember()
     let backoff = FIRST_BACKOFF_S
     let refusals: u64 = 0
@@ -318,9 +342,17 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> O
 priv fn Player.finished(mut p: Player, move record: svan.api.Record) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let path = "${p.cfg.data_dir}/hands-${p.bot.name}.jsonl"
     let from = Source { id: p.session.table.done.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone() }
-    try { history_append(path, record, from)? } catch { e => say(p.bot.name, "hand log: $e") }
+    // From the log we learn our own hand and what the others have seen meanwhile.
+    try {
+        history_append(path, record, from)?
+        p.catch_up()
+    } catch {
+        e => {
+            say(p.bot.name, "hand log: $e")
+            p.engine.learn(record)
+        },
+    }
     p.trim_logs()
-    p.engine.learn(record)
     p.session.stamp(std.sys.Clock.wall().ns / 1_000_000)
     if p.session.hands % SAVE_HANDS == 0 { p.save() }
     if p.session.hands % 100 == 0 { say(p.bot.name, "${p.session.hands} hands, ${p.session.net} chips") }

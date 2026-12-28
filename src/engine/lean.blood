@@ -255,8 +255,13 @@ pub fn Brain.meet_all(b: Brain, mut book: Book, h: svan.api.Record) {
             view = board_view(board)
             let from = place.len()
             for _ in 0..COMBOS * 2 { place.push(0.0) }
-            b.combos.promise(svan.poker.set_of(board), 24, mut rng).shares(mut place[from..from + COMBOS])
-            b.combos.made(svan.poker.set_of(board)).shares(mut place[from + COMBOS..from + COMBOS * 2])
+            if b.atlas is .Some(table) {
+                table.shares(svan.poker.set_of(board), true, mut place[from..from + COMBOS])
+                table.shares(svan.poker.set_of(board), false, mut place[from + COMBOS..from + COMBOS * 2])
+            } else {
+                b.combos.promise(svan.poker.set_of(board), 24, mut rng).shares(mut place[from..from + COMBOS])
+                b.combos.made(svan.poker.set_of(board)).shares(mut place[from + COMBOS..from + COMBOS * 2])
+            }
         }
         let i = g.t.actor
         if i >= g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i || g.t.street != a.street.to_u64() { break }

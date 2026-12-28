@@ -4,4 +4,16 @@
 /secrets/
 *.env
 *.token
+*.key
+*.keys
+*.pem
+*.p12
+.env.*
+*.log
+# Recorded hands hold the names of players.
+*.jsonl
+# Notes of coding assistants.
+.claude/
+CLAUDE.md
+AGENTS.md
 

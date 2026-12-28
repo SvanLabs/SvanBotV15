@@ -95,3 +95,22 @@ test "a damaged book is told from a whole one, and never yields a wrong number" 
         assert Book.load(text.replace("alice\t7", "alice\t$wrong")).len() == 0
     }
 }
+
+test "of two books that saw a person equally often, our own keeps its word" {
+    let ours = Lean.new()
+    ours.base[0] = 0.25
+    ours.base_sure[0] = 2.0
+    let theirs = Lean.new()
+    theirs.base[0] = -0.75
+    theirs.base_sure[0] = 2.0
+    let a = Book.new()
+    a.know("dave", ours)
+    let b = Book.new()
+    b.know("dave", theirs)
+    a.fill(b)
+    assert a.lean("dave").base[0] == 0.25
+    theirs.base_sure[0] = 3.0
+    b.know("dave", theirs)
+    a.fill(b)
+    assert a.lean("dave").base[0] == -0.75
+}

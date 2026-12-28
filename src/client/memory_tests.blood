@@ -1,0 +1,126 @@
+namespace svan.client
+
+/// A hand of `names` in seats 0 to 5: the one after the big blind raises, all others fold.
+priv fn hand_line(id: str, names: [str; 6]) -> str {
+    let seats: Vec<str> = []
+    let stacks: [u64; 6] = [2000, 1990, 1980, 2000, 2000, 2000]
+    let posts: [u64; 6] = [0, 10, 20, 0, 0, 0]
+    for i in 0u64..6 { seats.push("[$i,\"${names[i]}\",${stacks[i]},${posts[i]}]") }
+    "{\"deal\":{\"btn\":0,\"seats\":[${std.text.join(seats, ",")}]},\"bb\":20,\"b\":\"\",\"a\":[[3,\"r\",60],[4,\"f\",0],[5,\"f\",0],[0,\"f\",0],[1,\"f\",0],[2,\"f\",0]],\"cuts\":[],\"sd\":{},\"won\":[3],\"t\":1,\"id\":\"$id\"}\n"
+}
+
+priv fn bot_of(name: str, dir: str) -> Player {
+    Player {
+        bot: Bot { name: name.clone(), key: "test-key" },
+        cfg: Settings { data_dir: dir.clone(), local: true, seed_book: "none" },
+        session: Session.new(5000, "t"),
+        engine: svan.engine.Engine.new(),
+    }
+}
+
+priv fn hands_of(p: Player, name: str) -> f32 { svan.engine.Book.load(p.engine.save()).get(name).hands }
+
+test "what one bot sees all know, each hand once, over restarts too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ours = "${dir.path()}/hands-One.jsonl"
+        let theirs = "${dir.path()}/hands-Two.jsonl"
+        std.sys.write_text(ours, hand_line("a", ["one", "ann", "bo", "cy", "di", "ed"]))?
+        std.sys.write_text(theirs, hand_line("b", ["two", "ann", "flo", "cy", "gus", "hal"]))?
+        let p = bot_of("One", dir.path())
+        p.remember()
+        assert hands_of(p, "ann") == 2.0 && hands_of(p, "bo") == 1.0 && hands_of(p, "flo") == 1.0
+        // Nothing new, nothing counted again.
+        p.catch_up()
+        assert hands_of(p, "ann") == 2.0
+        // A line that is still being written waits for its end.
+        let next = hand_line("c", ["two", "ann", "flo", "cy", "gus", "hal"])
+        append_line(theirs, "not a hand")?
+        let before = std.sys.Fs.read_text(theirs)?
+        std.sys.write_text(theirs, "$before${next[0..next.len() - 9]}")?
+        p.catch_up()
+        assert hands_of(p, "ann") == 2.0
+        std.sys.write_text(theirs, "$before$next")?
+        p.catch_up()
+        assert hands_of(p, "ann") == 3.0
+        p.save()
+        // The next program starts from the file and reads only what came since.
+        std.sys.write_text(theirs, "$before$next$next")?
+        let q = bot_of("One", dir.path())
+        q.remember()
+        assert hands_of(q, "ann") == 4.0 && hands_of(q, "bo") == 1.0
+        // Killed before it saved: the hands since are read again from the logs.
+        let r = bot_of("One", dir.path())
+        r.remember()
+        assert hands_of(r, "ann") == 4.0
+    }
+}
+
+test "a hand two of our bots played counts once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let same = hand_line("a", ["one", "ann", "two", "cy", "di", "ed"])
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", same)?
+        std.sys.write_text("${dir.path()}/hands-Two.jsonl", same)?
+        let p = bot_of("One", dir.path())
+        p.remember()
+        assert hands_of(p, "ann") == 1.0
+    }
+}
+
+test "a damaged memory builds itself up again from the logs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = "${dir.path()}/hands-One.jsonl"
+        let line = hand_line("a", ["one", "ann", "bo", "cy", "di", "ed"])
+        std.sys.write_text(log, "$line$line$line")?
+        let p = bot_of("One", dir.path())
+        p.remember()
+        p.save()
+        let own = "${dir.path()}/players-One.book"
+        let whole = std.sys.Fs.read_text(own)?
+        for part in [0u64, 1, 2] {
+            let damage: str = if part == 0 { "" } else if part == 1 { "nonsense" } else { whole[0..whole.len() / 2].clone() }
+            std.sys.write_text(own, damage)?
+            let q = bot_of("One", dir.path())
+            q.remember()
+            assert hands_of(q, "ann") == 3.0
+        }
+        // A memory from before the marks: the logs count, and nothing it knew better is lost.
+        let old = svan.engine.Book.new()
+        let s = svan.engine.Stats.new()
+        s.hands = 70.0
+        old.put("zoe", s)
+        s.hands = 1.0
+        old.put("ann", s)
+        std.sys.write_text(own, old.save())?
+        let r = bot_of("One", dir.path())
+        r.remember()
+        assert hands_of(r, "ann") == 3.0 && hands_of(r, "zoe") == 70.0
+    }
+}
+
+test "a log that became shorter is not read twice, and other files are left alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = "${dir.path()}/hands-One.jsonl"
+        let line = hand_line("a", ["one", "ann", "bo", "cy", "di", "ed"])
+        std.sys.write_text(log, "$line$line")?
+        std.sys.write_text("${dir.path()}/decisions-One.jsonl", line)?
+        let p = bot_of("One", dir.path())
+        p.remember()
+        std.sys.write_text(log, line)?
+        p.catch_up()
+        assert hands_of(p, "ann") == 2.0
+        std.sys.write_text(log, "$line$line")?
+        p.catch_up()
+        assert hands_of(p, "ann") == 3.0
+        // Marks survive the file, and nonsense in their place is no mark.
+        assert marks_of(marks_text(p.marks)).lookup("hands-One.jsonl") == p.marks.lookup("hands-One.jsonl")
+        assert marks_of("hands-One.jsonl\tread x\nhands-One.jsonl\tread -4\nann\tread 5\n").len() == 0
+    }
+}

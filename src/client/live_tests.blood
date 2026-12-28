@@ -240,3 +240,43 @@ test "a restarted bot reads its last picture back" {
         assert svan.poker.cards_text(player.session.past_hole.view_of()) == "7h2d"
     }
 }
+
+priv fn probe_venue(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let p = accept(listener)?
+    defer Peer.close(move p)
+    let _ = upgrade(mut p)?
+    let pad = "x".repeat(1_100_000)
+    p.say("{\"type\":\"probe\",\"pad\":\"$pad\"}")?
+    ""
+}
+
+priv fn probe_client(base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } fails { http.WsConnError } {
+    let dial = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    let ws = http.WsConn.connect("ws://$base/ws", [("Authorization", "Bearer x")], .None, dial)?
+    defer http.WsConn.abort(move ws)
+    try {
+        let got: Option<http.WsEvent> = ws.next_event(std.sys.Clock.now() + 5_000_000_000)?
+        if got is .Some(_) { "event delivered" } else { "no event" }
+    } catch {
+        e => "error: $e",
+    }
+}
+
+test "a venue frame over 1 MB is refused, not held in memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+        provide { http.Client.Reactor(rest) } {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let base = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            scope {
+                let server: std.tasks.Task<str, std.tasks.NoError> = fork {
+                    probe_venue(listener) ?? "probe venue error"
+                }
+                let outcome = probe_client(base) ?? "probe client error"
+                assert outcome.contains("TooLarge") && !outcome.contains("event delivered")
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+}

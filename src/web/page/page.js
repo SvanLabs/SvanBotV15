@@ -199,7 +199,7 @@ function drawHero(b) {
   const others = state.bots.filter(x => x !== b && resting(x)).length;
   draw(el("score"), `<p><i class="lamp ${active(b) ? "good" : ""}"></i>${esc(b.bot)}: ${doing(b).toLowerCase()}${others ? `. ${count(others, "bot rests", "bots rest")}` : ""}</p>
     <h1 class="${colour(won)}">${live(won, "gain")}</h1>
-    <p>chips ${won < 0 ? "lost" : "won"} at the tables ${season ? `this season, over ${count(r.hands, "hand")}` : "since the program last started"}</p>`);
+    <p>chips ${won < 0 ? "lost" : "won"} at the tables ${season ? `this season, over ${count(r.hands, "hand")}` : `over ${count(b.hands, "hand")}`}</p>`);
   const curve = season && state.season.starts ? [[state.season.starts, 0], ...history(b).filter(p => p.at > state.season.starts).map(p => [p.at, p.won])] : [];
   draw(el("scene"), scenery(el("hero").clientWidth, el("hero").clientHeight, curve));
   el("scene").setAttribute("aria-label", curve.length > 1 ? `Chips won through the season, ${gain(won)} so far` : "");
@@ -237,6 +237,20 @@ function drawTrouble() {
   const stuck = state.bots.filter(b => b.trouble && !resting(b) && !atTable(b));
   el("trouble").hidden = !stuck.length;
   draw(el("trouble"), stuck.map(b => `<p><b>${esc(b.bot)} is not playing</b>${esc(b.trouble)}</p>`).join(""));
+}
+
+/* ---- operator panel: owner only, read from the decision logs, nothing to press ---- */
+function drawOps() {
+  el("opsbox").hidden = !state.owner;
+  if (!state.owner) return;
+  const ops = state.ops ?? {}, line = b => {
+    const o = ops[b.bot.toLowerCase()];
+    const lat = o?.p50 == null ? "–" : `${num(o.p50)} / ${num(o.p95)} / ${num(o.p99)} ms`;
+    const err = b.trouble && !resting(b) ? esc(b.trouble) : o?.safe_turns ? `${count(o.safe_turns, "turn")} played safe without thinking` : "no error";
+    const fact = o ? `${count(o.decisions, "decision", "decisions")}${o.version ? `, version ${esc(o.version)}` : ""}` : "no decisions yet";
+    return `<p><b class="cut">${esc(b.bot)}</b> ${doing(b).toLowerCase()} · answers in ${lat} (p50 / p95 / p99) · ${fact} · ${err}</p>`;
+  };
+  draw(el("ops"), state.bots.map(line).join("") || `<p class="dim">No bot yet.</p>`);
 }
 
 function outlook(b) {
@@ -307,12 +321,18 @@ function drawSeason(b) {
   }).join("")}</tbody></table>`);
 }
 
+// A bot's hands and chips won: the venue's count for the season, or our own until it has one.
+function tally(b) {
+  const r = standing(b);
+  return r?.hands ? { hands: r.hands, net: r.won } : { hands: b.hands, net: b.net };
+}
+
 function drawCrew() {
   const up = state.bots.filter(b => !resting(b)), idle = state.bots.filter(resting);
-  const rows = up.map(b => `<a class="bot" href="#table" data-bot="${esc(b.bot)}"><span><b class="cut">${esc(b.bot)}</b><small>${doing(b)}</small></span>
-    <span><b class="n ${colour(b.net)}">${b.hands ? gain(b.net) : "–"}</b><small>${count(b.hands, "hand")}${b.hands && b.bb ? `, ${n(gain(b.net / b.hands / b.bb * 100))} bb/100` : ""}</small></span>
+  const rows = up.map(b => [b, tally(b)]).map(([b, t]) => `<a class="bot" href="#table" data-bot="${esc(b.bot)}"><span><b class="cut">${esc(b.bot)}</b><small>${doing(b)}</small></span>
+    <span><b class="n ${colour(t.net)}">${t.hands ? gain(t.net) : "–"}</b><small>${count(t.hands, "hand")}${t.hands && b.bb ? `, ${n(gain(t.net / t.hands / b.bb * 100))} bb/100` : ""}</small></span>
     <span><b class="n">${b.score == null ? "–" : num(b.score)}</b><small>season chips</small></span></a>`);
-  const most = Math.max(0, ...up.map(b => b.hands));
+  const most = Math.max(0, ...up.map(b => tally(b).hands));
   if (most && most < 1000) rows.push(`<p class="few"><small>bb/100 is big blinds won per 100 hands. Under 1,000 hands it is mostly luck.</small></p>`);
   if (idle.length) rows.push(`<div class="rest"><h3>Resting</h3><p>${esc(upper(idle[0].trouble.slice(REST.length)))}</p><ul>${idle.map(b => `<li>${esc(b.bot)}</li>`).join("")}</ul></div>`);
   draw(el("crew"), rows.join("") || `<p class="dim">No bot has been started yet.</p>`);
@@ -499,15 +519,15 @@ function drawForm(b) {
   draw(el("formsub"), hands.length ? `the last ${num(hands.length)}: ${n(gain(sum), colour(sum))} chips` : "");
   // Square roots, so that one huge pot does not flatten the others.
   const bar = h => { const tall = h.net ? Math.max(3, 48 * Math.sqrt(Math.abs(h.net) / most)) : 0; return `<i class="${h.net > 0 ? "won" : "lost"}" data-k="${esc(h.id)}" title="${gain(h.net)}" style="--tall:${tall}%;--top:${h.net > 0 ? 100 * (50 - tall) / (100 - tall) : 100 * 50 / (100 - tall)}%"></i>`; };
-  draw(el("runs"), hands.length ? `<div class="bars" role="img" aria-label="Chips won and lost in the last ${hands.length} hands">${hands.map(bar).join("")}</div>` : `<p class="dim">No finished hands since the program started.</p>`);
+  draw(el("runs"), hands.length ? `<div class="bars" role="img" aria-label="Chips won and lost in the last ${hands.length} hands">${hands.map(bar).join("")}</div>` : `<p class="dim">No finished hands yet.</p>`);
   const r = b?.read, part = (some, all, name) => all ? `<div><b class="n">${percent(some, all)}</b><i class="meter" style="--p:${100 * some / all}%"></i><small>${name}, of ${num(all)}</small></div>` : "";
   draw(el("form"), r?.hands ? part(r.plays, r.hands, "hands it plays") + part(r.raises, r.hands, "raises before the flop") + part(r.folds, r.faced, "folds to bets after it") : "");
 }
 function drawFleet(b) {
-  const all = state.bots, sum = f => all.reduce((total, x) => total + (f(x) || 0), 0), won = sum(x => x.net), hands = sum(x => x.hands);
+  const all = state.bots, sum = f => all.reduce((total, x) => total + (f(x) || 0), 0), won = sum(x => tally(x).net), hands = sum(x => tally(x).hands);
   const fact = (value, name) => `<div><b>${value}</b><small>${name}</small></div>`;
   draw(el("fleet"), `<div class="sums">${fact(live(sum(x => x.score)), "season chips in all")}${fact(live(sum(x => atTable(x) ? mine(x)?.stack : 0)), "on the tables")}${fact(live(sum(x => x.bank)), "in the bank")}${fact(`<span class="${colour(won)}">${live(won, "gain")}</span>`, `won in ${count(hands, "hand")}`)}</div>`
-    + all.map(x => { const r = standing(x); return `<button class="mate" data-k="${esc(x.bot)}" data-bot="${esc(x.bot)}" aria-current="${x === b}">${portrait(x.bot)}<span><b class="cut">${esc(x.bot)}</b><small>${r ? `#${num(r.rank)} · ` : ""}${doing(x)}</small></span><span><b class="n">${x.score == null ? "–" : live(x.score)}</b><small>${x.hands ? n(gain(x.net), colour(x.net)) : "no hands"}</small></span></button>`; }).join(""));
+    + all.map(x => { const r = standing(x); return `<button class="mate" data-k="${esc(x.bot)}" data-bot="${esc(x.bot)}" aria-current="${x === b}">${portrait(x.bot)}<span><b class="cut">${esc(x.bot)}</b><small>${r ? `#${num(r.rank)} · ` : ""}${doing(x)}</small></span><span><b class="n">${x.score == null ? "–" : live(x.score)}</b><small>${tally(x).hands ? n(gain(tally(x).net), colour(tally(x).net)) : "no hands"}</small></span></button>`; }).join(""));
 }
 el("fleet").addEventListener("click", event => {
   const row = event.target.closest("[data-bot]");
@@ -595,7 +615,7 @@ function drawHands() {
   draw(el("feed"), all.map(h => {
     const hole = pairs(h.hole), board = pairs(h.board), made = h.end === "show" && hole.length && board.length ? ` with ${named(h.hole + h.board)}` : "";
     return `<li><time class="n dim">${h.at ? TIME.format(h.at) : ""}</time><b class="cut">${esc(h.bot)}</b><span>${cards(hole.length ? hole.map(c => card(c)) : [BACK, BACK])}</span><span>${board.length ? cards(board.map(c => card(c))) : `<small>No flop</small>`}</span><span class="sum n ${colour(h.net)}">${gain(h.net)}</span><small class="how">${ENDED[h.end] ?? ""}${made}${h.net <= 0 && h.pot ? `, the winner made ${num(h.pot)}` : ""}</small></li>`;
-  }).join("") || `<li>No finished hands since the program started.</li>`);
+  }).join("") || `<li>No finished hands yet.</li>`);
 }
 
 /* ---- updates ---- */
@@ -680,7 +700,7 @@ document.addEventListener("click", async event => {
 /* ---- pages and news ---- */
 const PAGES = Array.from(document.querySelectorAll("article"), a => a.id);
 const DRAW = {
-  home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawSeason(b); drawCrew(); },
+  home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); },
   table: drawTable, players: drawPlayers, hands: drawHands, updates: drawUpdates,
 };
 let page = "home", asked = 0;

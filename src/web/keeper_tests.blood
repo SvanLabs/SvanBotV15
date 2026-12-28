@@ -19,3 +19,87 @@ test "a damaged memory of the season is kept beside the new one, and a missing o
         assert std.sys.Fs.read_text("$path.damaged")?.ends_with("poi")
     }
 }
+
+/// The keeper reads logs in chunks and carries the offset between reads, so a chunk must
+/// consume whole lines only: a line cut by the chunk end is left for the next read, never
+/// half-counted (TKT-0055 gaps G3/G6, stored-lines side).
+test "count_lines and tick_lines consume whole lines only" {
+    let reads = Map.new<str, Read>()
+    let text = "${HAND2}\n${HAND2}\npartial"
+    let used = count_lines(std.bytes.Bytes.from_vec(move std.bytes.of_str(text)), mut reads)
+    assert used == HAND2.len() * 2 + 2
+    let ann = reads.lookup("ann") ?? fail std.NotFound {}
+    assert ann.hands == 2
+    let reads2 = Map.new<str, Read>()
+    assert count_lines(std.bytes.Bytes.from_vec(move std.bytes.of_str(HAND2)), mut reads2) == 0 && reads2.is_empty()
+    let ticks: Vec<Tick> = []
+    let dtext = "{\"at\":1000,\"ms\":42}\n{\"at\":2000,\"safe\":\"x\"}\n{\"at\":3000,\"ms\":"
+    let dused = tick_lines(std.bytes.Bytes.from_vec(move std.bytes.of_str(dtext)), mut ticks)
+    assert ticks.len() == 2 && ticks[0].ms == 42 && ticks[1].ms == -1
+    assert dused == dtext.len() - "{\"at\":3000,\"ms\":".len()
+}
+
+/// `read_ops` follows a decision log across appends and across the client's rotation
+/// (set aside at 200 MB, a fresh file starts): appended lines are read once, and after a
+/// rotation the remembered offset past the new file's end resets instead of reading
+/// nothing forever (TKT-0055 gaps G3/G6, stored-lines side).
+test "read_ops reads appends once and survives log rotation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/decisions-x.jsonl"
+        let l1 = "{\"at\":1000,\"v\":\"ab12\",\"ms\":10,\"think\":{}}\n"
+        let l2 = "{\"at\":2000,\"v\":\"ab12\",\"safe\":\"engine could not follow\"}\n"
+        let l3 = "{\"at\":2500,\"v\":\"ab12\",\"ms\":30,\"think\":{}}\n"
+        let l4 = "{\"at\":3500,\"v\":\"cd34\",\"ms\":50,\"think\":{}}\n"
+        std.sys.write_text(path, "${l1}${l2}")?
+        let seen = Map.new<str, u64>()
+        let recent = Map.new<str, Vec<Tick>>()
+        let ops = Map.new<str, Ops>()
+        read_ops(dir.path(), 3000, mut seen, mut recent, mut ops)?
+        let o = ops.lookup("x") ?? fail std.NotFound {}
+        assert o.decisions == 1 && o.safe_turns == 1 && o.p50 == .Some(10) && o.version == "ab12"
+        // Appended line: read once, the earlier lines are not counted twice.
+        std.sys.write_text(path, "${l1}${l2}${l3}")?
+        read_ops(dir.path(), 4000, mut seen, mut recent, mut ops)?
+        let o = ops.lookup("x") ?? fail std.NotFound {}
+        assert o.decisions == 2 && o.safe_turns == 1 && o.p95 == .Some(30) && o.last_at == 2500
+        // Rotation: the set-aside file is replaced by a shorter fresh one.
+        std.sys.Fs.rename(path, "$path.1")?
+        std.sys.write_text(path, l4)?
+        read_ops(dir.path(), 5000, mut seen, mut recent, mut ops)?
+        let o = ops.lookup("x") ?? fail std.NotFound {}
+        assert o.decisions == 3 && o.p50 == .Some(30) && o.version == "cd34" && o.last_at == 3500
+    }
+}
+
+test "pct_of is nearest-rank like tools/ops_panel.py" {
+    assert pct_of([], 50) is .None
+    assert pct_of([10, 20, 30, 40], 50) == .Some(20)
+    assert pct_of([10, 20, 30, 40], 95) == .Some(40)
+    assert pct_of([10, 20, 30, 40], 99) == .Some(40)
+    assert pct_of([7], 99) == .Some(7)
+}
+
+test "tick_of reads a decision line, a safe line, and skips a damaged one" {
+    assert tick_of("not json") is .None
+    let t = tick_of(r#"{"at":1000,"v":"ab12","ms":42,"think":{}}"#) ?? fail std.NotFound {}
+    assert t.at == 1000 && t.ms == 42 && t.v == "ab12"
+    let s = tick_of(r#"{"at":2000,"v":"ab12","safe":"engine could not follow"}"#) ?? fail std.NotFound {}
+    assert s.ms == -1
+}
+
+test "ops_of counts only the window, with percentiles and the newest version" {
+    let ticks: Vec<Tick> = [
+        Tick { at: 500, ms: 999, v: "old" },
+        Tick { at: 1500, ms: 30, v: "ab12" },
+        Tick { at: 2000, ms: 10, v: "ab12" },
+        Tick { at: 2500, ms: -1 },
+        Tick { at: 3000, ms: 20, v: "cd34" },
+        Tick { at: 9000, ms: 1, v: "future" },
+    ]
+    let o = ops_of(ticks, 1000, 3000)
+    assert o.decisions == 3 && o.safe_turns == 1
+    assert o.p50 == .Some(20) && o.p95 == .Some(30) && o.p99 == .Some(30)
+    assert o.last_at == 3000 && o.version == "cd34"
+}

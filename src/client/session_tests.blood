@@ -538,6 +538,33 @@ test "after a restart our cards come from our own last picture" {
     assert spot.hole == (svan.poker.parse_cards("AhKd") ?? [])
 }
 
+test "a restart loses nothing the website counts or lists" {
+    let list = r#""recent":[{"id":"h9","at":1700,"net":-50,"hole":"AhKd","board":"2c3d4h","pot":120,"end":"fold"},{"id":"h8","at":1600,"net":900,"hole":"","board":"","pot":1800,"end":"won"}]"#
+    let counts = r#""here_hands":7,"here_net":-300,"hands":1234,"net":56789"#
+    let s = Session.new(5000, "t")
+    s.recall("{\"hand\":\"\",\"hole\":\"\",$counts,$list}")
+    let after = s.view("me", 9, true)
+    assert after.contains(counts) && after.contains(list)
+    // And once more, from what it wrote itself.
+    let q = Session.new(5000, "t")
+    q.recall(after)
+    assert q.view("me", 9, true) == after
+}
+
+test "a damaged picture brings no nonsense into the counts" {
+    for bad in ["", "{", "{\"hands\":-4}", "{\"hands\":2,\"here_hands\":5}", "{\"hands\":99999999999999999}", "{\"hands\":\"x\",\"recent\":7}", "{\"recent\":[7,null,{}]}"] {
+        let s = Session.new(5000, "t")
+        s.recall(bad)
+        assert s.hands == 0 && s.net == 0 && s.here_hands == 0
+        assert s.view("me", 9, true).contains("\"recent\":[]")
+    }
+    // A stranger's text in the list does not reach the website.
+    let s = Session.new(5000, "t")
+    s.recall(r#"{"hands":1,"recent":[{"id":"h1","at":1,"net":5,"hole":"<b>","board":"\"x","pot":1,"end":"won"},{"id":"h2","end":"<i>"}]}"#)
+    let after = s.view("me", 9, true)
+    assert after.contains(r#""id":"h1","at":1,"net":5,"hole":"","board":"""#) && !after.contains("h2") && !after.contains("<")
+}
+
 test "cards of another hand are never used after a restart" {
     let before = dealt().view("me", 5, false)
     let s = blind()

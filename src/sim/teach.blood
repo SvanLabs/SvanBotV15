@@ -327,14 +327,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         }
     }
     if !on && args.len() > 5 && args[5] == "keep" {
-        // Built into the program, so the bot can't start without it.
-        let code: str = "/// Written by `svan.sim.teach`. Don't edit.\nnamespace svan.engine\n\npub const FIELD_POLICY: str = \""
-        for line in net.save().lines() {
-            code.push(line)
-            code.push("\\n")
-        }
-        code.push("\"\n")
-        std.sys.write_text("src/engine/learned.blood", code)?
-               std.sys.write_text("models/players.book", book.save())?
+        std.sys.write_text("models/players.book", book.save())?
+        std.sys.Stdio.write_out("To build the net into the program: tools/build_nets.py\n")?
     }
 }

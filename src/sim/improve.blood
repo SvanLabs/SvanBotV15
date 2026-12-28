@@ -191,7 +191,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         std.sys.Stdio.write_out("round $round: ${lessons.len() - first_new} new turns, loses ${(before / (lessons.len() - first_new).to_f64()).to_f32()} of the pot a turn, ${(after / late).to_f32()} after learning, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
     }
     if keep_it {
-        // Built into the program, like the opponents' net.
+        std.sys.Stdio.write_out("To build it into the program: tools/build_nets.py\n")?
         let code: str = "/// Written by `svan.sim.improve`. Don't edit.\nnamespace svan.engine\n\npub const OWN_POLICY: str = \""
         if b.own is .Some(o) {
             for line in o.save().lines() {

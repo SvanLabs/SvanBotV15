@@ -16,6 +16,16 @@ const RIVALS: u64 = 100
 const LEADERS: u64 = 10
 /// Read this much of a hand log at a time, so memory stays small.
 const CHUNK: u64 = 4 * 1024 * 1024
+/// The operator panel counts the last hour of decisions, as `tools/ops_panel.py` does.
+const OPS_WINDOW_MS: i64 = 3_600_000
+
+/// One decision-log line that mattered: when, how long thinking took (-1: played safe), and
+/// the version that decided.
+struct Tick {
+    at: i64,
+    ms: i64,
+    v: str = "",
+}
 
 pub struct Setup {
     pub data: str = "data",
@@ -69,11 +79,14 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
     let reads = Map.new<str, Read>()
     known.own = Map.new<str, Read>()
     let seen = Map.new<str, u64>()
+    let seen_ops = Map.new<str, u64>()
+    let recent = Map.new<str, Vec<Tick>>()
     while !std.tasks.scope_cancelled() {
         let ours = names_of(live_files(cfg.data))
         if known.standings(cfg, wall_ms()) { known.note_race(ours) }
             else { std.sys.Stdio.eprintln("could not read the season standings, trying again in $STANDINGS_S s") }
         try { count_logs(cfg.data, ours, mut reads, mut known.own, mut seen)? } catch { e => std.sys.Stdio.eprintln("hand logs: $e") }
+        try { read_ops(cfg.data, wall_ms(), mut seen_ops, mut recent, mut known.ops)? } catch { e => std.sys.Stdio.eprintln("decision logs: $e") }
         known.reads = reads.clone()
         known.rivals = most_seen(reads, known.ranks)
         let text = std.json.encode(known)
@@ -240,6 +253,98 @@ priv fn count_lines(buf: std.bytes.Bytes, mut reads: Map<str, Read>) -> u64 {
         if b[i] != 10 { continue }
         let line = std.text.from_utf8_slice(b[from..i]) ?? ""
         if !line.is_empty() { count_hand(mut reads, line) }
+        from = i + 1
+    }
+    from
+}
+
+/// The `pct` percentile (1-100) of an already sorted list, nearest-rank: the same rule as
+/// `tools/ops_panel.py`. None when the list is empty.
+priv fn pct_of(sorted: Vec<i64>, pct: i64) -> Option<i64> {
+    if sorted.is_empty() { return .None }
+    let rank = std.num.max(1, (pct * sorted.len().to_i64() + 99) / 100)
+    .Some(sorted[(rank - 1).to_u64()])
+}
+
+/// A decision-log line as a Tick; None for a damaged line. A turn played safe is ms -1.
+priv fn tick_of(line: str) -> Option<Tick> {
+    try {
+        let v = std.json.Value.parse(line)?
+        let at: i64 = if v.get_view("at") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+        let ver: str = if v.get_view("v") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let safe: str = if v.get_view("safe") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let ms: i64 = if safe.is_empty() { if v.get_view("ms") is .Some(x) { x.as_i64() ?? 0 } else { 0 } } else { -1 }
+        .Some(Tick { at, ms, v: ver.clone() })
+    } catch { _ => .None }
+}
+
+/// Operator numbers for one bot from its ticks in `(since, now]`.
+priv fn ops_of(ticks: Vec<Tick>, since: i64, now: i64) -> Ops {
+    let lat: Vec<i64> = []
+    let safe: i64 = 0
+    let last_at: i64 = 0
+    let version: str = ""
+    for t in ticks {
+        if !(t.at > since && t.at <= now) { continue }
+        if t.ms < 0 { safe += 1 } else { lat.push(t.ms) }
+        if t.at >= last_at { last_at = t.at }
+        if !t.v.is_empty() { version = t.v.clone() }
+    }
+    lat.sort()
+    Ops {
+        decisions: lat.len().to_i64(),
+        p50: pct_of(lat.clone(), 50),
+        p95: pct_of(lat.clone(), 95),
+        p99: pct_of(lat.clone(), 99),
+        safe_turns: safe,
+        last_at,
+        version,
+    }
+}
+
+/// Reads what is new in the decision logs since `seen_ops` (bytes per log), drops ticks
+/// older than the window, and fills `ops` by lower-case bot name. Reads only.
+///
+/// A log the client set aside (it grew past its cap) starts again at 0, which the size
+/// check catches: `seen_ops` is then past the end of the new file.
+priv fn read_ops(data: str, now: i64, mut seen_ops: Map<str, u64>, mut recent: Map<str, Vec<Tick>>, mut ops: Map<str, Ops>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let since = now - OPS_WINDOW_MS
+    for e in std.sys.Fs.list(data)? {
+        if !e.name.starts_with("decisions-") || !e.name.ends_with(".jsonl") { continue }
+        let bot = std.text.lower(e.name["decisions-".len()..e.name.len() - ".jsonl".len()].clone())
+        let off: u64 = seen_ops.lookup(e.name.clone()) ?? 0
+        let path = "$data/${e.name}"
+        if std.sys.Fs.stat(path)?.len < off { off = 0 }
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let ticks: Vec<Tick> = recent.lookup(bot.clone()) ?? []
+        loop {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Fs.read_at(fd, off, CHUNK, mut buf)? == 0 { break }
+            let used = tick_lines(buf, mut ticks)
+            if used == 0 { break }
+            off += used
+        }
+        seen_ops.insert(e.name.clone(), off)
+        let kept: Vec<Tick> = []
+        for t in ticks { if t.at > since { kept.push(Tick { at: t.at, ms: t.ms, v: t.v.clone() }) } }
+        recent.insert(bot.clone(), kept.clone())
+        ops.insert(bot, ops_of(kept, since, now))
+    }
+}
+
+/// Adds the ticks on the whole lines in `buf` and says how many bytes they were.
+priv fn tick_lines(buf: std.bytes.Bytes, mut ticks: Vec<Tick>) -> u64 {
+    let from: u64 = 0
+    let b = buf.view_of()
+    for i in 0u64..b.len {
+        if b[i] != 10 { continue }
+        let line = std.text.from_utf8_slice(b[from..i]) ?? ""
+        if !line.is_empty() {
+            if tick_of(line) is .Some(t) { ticks.push(t) }
+        }
         from = i + 1
     }
     from
