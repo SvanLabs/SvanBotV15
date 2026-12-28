@@ -36,6 +36,12 @@ git archive HEAD models src/web/page | tar -x -C "$out"
 mv "$out/src/web/page" "$out/page" && rm -r "$out/src"
 git log -1 --abbrev=12 --format='%h %s' > "$out/version"
 (cd "$out" && find . -type f ! -name SUMS -print0 | sort -z | xargs -0 sha256sum > SUMS)
+# The updater takes only signed versions where /etc/svan/signer names a key. Signed here, before anyone can see it: after
+# the checks and tests above, and only by whoever has the key (tools/offer_main.sh, for what is on main).
+if [ -n "${SVAN_SIGN_KEY:-}" ]; then
+    openssl pkeyutl -sign -rawin -inkey "$SVAN_SIGN_KEY" -in "$out/SUMS" | od -An -v -tx1 | tr -d ' \n' > "$out/SIGNATURE"
+    [ "$(wc -c < "$out/SIGNATURE")" = 128 ] || { echo "The version could not be signed." >&2; exit 1; }
+fi
 chmod -R a+rX "$out"
 rm -rf "$shelf/next" && mv "$out" "$shelf/next"
 echo "Ready on the website: $(cat "$shelf/next/version")"

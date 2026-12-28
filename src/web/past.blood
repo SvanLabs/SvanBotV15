@@ -16,6 +16,8 @@ pub struct Wanted {
     pub place: str = "",
     /// At least this many chips won or lost.
     pub least: i64 = 0,
+    /// "won" or "lost": only those.
+    pub went: str = "",
     /// Our cards: "AK", "AKs", "AKo", "77" or two whole cards. Older hands have them only from a showdown.
     pub cards: str = "",
     /// A day (UTC) as "2026-12-28", and the beginning of a version's name.
@@ -42,6 +44,7 @@ pub fn Wanted.from(query: str) -> Wanted {
         id: std.text.lower(http.Form.get_cloned(q, "id") ?? ""),
         most: http.Form.get_cloned(q, "order") == .Some("most"),
         least: std.num.parse_i64(http.Form.get_cloned(q, "least") ?? "") ?? 0,
+        went: http.Form.get_cloned(q, "went") ?? "",
         before: std.num.parse_i64(http.Form.get_cloned(q, "before") ?? "") ?? 0,
     }
 }
@@ -144,6 +147,8 @@ fn Wanted.fits(w: Wanted, h: Hand) -> bool {
     if !w.bot.is_empty() && std.text.lower(h.bot) != w.bot { return false }
     if !w.end.is_empty() && h.end != w.end { return false }
     if !w.place.is_empty() && h.place != w.place { return false }
+    if w.went == "won" && (h.net ?? 0) <= 0 { return false }
+    if w.went == "lost" && (h.net ?? 0) >= 0 { return false }
     if w.least > 0 {
         let net = h.net ?? 0
         if net < w.least && net > -w.least { return false }

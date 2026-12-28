@@ -26,11 +26,6 @@ pub struct Settings {
     pub version: str = "",
 }
 
-/// The venue allows 10 connects a minute for all our bots together.
-const FIRST_BACKOFF_S: u64 = 7
-const MAX_BACKOFF_S: u64 = 120
-/// A connection this old was a good one: start the backoff over.
-const STABLE_NS: u64 = 60_000_000_000
 /// How long a send may block before the socket counts as dead.
 const SEND_NS: u64 = 10_000_000_000
 /// The largest message taken from the venue. Real ones are a few kilobytes; a bigger one than this
@@ -46,12 +41,6 @@ const EARLY_NS: u64 = 90_000_000_000
 const SCORE_NS: u64 = 120_000_000_000
 /// While resting we say so this often.
 const RESTED_S: u64 = 10
-
-/// Seconds to wait after the n-th refused key (n from 1): a passing fault clears in a few tries,
-/// a wrong key then waits an hour.
-pub fn auth_wait_s(refusals: u64) -> u64 {
-    if refusals == 1 { 15 } else if refusals == 2 { 60 } else if refusals == 3 { 300 } else { 3600 }
-}
 
 priv fn say(bot: str, what: str) needs { std.sys.Stdio, std.sys.Clock } {
     let t = std.sys.Clock.wall()
@@ -177,50 +166,43 @@ pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<
     if svan.engine.Atlas.read(svan.engine.Combos.new(), boards_path(p.cfg)) is .Some(table) { p.engine.look_up(move table) }
     else { say(p.bot.name, "no table of boards: every board is ranked anew, which is slower") }
     p.remember()
-    let backoff = FIRST_BACKOFF_S
-    let refusals: u64 = 0
-    while !asked_to_stop(stop) {
-        if !may_play(crew, i) || paused(p.cfg.data_dir) {
-            // Our chips still count on the website.
-            if p.session.bank.is_none() { p.look_up_score() }
-            while !asked_to_stop(stop) && (!may_play(crew, i) || paused(p.cfg.data_dir)) {
-                p.session.trouble = if paused(p.cfg.data_dir) { PAUSED.clone() } else { RESTING.clone() }
-                // Said again and again, else the website takes us for switched off.
+    let door = Door {}
+    loop {
+        let resting = paused(p.cfg.data_dir)
+        let next = std.sync.Mutex.with(crew) { mut c => door.next(mut c, i, asked_to_stop(stop), resting, now_ms()) }
+        match next {
+            .Stop => break,
+            .Rest => p.rest(stop, crew),
+            .Wait => pause(1, stop),
+            .Dial => {
+                let started = now_ms()
+                let why = p.connection(stop, crew)
+                // The newest reason, unless the venue itself just gave one.
+                if p.session.trouble.is_empty() { p.session.trouble = why.clone() }
                 p.publish(false)
-                for _ in 0..RESTED_S { if !asked_to_stop(stop) && (!may_play(crew, i) || paused(p.cfg.data_dir)) { pause(1, stop) } }
-            }
-            p.session.trouble = ""
-            continue
+                p.save()
+                say(p.bot.name, "connection ended: $why")
+                let end: End = if why == "resting" { .Resting } else if p.session.needs_pro { .NeedsPro } else if p.session.auth_failed { .BadKey } else { .Lost }
+                p.session.needs_pro = false
+                p.session.auth_failed = false
+                let wait = std.sync.Mutex.with(crew) { mut c => door.closed(mut c, i, end, started, now_ms()) }
+                if end == End.BadKey { say(p.bot.name, "the venue rejects this key: trying again in $wait s") }
+            },
         }
-        let started = std.sys.Clock.now()
-        let why = p.connection(stop, crew)
-        // The newest reason, unless the venue itself just gave one.
-        if p.session.trouble.is_empty() { p.session.trouble = why.clone() }
-        p.publish(false)
-        p.save()
-        say(p.bot.name, "connection ended: $why")
-        // Rested on purpose, so back at once when it is over.
-        if why == "resting" { continue }
-        if std.sys.Clock.now() - started > STABLE_NS {
-            backoff = FIRST_BACKOFF_S
-            refusals = 0
-        }
-        if p.session.needs_pro {
-            // Another bot's turn. If there is none, the wait below keeps us from knocking on.
-            p.session.needs_pro = false
-            std.sync.Mutex.with(crew) { mut c => c.bar(i) }
-            if !may_play(crew, i) { continue }
-        }
-        if p.session.auth_failed {
-            // A passing fault may clear soon; a wrong key is tried less and less often.
-            refusals += 1
-            backoff = auth_wait_s(refusals)
-            say(p.bot.name, "the venue rejects this key: trying again in $backoff s")
-            p.session.auth_failed = false
-        }
-        pause(backoff, stop)
-        backoff = std.num.min(backoff * 2, MAX_BACKOFF_S)
     }
+}
+
+/// Sits out until we may play again.
+priv fn Player.rest(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    // Our chips still count on the website.
+    if p.session.bank.is_none() { p.look_up_score() }
+    while !asked_to_stop(stop) && (!may_play(crew, p.i) || paused(p.cfg.data_dir)) {
+        p.session.trouble = if paused(p.cfg.data_dir) { PAUSED.clone() } else { RESTING.clone() }
+        // Said again and again, else the website takes us for switched off.
+        p.publish(false)
+        for _ in 0..RESTED_S { if !asked_to_stop(stop) && (!may_play(crew, p.i) || paused(p.cfg.data_dir)) { pause(1, stop) } }
+    }
+    p.session.trouble = ""
 }
 
 /// How to call the venue. `local` is for tests: without encryption, on this computer.

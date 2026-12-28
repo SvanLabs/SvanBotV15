@@ -73,13 +73,35 @@ priv fn take_file(from: str, to: str, path: str, want: str) needs { std.sys.Fs }
     std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
 }
 
-/// Copies the version in `next` to `releases/<id>`, checking every file. Returns its folder.
-pub fn fetch(next: str, home: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// The bytes that a text of hex digits stands for, if it is `len` of them.
+priv fn unhex(text: str, len: u64) -> Option<Vec<u8>> {
+    if text.len() != len * 2 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..len { out.push((std.num.parse_u64_radix(text[2 * i..2 * i + 2], 16) ?? return .None).to_u8()) }
+    .Some(out)
+}
+
+/// Why the list of files may not be trusted, empty when it may. `signer` names a file with the public key (hex) of
+/// whoever checks our versions. It belongs to root, so the one who offers a version can't change it. Without
+/// such a file nothing is asked for. The list holds the sum of every other file, so signing it is enough.
+fn distrust(list: str, next: str, signer: str) -> str needs { std.sys.Fs } {
+    if signer.is_empty() || !(std.sys.Fs.exists(signer) ?? true) { return "" }
+    let .Some(key) = unhex(first_line(signer), 32) else { return "the key it should be signed with can't be read" }
+    let .Some(mark) = unhex(first_line("$next/SIGNATURE"), 64) else { return "nobody has signed it" }
+    let whose: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 { whose[i] = key[i] }
+    if std.crypto.ed25519_verify_bytes(whose, std.bytes.of_str(list).view_of(), mark.view_of()) is .Valid { "" } else { "its signature is not the right one" }
+}
+
+/// Copies the version in `next` to `releases/<id>`, checking who signed it and every file. Returns its folder.
+pub fn fetch(next: str, home: str, id: str, signer: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let done = "$home/releases/$id"
     let part = "$home/releases/.part"
     std.sys.Fs.remove_tree(part)?
     std.sys.Fs.make_dir_all(part)?
     let list = try { std.sys.Fs.read_text("$next/SUMS")? } catch { _ => fail Refused { why: "it has no list of files" } }
+    let doubt = distrust(list, next, signer)
+    if !doubt.is_empty() { fail Refused { why: doubt } }
     let had = Set.new<str>()
     for line in list.lines() {
         if line.len() < 69 || line[64..68] != "  ./" { fail Refused { why: "its list of files is damaged" } }

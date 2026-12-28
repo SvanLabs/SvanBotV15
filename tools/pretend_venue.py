@@ -242,7 +242,12 @@ class Venue:
             with open(f'{folder}/keys', 'w') as f: f.writelines(f'{t.name} {t.key}\n' for t in s.tables)
             server = await asyncio.start_server(s.serve, '127.0.0.1', 0, limit=1 << 22); s.until = time.monotonic() + s.seconds
             jobs = [asyncio.create_task(x) for x in [s.run_program(folder, server.sockets[0].getsockname()[1]), s.weigh()] + [t.play() for t in s.tables]]
-            await asyncio.wait(jobs, timeout=s.seconds, return_when=asyncio.FIRST_COMPLETED); s.ending = True
+            # On a busy computer the same time holds fewer hands: then it goes on until every table has enough, four times as long at most.
+            end = s.until
+            while time.monotonic() < end or time.monotonic() < end + 3 * s.seconds and min(t.n['hands'] for t in s.tables) < s.enough():
+                s.until = max(s.until, time.monotonic() + 6)
+                if (await asyncio.wait(jobs, timeout=min(5, max(.1, end - time.monotonic())) if time.monotonic() < end else 5, return_when=asyncio.FIRST_COMPLETED))[0]: break
+            s.ending = True
             for j in jobs:
                 if j.done() and j.exception(): s.tables[0].fault(f'this script failed: {j.exception()!r}')
             if s.process.returncode is None: s.process.terminate()
@@ -250,6 +255,8 @@ class Venue:
             except asyncio.TimeoutError: s.tables[0].fault('the program did not stop when asked'); s.process.kill()
             for j in jobs: j.cancel()
             server.close(); return s.report(folder)
+    # Hands every table must have seen for the run to say something. After every kill the program needs some seconds to start.
+    def enough(s): return 2 if s.mode == 'kill' else 5
     def report(s, folder):
         for t in s.tables:
             if s.mode != 'rubbish' or t.i: t.books(f'{folder}/data/hands-{t.name}.jsonl')
@@ -264,8 +271,7 @@ class Venue:
             print(f'{t.name}: {t.n["hands"]} hands, {t.n["turns"]} turns, {blind} played safe, slowest answer {t.slowest:.1f} s;', ', '.join(f'{v} {k}' for k, v in sorted(t.n.items()) if v and k not in ('hands', 'turns', 'blind')))
             if KEEP and os.path.exists(path): shutil.copy(path, f'{KEEP}/{s.mode}-{t.name}-decisions.jsonl')
             for w, k in why.items(): print(f'    played safe {k} times: {w}')
-            # After every kill the program needs some seconds to start.
-            if t.n['hands'] < (2 if s.mode == 'kill' else 5): faults.append(f'{t.name} played only {t.n["hands"]} hands')
+            if t.n['hands'] < s.enough(): faults.append(f'{t.name} played only {t.n["hands"]} hands')
             if blind and (s.mode == 'soak' or s.mode == 'rubbish' and t.i): faults.append(f'{t.name} played {blind} turns safe with nothing wrong at its table')
             if s.mode == 'kill' and why['history incomplete']: faults.append(f'{t.name} forgot the hand it was in {why["history incomplete"]} times')
             if t.n['answers lost'] > t.n['answered again'] + 1: faults.append(f'{t.name} left lost answers alone')

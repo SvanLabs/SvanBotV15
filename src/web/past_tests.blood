@@ -25,6 +25,7 @@ test "hands are found newest first, page by page, each once" {
         assert last.starts_with(r#"{"hands":[{"bot":"me","log":"One","id":"a20""#) && last.contains(r#""id":"a1""#) && last.ends_with(r#""more":false}"#)
         // What is asked for, and nothing else.
         assert !hands_json(dir.path(), Wanted.from("bot=ME"), ours).contains("\"us\"")
+        assert hands_json(dir.path(), Wanted.from("went=won"), ours).contains("b70") && !hands_json(dir.path(), Wanted.from("went=lost"), ours).contains("b70")
         assert hands_json(dir.path(), Wanted.from("least=61"), ours) == r#"{"hands":[],"more":false}"#
         assert hands_json(dir.path(), Wanted.from("least=60&player=bo&end=won&place=SB"), ours).contains("b70")
         // The biggest first, newest among equals no matter; one page.

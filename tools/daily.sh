@@ -7,12 +7,14 @@ cd "$(dirname "$0")/.."
 from=$(realpath "$1") out=$(realpath -m "$2"); shift 2
 export PATH=$HOME/.blood/bin:$PATH
 bin=target/daily-$(git rev-parse --short HEAD); mkdir -p "$bin" "$(dirname "$out")"
-for m in results truth times; do [ -x "$bin/$m" ] || blood build --release "svan.sim.$m.main" -o "$bin/$m" >/dev/null; done
+for m in results truth times knowledge; do [ -x "$bin/$m" ] || blood build --release "svan.sim.$m.main" -o "$bin/$m" >/dev/null; done
 tmp=$(mktemp -d); trap 'rm -r "$tmp"' EXIT
 cat "$from"/hands-*.jsonl >"$tmp/hands"; cat "$from"/decisions-*.jsonl >"$tmp/decisions"
 "$bin/results" "$tmp/hands" "$tmp/decisions" "$@" >"$tmp/results"
 "$bin/truth" "$tmp/hands" "$tmp/decisions" "$@" >"$tmp/truth"
 "$bin/times" "$tmp/decisions" >"$tmp/times"
+# The table of all decisions stays beside the report, as known.json and known.jsonl.
+"$bin/knowledge" "$from" "$(dirname "$out")/known" "$@" >"$tmp/knowledge"
 python3 -I - "$tmp" >"$out.new" <<'P'
 import json, re, sys, time
 d = sys.argv[1]; read = lambda n: open(f'{d}/{n}').read()
@@ -37,6 +39,9 @@ print('\n'.join('ALARM: ' + a for a in alarms) or 'No alarm.')
 print(f'\nLast 24 hours: {day} decisions, {blind} without thought, longest {max(slow or [0])} ms.\n\n## Results\n')
 print('\n'.join(results.splitlines()[:1] + results.splitlines()[-9:]))
 print('\n## Where what we promise and what comes differ clearly\n'); print('\n'.join(clear) or 'Nowhere.')
+season, recent = read('knowledge').split('\nThe last ', 1)
+marked = lambda text: '\n'.join(l for l in text.splitlines() if l.startswith('LEAK') or l.startswith('No kind')) or 'Nothing counted.'
+print('\n## Kinds of spots that bring less than they should\n\nThe season:\n' + marked(season) + '\n\nThe last ' + recent.split(' alone')[0] + ':\n' + marked(recent))
 print('\n## Time per decision\n'); print(times)
 P
 mv "$out.new" "$out"

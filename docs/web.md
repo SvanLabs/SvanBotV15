@@ -35,7 +35,7 @@ behind a private network, not on the open internet.
 | `src/web/site.blood`, `main.blood` | Routes, sign-in, start-up |
 | `src/web/push.blood` | Tells every open page what changed, about 30 ms after a bot wrote it |
 | `src/web/update.blood` | Which version runs or waits, how far an update is, the totals, and the owner's buttons. The work is done by `src/update` |
-| `src/web/page/` | The page itself, no libraries, no outside files |
+| `src/web/page/` | The page itself, no libraries, no outside files: `tokens.css` every colour, corner, shadow and duration in three themes; `page.css` the rest of the look; `look.js` the visitor's choices, set before anything shows; `light.js` the shaders; `core.js` the Intelligence Core; `page.js` everything else |
 
 ## How it stays live
 
@@ -70,7 +70,7 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
 - **Sign out everywhere** ends all sign-ins from before that moment; the owner's live stream gets a new name, so open pages hear nothing more.
 - **What it thought they held** (owner only, live and in the replay): the 169 kinds of hands in four steps for each opponent, as
   `src/engine/minds.blood` logs them with the decision. An estimate at that moment, never what they really had.
-- **Lab** (owner only): nets, versions, experiments with the failed ones, gates. A job on the server writes `SVAN_LAB` (`/srv/svan/lab.json`).
+- **Lab** (owner only): what each kind of decision was said to bring and did bring (`svan.sim.knowledge`, once a day), nets, versions, experiments with the failed ones, gates. A job on the server writes `SVAN_LAB` (`/srv/svan/lab.json`).
 - **Help** and **About** are for everyone. Every address is in [api.md](api.md).
 - `tools/browser_check.mjs` opens every page in a real browser, part of `tools/validate.sh` where there is one.
 - **Pause** (owner only, on Home): leaves `<data>/web/paused`. Each bot finishes its hand, leaves the table and rests until the file is
@@ -109,3 +109,26 @@ made-up standings stay.
 Let your service manager start it again when it stops. To open the site under a name of its own, let nginx
 listen on the private network address only, with `proxy_pass http://127.0.0.1:8015;` and
 `proxy_set_header Host $host;` (without it the owner's buttons are refused).
+
+## The look
+
+"An observatory over black water." Night is the usual theme; day and high contrast are chosen under "Look and motion" at the
+bottom of each page, with the scene's quality, motion off, and a flat poker table.
+
+- **The Intelligence Core** (`core.js`) shows only what is known: 1,326 points for the pairs of cards a player can hold, dark when
+  a card of the pair is on the table, and for the owner as bright as the bot thought them likely; an orbit for each table; a
+  spark for each action. It stops when nobody sees it, has a Pause button, and stands still when the system asks for less motion.
+- **Quality**: WebGL2 first. It measures its own frames and goes down to fewer pixels, then to a still picture drawn without a
+  graphics card, which is also what a browser without WebGL2 gets. WebGPU was looked into and left out: it only starts over
+  HTTPS and not in every browser, and 1,326 points are little work for WebGL2.
+- **Motion** is the browser's own: View Transitions between pages, scroll-driven animations for panels and for "How it
+  decides", each only where the browser has it. No scroll listeners, no animation library.
+- `tools/browser_check.mjs` opens every page in all three themes at four sizes and checks contrast, width, names, focus and the core.
+- **Views** (`views.js`, `space.js`): the replayed hand as a tree of our decisions; the 169 kinds of hands in large, two
+  players compared; opponents as lights in a room, where the third direction, folds, tells apart who looks alike on the flat
+  map; live activity since the page was opened. Each has its numbers in words or in a table beside it.
+- **Command centre** (`#command`): the core with every table around it, also in full screen.
+- **Search and commands** (`palette.js`, `/` or Ctrl K). Questions in plain words become the filters of a page by fixed rules, and
+  the filters are shown first. There is no language model behind it, and it says so by never answering anything itself.
+- **Sounds** (`sound.js`) are off until chosen. `app.webmanifest` lets a phone keep the page as an app; there is no offline copy, for
+  live numbers must not look alive when they aren't, and a service worker needs HTTPS.

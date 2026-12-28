@@ -1,7 +1,7 @@
 /// Runs the updater, as the same user as the bots and without any right of an administrator: it
 /// stops the bots like Ctrl-C does, and systemd starts what `current` points to by then.
 /// `svan-update --check` tests itself. `svan-update --first` installs what is offered when there
-/// is nothing yet. Environment: `SVAN_HOME`, `SVAN_DATA`, `SVAN_NEXT`, `SVAN_DESK`, `SVAN_SITE`,
+/// is nothing yet. Environment: `SVAN_HOME`, `SVAN_DATA`, `SVAN_NEXT`, `SVAN_DESK`, `SVAN_SIGNER`, `SVAN_SITE`,
 /// and `SVAN_UNITS=--user` when the bots are a user's own systemd units.
 namespace svan.update
 
@@ -17,6 +17,7 @@ pub fn main() -> u8 {
             data: setting("SVAN_DATA", "data"),
             next: setting("SVAN_NEXT", "/srv/svan/next"),
             desk: setting("SVAN_DESK", "/var/lib/svan-update"),
+            signer: setting("SVAN_SIGNER", "/etc/svan/signer"),
         }
         let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
         provide { http.LiteralLookup, http.Client.Reactor(rest) } {
@@ -36,7 +37,7 @@ priv fn first(at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, Machine } {
     if !running(at.home).is_empty() { return 0 }
     let id = id_of(first_line("${at.next}/version")) ?? ""
     let why = try {
-        let dir = fetch(at.next, at.home, id)?
+        let dir = fetch(at.next, at.home, id, at.signer)?
         let bad = Machine.self_test(dir)
         if bad.is_empty() { point_at(at.home, id)? }
         bad
@@ -63,13 +64,21 @@ priv fn run(at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
     }
 }
 
+/// What systemd says about a unit, empty when it says nothing.
+priv fn property(units: str, unit: str, name: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("systemctl")
+    cmd.args = [units.clone(), "show", "--property=$name", "--value", unit.clone()]
+    cmd.timeout_ns = 10_000_000_000
+    try { std.sys.Process.run(cmd)?.stdout.trim().clone() } catch { _ => "" }
+}
+
 pub layer Linux(site: str, units: str): Machine needs { std.sys.Process, std.sys.Stdio, http.Client } {
-    fn pid(unit: str) -> u64 {
-        let cmd = std.sys.command("systemctl")
-        cmd.args = [units.clone(), "show", "--property=MainPID", "--value", unit.clone()]
-        cmd.timeout_ns = 10_000_000_000
-        let out = try { std.sys.Process.run(cmd)?.stdout } catch { _ => return 0 }
-        std.num.parse_u64(out.trim()) ?? 0
+    fn pid(unit: str) -> u64 { std.num.parse_u64(property(units, unit, "MainPID")) ?? 0 }
+
+    fn halted(unit: str) -> bool {
+        // While systemd waits to start it anew this is "activating".
+        let state = property(units, unit, "ActiveState")
+        state == "inactive" || state == "failed"
     }
 
     fn stop(pid: u64, hard: bool) {

@@ -13,6 +13,8 @@ namespace svan.update
 pub service Machine {
     /// The process of a systemd unit, 0 when it is stopped.
     fn pid(unit: str) -> u64
+    /// Whether somebody stopped a unit for good. One that only starts anew has no process for a moment either.
+    fn halted(unit: str) -> bool
     /// Asks a process to stop, or makes it. systemd then starts what `current` points to.
     fn stop(pid: u64, hard: bool)
     /// Whether the website answers.
@@ -42,7 +44,7 @@ const STOP_TIME: i64 = 60 * SECOND
 const NOTED: i64 = 10 * SECOND
 /// and after a longer silence than this the computer was off: the clock ran on, the bots did not.
 const AWAY: i64 = MINUTE
-/// Wait this long for bots that were connected when the update was asked for and are not now.
+/// Wait this long for bots that were connected and are not now.
 const RETURN: i64 = 2 * MINUTE
 /// A picture of the table older than this comes from a bot that is gone.
 const FRESH: i64 = 20 * SECOND
@@ -56,6 +58,8 @@ pub struct Places {
     pub next: str
     /// Shared with the website: orders come in, `status.json` goes out.
     pub desk: str
+    /// The file with the key that versions must be signed with. See `distrust`.
+    pub signer: str
 }
 
 /// What the owner asked for on the website: `<desk>/order.json`.
@@ -111,7 +115,7 @@ pub struct Status {
     /// The processes that must make way, 0 when there is none.
     pub old_bots: u64 = 0,
     pub old_site: u64 = 0,
-    /// The bots' new process and when we first saw it.
+    /// The bots' new process and when we first saw it. While waiting: when enough bots were last connected.
     pub seen: u64 = 0,
     pub seen_at: i64 = 0,
     pub crashes: u64 = 0,
@@ -247,6 +251,7 @@ priv fn Updater.look(mut u: Updater, now: i64) needs { std.sys.Fs } fails { std.
     if away {
         u.s.since = now
         u.s.seen = 0
+        u.s.seen_at = now
     }
     u.s.looked = now
     u.save()?
@@ -290,7 +295,7 @@ priv fn Updater.prepare(mut u: Updater, id: str, back: bool, now: i64) needs { s
     let why = if id_of(id).is_none() || id == live { "it is running already" }
         else if intact(u.at.home, id) { "" }
         else if back { "it is not kept any more" }
-        else { try { let _ = fetch(u.at.next, u.at.home, id)?; "" } catch { Refused { why } => why, std.sys.IoError { kind, path } => "$kind $path" } }
+        else { try { let _ = fetch(u.at.next, u.at.home, id, u.at.signer)?; "" } catch { Refused { why } => why, std.sys.IoError { kind, path } => "$kind $path" } }
     if why.is_empty() { why = Machine.self_test("${u.at.home}/releases/$id") }
     if !why.is_empty() {
         if id_of(id).is_some() && !u.s.bad.contains(id) && id != live { u.s.bad.push(id.clone()) }
@@ -299,10 +304,15 @@ priv fn Updater.prepare(mut u: Updater, id: str, back: bool, now: i64) needs { s
     }
     u.s.from = live
     u.s.to = id.clone()
-    u.s.before = if u.spares_bots() { 0 } else { u.table(now).0 }
+    // With nobody connected right now, as just after a start, one at least is waited for.
+    u.s.before = if u.spares_bots() { 0 } else { std.num.max(u.table(now).0, 1) }
+    u.s.seen_at = now
     u.enter("waiting", now)
     u.save()?
 }
+
+/// Whether the bots don't play because the owner paused or stopped them. That says nothing about a version.
+priv fn Updater.owner_rests_bots(u: Updater) -> bool needs { std.sys.Fs, Machine } { svan.client.paused(u.at.data) || Machine.halted(BOTS) }
 
 /// Whether the version going in leaves the bots as they are. The same on the way back.
 priv fn Updater.spares_bots(u: Updater) -> bool needs { std.sys.Fs } { same_bots(u.at.home, u.s.from, u.s.to) }
@@ -315,10 +325,16 @@ priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio
         return
     }
     let (on, busy) = if spared { (0u64, 0u64) } else { u.table(now) }
+    if on >= u.s.before && now - u.s.seen_at >= NOTED {
+        u.s.seen_at = now
+        u.save()?
+    }
     if busy > 0 && now - u.s.since < PATIENCE { return }
+    // Made to sit out, they are not waited for. They may play again during the trial, and are counted then.
+    let resting = !spared && u.owner_rests_bots()
     // Fewer than before, as after a power cut: too few to hold the new version against.
-    if on < u.s.before && now - u.s.since < RETURN { return }
-    u.s.before = on
+    if !resting && on < u.s.before && now - u.s.seen_at < RETURN { return }
+    if !resting { u.s.before = on }
     u.s.reached = 0
     if !spared { u.keep_books() }
     u.switch(u.s.to.clone(), "trial", now)?
@@ -348,7 +364,9 @@ priv fn Updater.switch(mut u: Updater, id: str, phase: str, now: i64) needs { st
     u.enter(phase, now)
     u.save()?
     point_at(u.at.home, id)?
-    for pid in [u.s.old_bots, u.s.old_site] { if pid != 0 { Machine.stop(pid, false) } }
+    // Between two starts just now? Then what has started since may still be the old one.
+    let bots = if spared || u.s.old_bots != 0 { u.s.old_bots } else { Machine.pid(BOTS) }
+    for pid in [bots, u.s.old_site] { if pid != 0 { Machine.stop(pid, false) } }
 }
 
 priv fn Updater.watch(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
@@ -365,22 +383,29 @@ priv fn Updater.watch(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdi
         if age > 2 * STOP_TIME { return u.verdict(false, "the old programs would not stop", now)? }
         return
     }
-    // The bots are left alone, or the owner had them stopped: only the site can be tried.
-    let resting = u.s.old_bots == 0
-    if !resting && bots != 0 && bots != u.s.seen {
+    // Left alone, the bots can't be tried, only the site.
+    let spared = u.spares_bots()
+    let halted = !spared && Machine.halted(BOTS)
+    if halted && u.s.seen != 0 {
+        // Whoever starts them again doesn't make that a crash.
+        u.s.seen = 0
+        u.save()?
+    }
+    if !spared && bots != 0 && bots != u.s.seen {
         if u.s.seen != 0 { u.s.crashes += 1 }
         u.s.seen = bots
         u.s.seen_at = now
         u.save()?
     }
     if u.s.crashes >= 3 { return u.verdict(false, "it kept crashing", now)? }
-    let (on, _) = if resting || now - u.s.seen_at < FRESH { (0u64, 0u64) } else { u.table(now) }
+    let (on, _) = if spared || now - u.s.seen_at < FRESH { (0u64, 0u64) } else { u.table(now) }
     if on > u.s.reached && u.s.phase == "trial" {
         u.s.reached = on
         // The website shows how many are back.
         u.save()?
     }
-    let plays = resting || bots != 0 && now - u.s.seen_at >= PROVEN && on >= u.s.before
+    // Paused, they must run all the same, but need not be at a table. Stopped by hand, they can show nothing.
+    let plays = spared || halted || bots != 0 && now - u.s.seen_at >= PROVEN && (on >= u.s.before || svan.client.paused(u.at.data))
     if plays && age >= PROVEN && Machine.site_answers() { return u.verdict(true, "", now)? }
     if age < TRIAL { return }
     let why = if !plays { "only $on of ${u.s.before} bots came back" } else { "the website did not answer" }

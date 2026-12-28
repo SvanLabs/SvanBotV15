@@ -819,3 +819,50 @@ test "a player who left while our line was down is not dealt into the next hand"
     assert spot.players[0].post == 10 && spot.players[1].post == 20 && spot.players[1].stack == 3000
     assert svan.engine.Replay.start(spot.players, spot.button, spot.big_blind).is_some()
 }
+
+test "a hand does not outlive its seat, else a paused bot never rests" {
+    for text in [r#"{"type":"lobby_joined"}"#, r#"{"type":"error","code":"no_active_season"}"#] {
+        let s = dealt()
+        let _ = feed(mut s, text)
+        assert s.table.hand.is_none() && s.seat.state != SeatState.Seated
+    }
+    // Away for longer than the venue keeps our seat.
+    let s = dealt()
+    let _ = s.connected(200_000)
+    assert s.table.hand.is_none() && s.view("me", 5, true).contains(r#""state":"waiting""#)
+}
+
+test "a turn that comes again after a later one is not answered again" {
+    let s = dealt()
+    let _ = feed(mut s, TURN)
+    assert sent(s.answer(.Call)).len() == 1
+    let _ = feed(mut s, TURN.replace("k1", "k2"))
+    assert sent(s.answer(.Call)).len() == 1
+    assert feed(mut s, TURN).is_empty() && sent(s.answer(.Call)).is_empty()
+}
+
+test "a turn does not wait for a resync that the venue refused or that no longer matters" {
+    for news in [r#"{"type":"error","code":"rate_limited"}"#, r#"{"type":"lobby_joined"}"#] {
+        let s = Session.new(5000, "t")
+        let _ = s.connected(500_000_000)
+        let _ = s.handle(r#"{"type":"error","code":"already_seated","table_id":"t1"}"#, 500_000_000)
+        let turn = r#"{"type":"your_turn","table_id":"t1","hand_id":"h9","turn_token":"k9","valid_actions":[{"action":"fold"},{"action":"check"}]}"#
+        let outs = s.handle(turn, 500_000_100)
+        assert outs.is_empty()
+        outs = s.handle(news, 500_000_200)
+        outs.append_move(s.handle(turn, 500_000_300))
+        let answers: u64 = 0
+        for text in sent(outs) { if text.contains(r#""turn_token":"k9""#) { answers += 1 } }
+        assert answers == 1
+    }
+}
+
+test "of two turns that waited together only the later one is thought about" {
+    let s = dealt()
+    s.catching_up = true
+    let _ = feed(mut s, TURN)
+    let _ = feed(mut s, TURN.replace("k1", "k2"))
+    let thoughts: u64 = 0
+    for o in s.wake(s.seat.due) { if o is .Think(_) { thoughts += 1 } }
+    assert thoughts == 1 && sent(s.answer(.Call))[0].contains(r#""turn_token":"k2""#)
+}

@@ -12,6 +12,8 @@ test "each hand counts once in every table, with its interval" {
         // The same hand with another result as the client wrote it: -50 chips.
         let lost = won.replace("\"v\":\"abcdef1234\"", "\"v\":\"bbbbbbb1\",\"net\":-50").replace("1798390000000", "1798390000500")
         let undated = won.replace("\"t\":1798390000000,", "")
+        // The older hand logs don't have our cards; the decisions do.
+        std.sys.write_text("${dir.path()}/decisions-Me.jsonl", "{\"hand\":\"h1\",\"street\":0,\"hole\":\"AsKs\"}\nbroken\n")?
         std.sys.write_text(log, "$won\n$lost\nnonsense\n$undated\n${won.replace("Me", "stranger")}\n${won.replace("1798390000000", "5")}\n${won[0..40]}")?
         let s = Stats {}
         s.catch_up(dir.path(), ["me"], 1000)?
@@ -22,6 +24,7 @@ test "each hand counts once in every table, with its interval" {
         assert text.contains(r#"["stack","100 to 200",2,"#) && text.contains(r#"["players","4",2,"#) && text.contains(r#"["bot","me",2,"#) && text.contains(r#"["day","2026-12-27",2,"#)
         assert text.contains(r#"["version","abcdef1",1,30,0,0,1798390000000,30,0,0]"#) && text.contains(r#"["version","bbbbbbb",1,-50,0,0,1798390000500,"#)
         assert text.contains(r#"["first","Raised first",2,"#) && text.contains(r#"["me/place","BTN",2,-20,-50,392,"#) && text.contains(r#"["hour","#)
+        assert text.contains(r#"["hand","AKs",2,"#) && text.contains(r#"["size","No bet after the flop",2,"#)
         // Only what is new is read, and the line cut short waits for its end.
         s.catch_up(dir.path(), ["me"], 1000)?
         assert s.json(9) == text
@@ -32,4 +35,15 @@ test "each hand counts once in every table, with its interval" {
         s.catch_up(dir.path(), ["me"], 1798390000400)?
         assert s.json(9).contains(r#"["all","all",1,-50,"#)
     }
+}
+
+test "our cards by kind" {
+    for x in [("AsKs", "AKs"), ("KdAh", "AKo"), ("7c7d", "77"), ("9hTh", "T9s"), ("2c3d", "32o"), ("", "unknown"), ("As", "unknown"), ("AsAs", "unknown")] { assert cards_kind(x.0) == x.1 }
+}
+
+test "the largest bet after the flop, against the pot" {
+    // 60 before the flop from each of two, 10 dead; then 65 of 130, and a raise to 520 into 325.
+    let line = r#"{"deal":{"btn":0,"seats":[[0,"me",2000,0],[1,"a",2000,10],[2,"b",2000,20]]},"bb":20,"b":"Kh7d4s2c","a":[[0,"r",60],[1,"f",0],[2,"c",40],[2,"x",0],[0,"r",65],[2,"c",65],[2,"r",100],[0,"r",520],[2,"f",0]],"cuts":[3,6],"sd":{},"won":[0]}"#
+    let h = svan.engine.read_hand(std.bytes.of_str(line).view_of())?
+    assert largest(h, 0) == "One to two pots" && largest(h, 1) == "No bet after the flop"
 }

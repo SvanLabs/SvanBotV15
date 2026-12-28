@@ -282,13 +282,13 @@ test "a list of files is taken only whole, and only for files inside" {
             ("$sum  ./models/./a.net", "outside its folder"), ("$sum  ./models//a.net", "outside its folder"), ("$sum  ./../next/models/a.net", "outside its folder")] {
             put("$next/SUMS", "$sums$line\n")?
             let why = ""
-            try { let _ = fetch(next, home, "bbbb")? } catch { Refused { why: w } => { why = w }, std.sys.IoError { .. } => { why = "disk" } }
+            try { let _ = fetch(next, home, "bbbb", "")? } catch { Refused { why: w } => { why = w }, std.sys.IoError { .. } => { why = "disk" } }
             assert why.contains(want)
         }
         // A name of one letter is a name. Programs run, everything else is only read.
         put("$next/x", "1")?
         put("$next/SUMS", "$sums$sum  ./x\n")?
-        let dir = fetch(next, home, "bbbb")?
+        let dir = fetch(next, home, "bbbb", "")?
         assert first_line("$dir/x") == "1"
         assert std.sys.Fs.stat("$dir/svan")?.mode & 511 == 448 && std.sys.Fs.stat("$dir/x")?.mode & 511 == 384
         assert std.sys.Fs.stat("$dir/models/a.net")?.mode & 511 == 384

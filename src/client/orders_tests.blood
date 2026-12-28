@@ -1,0 +1,498 @@
+/// Every order of what can happen to a bot, not a random few (TKT-0098): all rows of venue messages, waits,
+/// lost lines and restarts up to a length. Two rows that lead to the same state are followed once, so the
+/// rows checked are far more than the states counted. The venue here may say anything at any moment, also
+/// what the real one never would. In every state these must hold:
+///
+///   1. a turn is answered once on a line, and once more only after a refusal;
+///   2. a turn that comes is answered before the venue's 45 seconds are over;
+///   3. without a table no hand stays behind, else a paused bot is never between hands;
+///   4. a timer runs, and an honest venue has the bot playing again soon, whatever it was told before.
+namespace svan.client
+
+/// The clock of a program on a computer that was started days ago. One that starts at 0 once hid a fault.
+const O_START: u64 = 500_000_000
+
+enum Happens {
+    Say(std.json.Value),
+    /// Nothing comes until the timer fires.
+    Due,
+    /// Nothing comes for so long, or until just before the timer fires.
+    Quiet(u64),
+    /// The line drops, and we are back after so many milliseconds.
+    Drop(u64),
+    /// The program is stopped and started again, back after so many milliseconds.
+    Restart(u64),
+}
+
+/// A bot and what we have seen it do.
+struct Life {
+    s: Session,
+    now: u64,
+    /// What the season's account answers when asked. Nothing: it can't be reached.
+    chips: Option<i64>,
+    /// The turns answered on this line, a word each time.
+    said: Vec<str> = [],
+    /// The turns that came on this line.
+    met: Vec<str> = [],
+    /// The turn that was refused last, which may be answered once more.
+    refused: str = "",
+    /// Requests sent in the last step, for the honest venue.
+    asks: Vec<str> = [],
+    /// Turns the engine was asked about in the last step.
+    thought: u64 = 0,
+    way: str = "",
+}
+
+priv fn o_events() -> Vec<(str, Happens)> fails { std.json.Bad } {
+    let seats = r#""seats":[{"seat":0,"name":"al","stack":1940,"bet":60,"in_hand":true},{"seat":2,"name":"me","stack":1990,"bet":10,"in_hand":true},{"seat":4,"name":"ca","stack":2980,"bet":20,"in_hand":true}]"#
+    let offer = r#""valid_actions":[{"action":"fold"},{"action":"call","amount":50}]"#
+    let snapshot = "\"hand_id\":\"h1\",\"street\":\"preflop\",\"dealer_seat\":0,\"big_blind\":20,\"pot\":90,\"actor_seat\":2,$seats"
+    let texts: Vec<(str, str)> = [
+        ("queued", r#"{"type":"lobby_joined"}"#),
+        ("table t1", r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"al","stack":2000},{"seat":2,"name":"me","stack":2000},{"seat":4,"name":"ca","stack":3000}]}"#),
+        ("table t2", r#"{"type":"table_joined","table_id":"t2","seat":1,"players":[{"seat":1,"name":"me","stack":2000}]}"#),
+        ("start h1", r#"{"type":"hand_start","table_id":"t1","table_seq":5,"hand_id":"h1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#),
+        ("start h2", r#"{"type":"hand_start","table_id":"t1","table_seq":9,"hand_id":"h2","seat":2,"dealer_seat":2,"blinds":{"small_blind":10,"big_blind":20}}"#),
+        ("cards h1", r#"{"type":"hole_cards","hand_id":"h1","cards":["Ah","Kd"]}"#),
+        ("raise h1", r#"{"type":"player_action","table_id":"t1","table_seq":6,"hand_id":"h1","seat":0,"name":"al","action":"raise","amount":60,"stack":1940,"stack_before":2000,"stack_after":1940,"pot":90}"#),
+        ("turn k1", "{\"type\":\"your_turn\",\"table_id\":\"t1\",\"hand_id\":\"h1\",\"turn_token\":\"k1\",$offer,\"pot\":90,\"community_cards\":[]}"),
+        ("turn k2", "{\"type\":\"your_turn\",\"table_id\":\"t1\",\"hand_id\":\"h1\",\"turn_token\":\"k2\",$offer,\"pot\":190,\"community_cards\":[\"2c\",\"7d\",\"Ts\"]}"),
+        ("turn k3", "{\"type\":\"your_turn\",\"table_id\":\"t1\",\"hand_id\":\"h2\",\"turn_token\":\"k3\",$offer,\"pot\":30,\"community_cards\":[]}"),
+        ("result h1", r#"{"type":"hand_result","table_id":"t1","table_seq":8,"hand_id":"h1","winners":[{"seat":2,"amount":120}],"final_stacks":{"0":1940,"2":900,"4":2980}}"#),
+        ("state h1", "{\"type\":\"table_state\",\"table_id\":\"t1\",$snapshot}"),
+        ("resync k1", "{\"type\":\"resync_response\",\"table_id\":\"t1\",\"to_table_seq\":6,\"replayed_events\":[],\"snapshot\":{$snapshot,\"hero\":{\"seat\":2,\"hole_cards\":[\"Ah\",\"Kd\"],\"turn_token\":\"k1\",$offer}}}"),
+        ("resync idle", r#"{"type":"resync_response","table_id":"t1","to_table_seq":8,"replayed_events":[],"snapshot":{"street":"idle","seats":[]}}"#),
+        ("resync closed", r#"{"type":"resync_response","table_id":"t1","replayed_events":[{"type":"table_closed"}]}"#),
+        ("closed", r#"{"type":"table_closed","table_id":"t1"}"#),
+        ("we left", r#"{"type":"player_left","table_id":"t1","seat":2}"#),
+        ("busted", r#"{"type":"busted"}"#),
+        ("rebuy waits", r#"{"type":"auto_rebuy_scheduled","cooldown_seconds":300}"#),
+        ("rebuy done", r#"{"type":"rebuy_confirmed","chip_balance":1500}"#),
+        ("season over", r#"{"type":"season_ended"}"#),
+        ("seated t1", r#"{"type":"error","code":"already_seated","table_id":"t1"}"#),
+        ("seated ?", r#"{"type":"error","code":"already_seated"}"#),
+        ("in lobby", r#"{"type":"error","code":"already_in_lobby"}"#),
+        ("no table", r#"{"type":"error","code":"not_at_table"}"#),
+        ("too often", r#"{"type":"error","code":"rate_limited"}"#),
+        ("no funds", r#"{"type":"error","code":"insufficient_funds"}"#),
+        ("kicked", r#"{"type":"error","code":"flood_kick"}"#),
+        ("no season", r#"{"type":"error","code":"no_active_season"}"#),
+        ("no rebuy", r#"{"type":"error","code":"rebuy_on_cooldown"}"#),
+        ("refused", r#"{"type":"action_rejected","code":"invalid_action"}"#),
+        ("refused stale", r#"{"type":"action_rejected","code":"stale_turn_token"}"#),
+        ("refused no table", r#"{"type":"action_rejected","code":"not_at_table"}"#),
+    ]
+    let out: Vec<(str, Happens)> = []
+    for (name, text) in texts { out.push((name.clone(), Happens.Say(std.json.Value.parse(text)?))) }
+    out.push(("due", .Due))
+    out.push(("10 s", .Quiet(10_000)))
+    out.push(("drop 7 s", .Drop(7_000)))
+    out.push(("drop 3 min", .Drop(180_000)))
+    out.push(("restart 20 s", .Restart(20_000)))
+    out.push(("restart 3 min", .Restart(180_000)))
+    out
+}
+
+/// Carries out what the session wants, as `Player.act` does. Returns the rule that was broken.
+priv fn Life.act(mut l: Life, move outs: Vec<Out>) -> str {
+    let queue = move outs
+    l.asks = []
+    l.thought = 0
+    while !queue.is_empty() {
+        let next: Vec<Out> = []
+        for out in move queue {
+            match out {
+                .Send(text) => {
+                    if !text.contains("\"type\":\"action\"") {
+                        l.asks.push(text.clone())
+                        continue
+                    }
+                    let token = text.split("\"turn_token\":\"")[1].split("\"")[0].clone()
+                    if l.said.contains(token) {
+                        if l.refused != token { return "turn $token answered twice" }
+                        l.refused = ""
+                    }
+                    l.said.push(token)
+                },
+                .Think(_) => {
+                    l.thought += 1
+                    next.append_move(l.s.answer(.Call))
+                },
+                .Balance => if l.chips is .Some(n) { next.append_move(l.s.balance(n, l.now)) },
+                .Reconnect => return l.back(7_000),
+                _ => {},
+            }
+        }
+        queue = next
+    }
+    ""
+}
+
+priv fn Life.back(mut l: Life, away: u64) -> str {
+    l.now += away
+    l.said = []
+    l.met = []
+    l.refused = ""
+    l.act(l.s.connected(l.now))
+}
+
+priv fn Life.meet(mut l: Life, name: str, what: Happens) -> str {
+    match what {
+        .Say(m) => {
+            // It may refuse the same turn again and again; that is one leave to answer, not many.
+            let n = l.said.len()
+            if name == "refused" && n > 0 && (n == 1 || l.said[n - 1] != l.said[n - 2]) { l.refused = l.said[n - 1].clone() }
+            let wrong = l.act(l.s.message(m, l.now))
+            if !wrong.is_empty() { return wrong }
+            let token: str = if name.starts_with("turn ") { name[5..name.len()].clone() } else if name == "resync k1" { "k1" } else { return "" }
+            // One that comes a second time was looked at the first time, and may be long over.
+            if l.met.contains(token) { return "" }
+            l.met.push(token.clone())
+            // What was held back can hold the hand's end or the start of the next one: then the turn is over.
+            let current: str = if l.s.table.hand is .Some(h) { h.id.clone() } else { "" }
+            if token == "k1" && (current == "h2" || l.s.table.done == "h1") { return "" }
+            // Held back until the resync is here, or the timer has given up on it.
+            let later = l.clone()
+            while !later.said.contains(token) {
+                later.now = std.num.max(later.now, later.s.seat.due)
+                if later.now > l.now + 44_000 { return "turn $token not answered in time" }
+                let wrong = later.act(later.s.wake(later.now))
+                if !wrong.is_empty() { return wrong }
+            }
+            ""
+        },
+        .Due => {
+            l.now = std.num.max(l.now, l.s.seat.due)
+            l.act(l.s.wake(l.now))
+        },
+        .Quiet(ms) => {
+            if l.s.seat.due > l.now + 1 { l.now = std.num.min(l.now + ms, l.s.seat.due - 1) }
+            ""
+        },
+        .Drop(ms) => l.back(ms),
+        .Restart(ms) => {
+            let picture = l.s.view("me", l.now.to_i64(), false)
+            let hand = l.s.running(l.now.to_i64())
+            l.s = Session.new(5000, "t")
+            l.s.recall(picture)
+            l.s.resume(hand, (l.now + ms).to_i64(), l.now + ms)
+            l.back(ms)
+        },
+    }
+}
+
+/// What must hold in every state.
+priv fn Life.sound(l: Life) -> str {
+    let s = l.s
+    if s.seat.state != SeatState.Seated && s.table.hand.is_some() { return "a hand without a table" }
+    if s.seat.due > l.now + 906_000 { return "no timer" }
+    ""
+}
+
+/// All that later steps can depend on, with times counted from now.
+priv fn Life.key(l: Life) -> str {
+    let s = l.s
+    let turn: str = if s.turn is .Some(t) { t.token.clone() } else { "" }
+    let quiet = std.num.min(l.now - std.num.min(s.seat.last_seen, l.now), HOLD_MS)
+    let bank = s.bank ?? -1
+    let held: Vec<str> = []
+    for m in s.held { held.push("${str_of(m, "type")}${str_of(m, "turn_token")}${str_of(m, "hand_id")}") }
+    "${s.seat.state} ${s.seat.table} ${s.seat.seq} ${s.seat.due.to_i64() - l.now.to_i64()} ${s.seat.tries} ${s.seat.probed} $quiet|$turn ${std.text.join(s.answered, ",")} ${s.given} ${s.asked} ${s.mute} ${s.catching_up} ${s.retried} ${s.auto_rebuy} ${s.buy_in} $bank ${s.staked} ${s.left} ${s.past_hand}|${std.text.join(held, ",")}|${std.text.join(l.said, ",")} ${std.text.join(l.met, ",")} ${l.refused}|${std.json.encode(s.table)}"
+}
+
+/// All rows of `events` up to `long`. Returns what went wrong first, with the shortest row to it, and the states.
+priv fn o_explore(chips: Option<i64>, long: u64) -> (str, u64, Vec<Life>) fails { std.json.Bad } {
+    let events = o_events()?
+    let seen = Set.new<str>()
+    let first = Life { s: Session.new(5000, "t"), now: O_START, chips }
+    let _ = first.back(0)
+    let all: Vec<Life> = []
+    let edge: Vec<Life> = [first]
+    let steps: u64 = 0
+    for _ in 0..long {
+        let next: Vec<Life> = []
+        for l in edge {
+            for (name, what) in events {
+                let n = l.clone()
+                n.way = "${l.way}, $name"
+                steps += 1
+                let wrong = n.meet(name, what)
+                if wrong.is_empty() { wrong = n.sound() }
+                if !wrong.is_empty() { return ("$wrong after${n.way}", steps, all) }
+                let key = n.key()
+                if seen.contains(key) { continue }
+                seen.insert(key)
+                next.push(move n)
+            }
+        }
+        all.append_move(move edge)
+        edge = next
+    }
+    all.append_move(move edge)
+    ("", steps, all)
+}
+
+/// The venue as it really behaves: one table at a time, an answer to every request, and a hand every ten seconds.
+/// `table` is where it has us sitting, empty for nowhere. Returns how long it takes until the bot thinks about a
+/// turn in a hand it knows, or what went wrong.
+priv fn Life.plays_again(l: Life, table: str) -> (str, u64) {
+    let l = l.clone()
+    let at = table.clone()
+    let from = l.now
+    let queued = false
+    let hand: u64 = 0
+    // Whatever was asked for before is long lost: the timer brings the next request.
+    l.asks = []
+    while l.now < from + 3_600_000 {
+        let news: Vec<str> = []
+        for a in l.asks {
+            if a.contains("join_lobby") {
+                if at.is_empty() { queued = true; news.push(r#"{"type":"lobby_joined"}"#) }
+                else { news.push("{\"type\":\"error\",\"code\":\"already_seated\",\"table_id\":\"$at\"}") }
+            } else if a.contains("leave_table") {
+                news.push(if at.is_empty() { r#"{"type":"error","code":"not_at_table"}"# } else { "{\"type\":\"player_left\",\"table_id\":\"$at\",\"seat\":2}" })
+                at = ""
+            } else if a.contains("resync_request") {
+                if !at.is_empty() && a.contains("\"$at\"") { news.push("{\"type\":\"resync_response\",\"table_id\":\"$at\",\"to_table_seq\":${hand * 10 + 100},\"replayed_events\":[],\"snapshot\":{\"street\":\"idle\",\"seats\":[]}}") }
+                else { news.push(r#"{"type":"error","code":"not_at_table"}"#) }
+            } else if a.contains("rebuy\",\"amount") {
+                news.push(r#"{"type":"rebuy_confirmed","chip_balance":1500}"#)
+            }
+        }
+        l.asks = []
+        if news.is_empty() && !at.is_empty() {
+            l.now += 10_000
+            hand += 1
+            let id = "\"table_id\":\"$at\",\"hand_id\":\"r$hand\",\"table_seq\":${hand * 10 + 100}"
+            news = ["{\"type\":\"table_state\",\"table_id\":\"$at\",\"street\":\"idle\",\"dealer_seat\":0,\"big_blind\":20,\"seats\":[{\"seat\":0,\"name\":\"al\",\"stack\":2000},{\"seat\":2,\"name\":\"me\",\"stack\":3000},{\"seat\":4,\"name\":\"ca\",\"stack\":3000}]}",
+                "{\"type\":\"hand_start\",$id,\"seat\":2,\"dealer_seat\":0,\"blinds\":{\"small_blind\":10,\"big_blind\":20}}",
+                "{\"type\":\"hole_cards\",\"hand_id\":\"r$hand\",\"cards\":[\"Ah\",\"Kd\"]}",
+                "{\"type\":\"player_action\",$id,\"seat\":0,\"name\":\"al\",\"action\":\"raise\",\"amount\":60,\"stack\":1940,\"stack_before\":2000,\"stack_after\":1940,\"pot\":90}",
+                "{\"type\":\"your_turn\",\"table_id\":\"$at\",\"hand_id\":\"r$hand\",\"turn_token\":\"r$hand\",\"valid_actions\":[{\"action\":\"fold\"},{\"action\":\"call\",\"amount\":50}],\"pot\":90,\"community_cards\":[]}",
+                "{\"type\":\"hand_result\",$id,\"winners\":[{\"seat\":0,\"amount\":100}],\"final_stacks\":{\"0\":2030,\"2\":2990,\"4\":2980}}"]
+        } else if news.is_empty() && queued {
+            queued = false
+            l.now += 5_000
+            at = "t9"
+            news = [r#"{"type":"table_joined","table_id":"t9","seat":2,"players":[]}"#]
+        }
+        let asks: Vec<str> = []
+        for text in news {
+            let wrong = l.act(l.s.handle(text, l.now))
+            if !wrong.is_empty() { return (wrong, 0) }
+            if l.thought > 0 { return ("", l.now - from) }
+            asks.append_move(std.mem.take(mut l.asks))
+        }
+        if news.is_empty() { l.now = std.num.max(l.now, l.s.seat.due) }
+        if l.now >= l.s.seat.due {
+            let wrong = l.act(l.s.wake(l.now))
+            if !wrong.is_empty() { return (wrong, 0) }
+            asks.append_move(std.mem.take(mut l.asks))
+        }
+        l.asks = asks
+    }
+    ("not playing after an hour", 0)
+}
+
+/// How long the rows are. With `--guard` each step takes a hundred times longer, so `tools/validate.sh` runs the
+/// long ones without it.
+priv fn o_long() -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.var("ORDERS") ?? "") ?? 2 }
+
+@timeout(ms: 300000)
+test "every order of messages, waits, lost lines and restarts leaves a bot that answers once and gets back to a table" {
+    provide { std.sys.Host } {
+        let accounts: Vec<Option<i64>> = [.Some(5000), .Some(40), .None]
+        let steps: u64 = 0
+        let states: u64 = 0
+        let most: u64 = 0
+        for chips in accounts {
+            let (wrong, tried, all) = o_explore(chips, o_long())?
+            assert wrong == ""
+            steps += tried
+            states += all.len()
+            for l in all {
+                for table in ["t1", ""] {
+                    let (wrong, ms) = l.plays_again(table)
+                    if !wrong.is_empty() { wrong = "$wrong, sitting at '$table', after${l.way}" }
+                    assert wrong == ""
+                    most = std.num.max(most, ms)
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("a bot: rows of ${o_long()}, $steps steps, $states states, plays again after at most ${most / 1000} s")
+        // The venue itself makes us wait 300 seconds for a rebuy.
+        assert most < 330_000
+    }
+}
+
+/// What the venue does with a bot that connects.
+@derive(Copy, Eq, Show)
+enum Mood {
+    TakesAll,
+    /// Hangs up at once.
+    HangsUp,
+    /// Takes only this bot, and wants Pro for the others.
+    Only(u64),
+    /// Knows only this bot's key.
+    Knows(u64),
+}
+
+@derive(Copy, Eq, Show)
+enum Turned {
+    Pass(u64),
+    Pause,
+    Pro(Option<bool>),
+    /// Every line drops.
+    Cut,
+    Venue(Mood),
+}
+
+/// All our bots with their doors, second by second.
+struct House {
+    crew: Crew,
+    doors: Vec<Door>,
+    /// When each bot connected, 0 for not connected.
+    on: Vec<u64>,
+    paused: bool = false,
+    mood: Mood = .TakesAll,
+    now: u64 = O_START,
+    dials: Vec<u64> = [],
+    way: str = "",
+}
+
+priv fn House.new(bots: u64) -> House {
+    let h = House { crew: Crew { size: bots }, doors: [], on: Vec.filled(bots, 0u64) }
+    for _ in 0..bots { h.doors.push(Door {}) }
+    h
+}
+
+/// One second of every bot, as `run_bot` spends it. Returns the rule that was broken.
+priv fn House.second(mut h: House) -> str {
+    h.now += 1_000
+    for i in 0u64..h.on.len() {
+        let may = !h.paused && h.crew.may_play(i)
+        if h.on[i] != 0 {
+            if may { continue }
+            let _ = h.doors[i].closed(mut h.crew, i, .Resting, h.on[i], h.now)
+            h.on[i] = 0
+        }
+        if h.doors[i].next(mut h.crew, i, false, h.paused, h.now) != Next.Dial { continue }
+        if !may { return "bot $i dials while it should rest" }
+        h.dials.retain { at => h.now - at < 60_000 }
+        h.dials.push(h.now)
+        if h.dials.len() > 10 { return "${h.dials.len()} connects in a minute" }
+        let end: Option<End> = match h.mood {
+            .TakesAll => .None,
+            .HangsUp => .Some(.Lost),
+            .Only(k) => if k == i { .None } else { .Some(.NeedsPro) },
+            .Knows(k) => if k == i { .None } else { .Some(.BadKey) },
+        }
+        if end is .Some(e) { let _ = h.doors[i].closed(mut h.crew, i, e, h.now, h.now) } else { h.on[i] = h.now }
+    }
+    ""
+}
+
+priv fn House.meet(mut h: House, what: Turned) -> str {
+    match what {
+        .Pass(seconds) => { for _ in 0..seconds { let wrong = h.second(); if !wrong.is_empty() { return wrong } } },
+        .Pause => { h.paused = !h.paused },
+        .Pro(word) => {
+            let entry: Option<SeasonEntry> = if word is .Some(pro) { .Some(SeasonEntry { balance: 5000, at_table: 0, pro }) } else { .None }
+            h.crew.hear([entry, .None])
+        },
+        .Cut => { for i in 0u64..h.on.len() { if h.on[i] != 0 { let _ = h.doors[i].closed(mut h.crew, i, .Lost, h.on[i], h.now); h.on[i] = 0 } } },
+        .Venue(mood) => { h.mood = mood },
+    }
+    ""
+}
+
+priv fn House.key(h: House) -> str {
+    let out: Vec<str> = ["${h.paused} ${h.mood} ${h.crew.pro}"]
+    for b in h.crew.barred { out.push("b$b") }
+    for d in h.crew.dials { out.push("${std.num.min(h.now - d, 62_000)}") }
+    for i in 0u64..h.on.len() {
+        let d = h.doors[i]
+        let left: u64 = if d.ready > h.now { d.ready - h.now } else { 0 }
+        out.push("$left ${d.backoff} ${std.num.min(d.refusals, 4)} ${h.on[i] != 0} ${std.num.min(h.now - std.num.min(h.on[i], h.now), 61_000)}")
+    }
+    std.text.join(out, "|")
+}
+
+/// How many seconds until a bot plays again when the venue's mood stays like this. 0: not in an hour.
+priv fn House.somebody(h: House, mood: Mood) -> u64 {
+    let h = h.clone()
+    h.mood = mood
+    h.paused = false
+    h.crew.pro = false
+    for t in 1u64..4_000 {
+        if !h.second().is_empty() { return 0 }
+        for at in h.on { if at != 0 { return t } }
+    }
+    0
+}
+
+const TURNED: [Turned; 14] = [.Pass(1), .Pass(10), .Pass(130), .Pause, .Pro(.Some(true)), .Pro(.Some(false)), .Pro(.None), .Cut,
+    .Venue(.TakesAll), .Venue(.HangsUp), .Venue(.Only(0)), .Venue(.Only(4)), .Venue(.Knows(0)), .Venue(.Knows(4))]
+
+/// Tries everything that can happen in state `h`, and that somebody gets to play from here. Returns what is wrong.
+priv fn House.follow(h: House, mut seen: Set<str>, mut next: Vec<House>, mut most: u64) -> str {
+    // A key that was refused again and again is left alone for up to an hour, any other bot is not.
+    let refused = false
+    for d in h.doors { if d.refusals > 2 { refused = true } }
+    for k in 0u64..h.on.len() {
+        for mood in [Mood.Only(k), Mood.Knows(k)] {
+            let s = h.somebody(mood)
+            if s == 0 || !refused && s > 600 { return "nobody plays for $s s when the venue is $mood after${h.way}" }
+            if !refused { most = std.num.max(most, s) }
+        }
+    }
+    for what in TURNED {
+        let n = h.clone()
+        n.way = "${h.way}, $what"
+        let wrong = n.meet(what)
+        if !wrong.is_empty() { return "$wrong after${n.way}" }
+        let key = n.key()
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        next.push(move n)
+    }
+    ""
+}
+
+@timeout(ms: 300000)
+test "in every order of pauses, Pro and refusals no resting bot connects, few connect at once, and somebody plays" {
+    provide { std.sys.Host } {
+        for bots in [1u64, 3, 5] {
+            let seen = Set.new<str>()
+            let edge: Vec<House> = [House.new(bots)]
+            let most: u64 = 0
+            for _ in 0..=o_long() + 1 {
+                let next: Vec<House> = []
+                for h in edge {
+                    let wrong = h.follow(mut seen, mut next, mut most)
+                    assert wrong == ""
+                }
+                edge = next
+            }
+            std.sys.Stdio.eprintln("$bots bots: rows of ${o_long() + 2}, ${seen.len()} states, somebody plays after at most $most s")
+        }
+    }
+}
+
+test "a bot that is turned away waits longer each time, also when it rested in between" {
+    let c = Crew { size: 1 }
+    let d = Door {}
+    let now = O_START
+    for want in [7u64, 14, 28, 56, 112, 120, 120] {
+        assert d.next(mut c, 0, false, false, now) == Next.Dial
+        assert d.closed(mut c, 0, .Lost, now, now) == want
+        assert d.next(mut c, 0, false, true, now) == Next.Rest
+        assert d.next(mut c, 0, false, false, now + want * 1000 - 1) == Next.Wait
+        now += want * 1000
+    }
+    // One that lasted starts over, and whoever left on purpose need not wait.
+    assert d.closed(mut c, 0, .Lost, now, now + 61_000) == 7
+    assert d.closed(mut c, 0, .Resting, now, now + 70_000) == 0
+    assert d.next(mut c, 0, false, false, now + 70_000) == Next.Dial
+    assert d.next(mut c, 0, true, false, now + 70_000) == Next.Stop
+}

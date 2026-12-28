@@ -61,6 +61,9 @@ run nets tools/build_nets.py check && ok "$(tail -1 "$log/nets.log")"
 run referee tools/referee.py target/v-referee 100000 && ok "the referee agrees: $(grep -c " 0 wrong" "$log/referee.log") of 2 parts"
 # The players of the field tests stand on the same referee.
 run field tools/independent_field.py check && ok "the field tests' own players keep the rules"
+# Not random orders of what can happen to a bot and to the updater but all of them, in rows of four. Without the
+# guard, which makes these a hundred times slower.
+run orders env ORDERS=4 blood test --release --show-output -k "every order of" && sed -n 's/^\(.*rows of .*\)$/ok    every order: \1/p' "$log/orders.log" | sort -u
 # A full disk may cost lines, never damage one.
 tools/full_disk.sh target/v-full >"$log/full.log" 2>&1; case $? in 0) ok "a full disk: $(tail -1 "$log/full.log")" ;; 3) warn "a full disk was not tried: $(tail -1 "$log/full.log")" ;; *) fail "a full disk: $(tail -1 "$log/full.log")" ;; esac
 

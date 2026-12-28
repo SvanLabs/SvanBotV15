@@ -232,5 +232,5 @@ Tools that name `data/hands.jsonl` need hands of your own: the bot logs every ha
 
 ## License
 
-MIT or Apache-2.0, at your option ([MIT](LICENSE-MIT), [Apache](LICENSE-APACHE)). The website's fonts, Barlow Condensed and
+MIT or Apache-2.0, at your option ([MIT](LICENSE-MIT), [Apache](LICENSE-APACHE)). The website's fonts, Saira, Martian Mono and
 Familjen Grotesk, are under the SIL Open Font License ([text](LICENSE-FONTS)).

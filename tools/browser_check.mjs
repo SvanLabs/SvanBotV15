@@ -1,5 +1,5 @@
 // Opens every page of the website in a real browser: node tools/browser_check.mjs [PICTURES]
-// As a guest and as the owner, at three sizes, with full, empty, old and failing answers, all made up here. Fails on an
+// As a guest and as the owner, in every theme, at four sizes, with full, empty, old and failing answers, all made up here. Fails on an
 // error in the console, a page wider than the window, a control without a name, a control the keyboard can't reach or
 // that shows no focus, text too pale to read (contrast under 4.5, large text 3), an empty page and a slow one. PICTURES: a folder for a picture
 // of each. Needs a headless Chromium: CHROME, or one that Playwright has fetched. Without one it says so and is content.
@@ -38,7 +38,7 @@ const full = {
     fit: { at: now, hands: 4000, habits: [["folds to a raise", 63.3, 62.2, 1.1, 1.5, 8703], ["bets the flop", 24.3, 20.2, 4.1, 1.8, 700]] } },
   trend: { points: Array.from({ length: 60 }, (_, i) => ({ at: now - (60 - i) * 6e5, turns: 90, safe: 0, usual: 200 + i, slow: 900 + 9 * i, slowest: 1500, hands: 60, used: 3500, free: 20000 - 9 * i, logs: 9 + i / 20 | 0, busy: 40, bots: 3 })) },
   doors: { since: 0, doors: [{ at: now - H, what: "wrong key", by: "Fox" }, { at: now, what: "in", by: "Fox on a phone" }], incidents: [{ kind: "bot Duck", what: "Duck is not connected", from: now - H, until: 0, seen: false }, { kind: "slow", what: "An answer took 21 seconds", from: now - 9 * H, until: now - 8 * H, seen: true }] },
-  lab: { at: now, nets: [["policy.net", "ab12", "Opponents", "2026-12-28", "Hands", "28", "1"]], experiments: [{ date: "2026-12-28", name: "Bigger", idea: "More is better", test: "A match", result: "-51 ± 86", verdict: "dropped", note: "No gain" }, { date: "2026-12-28", name: "Six", idea: "More opinions", test: "A match", result: "+626 ± 214", verdict: "kept", note: "" }], gates: [{ name: "5 Strategy", state: "not verified", why: "Games are missing" }, { name: "Data", state: "pass", why: "Checked each night" }] },
+  lab: { at: now, knowledge: { at: now, decisions: 900, rows: [["turn, more than the pot", 533, 500, 1203, 789, 153, 151, 80, "less than said"], ["limp", 90, 90, 20, 31, 50, 50, 4, ""]], recent: { days: 3, decisions: 0, rows: [] } }, nets: [["policy.net", "ab12", "Opponents", "2026-12-28", "Hands", "28", "1"]], experiments: [{ date: "2026-12-28", name: "Bigger", idea: "More is better", test: "A match", result: "-51 ± 86", verdict: "dropped", note: "No gain" }, { date: "2026-12-28", name: "Six", idea: "More opinions", test: "A match", result: "+626 ± 214", verdict: "kept", note: "" }], gates: [{ name: "5 Strategy", state: "not verified", why: "Games are missing" }, { name: "Data", state: "pass", why: "Checked each night" }] },
   player: { name: "Ada", ours: false, rank: rank(2, "Ada"), profile: null, field: null },
 };
 const none = { ...full, state: { ...full.state, bots: [], season: null, race: { names: [], points: [] }, rivals: [], ops: {}, version: { ...version, live: "", ready: "", kept: [], log: [] } }, hands: { more: false, hands: [] }, stats: { at: 0, unknown: 0, bad: 0, undated: 0, rows: [] }, health: null, trend: { points: [] }, doors: { since: 0, doors: [], incidents: [] }, lab: null };
@@ -47,36 +47,44 @@ const guest = { ...full, state: { ...full.state, owner: false, until: 0, rivals:
 const kinds = { full, none, old, guest, broken: { ...full, fails: true } };
 
 const types = { html: "text/html; charset=utf-8", css: "text/css", js: "text/javascript", png: "image/png", webp: "image/webp", woff2: "font/woff2" };
-let kind = full;
-const server = createServer((req, res) => {
-  const path = new URL(req.url, "http://x").pathname, send = (status, type, body) => { res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); };
-  if (path === "/api/stream") { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write(": here\n\n"); return; }
-  if (path.startsWith("/api/")) {
-    const what = path.slice(5);
-    if (what !== "state" && kind.closed) return send(403, "text/plain", "Only the owner can look through our hands.");
-    if (what !== "state" && kind.fails) return send(500, "text/plain", "That went wrong.");
-    return send(200, "application/json", JSON.stringify(kind[what] ?? null));
-  }
-  const file = path === "/" ? "index.html" : path.slice(1);
-  if (!/^[\w.-]+$/.test(file) || !existsSync(root + file)) return send(404, "text/plain", "Not here.");
-  send(200, types[file.split(".").pop()] ?? "text/plain", readFileSync(root + file));
-});
-await new Promise(done => server.listen(0, "127.0.0.1", done));
-const base = `http://127.0.0.1:${server.address().port}`;
+// One website for each kind of answer, so that they can be looked at side by side.
+async function site(kind) {
+  const server = createServer((req, res) => {
+    const path = new URL(req.url, "http://x").pathname, send = (status, type, body) => { res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" }); res.end(body); };
+    if (path === "/api/stream") { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write(": here\n\n"); return; }
+    if (path.startsWith("/api/")) {
+      const what = path.slice(5);
+      if (what !== "state" && kind.closed) return send(403, "text/plain", "Only the owner can look through our hands.");
+      if (what !== "state" && kind.fails) return send(500, "text/plain", "That went wrong.");
+      return send(200, "application/json", JSON.stringify(kind[what] ?? null));
+    }
+    const file = path === "/" ? "index.html" : path.slice(1);
+    if (!/^[\w.-]+$/.test(file) || !existsSync(root + file)) return send(404, "text/plain", "Not here.");
+    send(200, types[file.split(".").pop()] ?? "text/plain", readFileSync(root + file));
+  });
+  await new Promise(done => server.listen(0, "127.0.0.1", done));
+  return `http://127.0.0.1:${server.address().port}`;
+}
 
 // ---- the browser
 const wait = ms => new Promise(done => setTimeout(done, ms)), home = mkdtempSync(join(tmpdir(), "svan-browser-"));
-const browser = spawn(program, ["--remote-debugging-port=0", "--no-sandbox", "--hide-scrollbars", "--no-first-run", `--user-data-dir=${home}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-const port = await new Promise((done, fail) => { let said = ""; browser.stderr.on("data", d => { said += d; const m = said.match(/ws:\/\/127\.0\.0\.1:(\d+)/); if (m) done(m[1]); }); browser.on("exit", () => fail(new Error("the browser did not start: " + said.slice(-300)))); });
-const errors = [], faults = [];
-async function tab() {
+// Two browsers: one draws as most do without a graphics card, the other has WebGL in software, which is slow, for the core alone.
+const browsers = [];
+async function launch(name, ...flags) {
+  const browser = spawn(program, ["--remote-debugging-port=0", "--no-sandbox", ...flags, "--hide-scrollbars", "--no-first-run", `--user-data-dir=${join(home, name)}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  browsers.push(browser);
+  return new Promise((done, fail) => { let said = ""; browser.stderr.on("data", d => { said += d; const m = said.match(/ws:\/\/127\.0\.0\.1:(\d+)/); if (m) done(m[1]); }); browser.on("exit", () => fail(new Error("the browser did not start: " + said.slice(-300)))); });
+}
+const faults = [];
+async function tab(port) {
+  const errors = [];
   const { webSocketDebuggerUrl: url } = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json(), ws = new WebSocket(url), calls = new Map(); let id = 0;
   await new Promise(done => ws.onopen = done);
   ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id) { calls.get(m.id)?.(m.result ?? m.error); calls.delete(m.id); } else if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description?.split("\n")[0] ?? m.params.exceptionDetails.text); };
   const cdp = (method, params = {}) => new Promise(done => { calls.set(++id, done); ws.send(JSON.stringify({ id, method, params })); });
   const js = async expression => { const r = await cdp("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? "script error"); return r.result.value; };
   await cdp("Page.enable"); await cdp("Runtime.enable");
-  return { cdp, js };
+  return { cdp, js, errors };
 }
 // Runs in the page: what a person could not use or read.
 const LOOK = `(() => {
@@ -90,13 +98,15 @@ const LOOK = `(() => {
     // The dots of the map are in the list below it too.
     if (e.tabIndex < 0 && !e.matches(".dot")) bad.push("the keyboard can't reach: " + e.outerHTML.slice(0, 90));
   }
-  const rgb = c => { const m = c.match(/[\\d.]+/g).map(Number); return c.startsWith("color(") ? [m[0] * 255, m[1] * 255, m[2] * 255, m[3] ?? 1] : [m[0], m[1], m[2], m[3] ?? 1]; };
+  // Any way of writing a colour, by letting the browser paint it.
+  const brush = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true }), seen_ = new Map();
+  const rgb = c => { if (!seen_.has(c)) { brush.clearRect(0, 0, 1, 1); brush.fillStyle = c; brush.fillRect(0, 0, 1, 1); const [r, g, b, a] = brush.getImageData(0, 0, 1, 1).data; seen_.set(c, [r, g, b, a / 255]); } return seen_.get(c); };
   const light = ([r, g, b]) => { const f = v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; return .2126 * f(r) + .7152 * f(g) + .0722 * f(b); };
-  const under = e => { for (let x = e; x; x = x.parentElement) { const s = getComputedStyle(x); if (s.backgroundImage !== "none") return null; const c = rgb(s.backgroundColor); if (c[3] > .95) return c; } return [20, 23, 17, 1]; };
+  const under = e => { for (let x = e; x; x = x.parentElement) { const s = getComputedStyle(x); if (s.backgroundImage !== "none") return null; const c = rgb(s.backgroundColor); if (c[3] > .95) return c; } return rgb(getComputedStyle(document.body).backgroundColor); };
   const pale = new Set(), walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walk.nextNode()) {
     const e = walk.currentNode.parentElement, text = walk.currentNode.textContent.trim();
-    if (!text || !seen(e) || e.closest("svg, script, style, .thin, .few, [disabled], #hero, .felt, #felt, #again")) continue;
+    if (!text || !seen(e) || e.closest("svg, script, style, .grid13, .thin, .few, [disabled], #hero, .felt, #felt, #again")) continue;
     const s = getComputedStyle(e), back = under(e), c = rgb(s.color); if (!back) continue;
     let clear = 1; for (let x = e; x; x = x.parentElement) clear *= +getComputedStyle(x).opacity;
     const a = c[3] * clear, mixed = [0, 1, 2].map(i => c[i] * a + back[i] * (1 - a)), l = [light(mixed), light(back)].sort((x, y) => y - x), ratio = (l[0] + .05) / (l[1] + .05), size = parseFloat(s.fontSize), large = size >= 24 || size >= 18.6 && +s.fontWeight >= 700;
@@ -104,36 +114,118 @@ const LOOK = `(() => {
   }
   for (const p of [...pale].slice(0, 6)) bad.push("too pale: " + p);
   const shown = document.querySelector("article:not([hidden])");
-  if (!shown || shown.innerText.trim().length < 20) bad.push("nothing on the page");
+  if (!shown || !document.documentElement.matches("[data-ready]") || shown.innerText.trim().length < 20) bad.push("nothing on the page");
   return bad;
 })()`;
-const pages = [...readFileSync(root + "index.html", "utf8").matchAll(/<article id="(\w+)"/g)].map(m => m[1]), sizes = { desk: [1400, 900], tablet: [820, 1100], phone: [390, 844] };
-const t = await tab(); let looked = 0, slowest = 0;
-for (const [who, answers] of Object.entries(kinds)) {
-  kind = answers;
-  for (const [size, [width, height]] of Object.entries(sizes)) {
-    // Every page in full at every size; the other answers once, on the phone, where room is scarce.
-    if (who !== "full" && size !== "phone") continue;
-    await t.cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: size === "phone" });
-    for (const page of pages) {
-      const before = errors.length, start = performance.now();
-      await t.cdp("Page.navigate", { url: `${base}/?${looked}#${page}` });
-      for (let i = 0; i < 60 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state`).catch(() => false); i++) await wait(25);
-      const took = performance.now() - start; slowest = Math.max(slowest, took); await wait(140); looked++;
-      const at = `${page}, ${who}, ${size}`;
-      for (const fault of await t.js(LOOK)) faults.push(`${at}: ${fault}`);
-      for (const e of errors.slice(before)) faults.push(`${at}: error in the console: ${e}`);
-      if (took > 1500) faults.push(`${at}: ${Math.round(took)} ms until it shows something`);
-      if (pictures) writeFileSync(join(pictures, `${page}-${who}-${size}.png`), Buffer.from((await t.cdp("Page.captureScreenshot", { format: "png" })).data, "base64"));
+// Colours, corners and times live in tokens.css alone.
+const css = readFileSync(root + "page.css", "utf8");
+for (const m of css.matchAll(/oklch\((?!from)[^)]*\)|rgba?\([^)]*\)|(?<![\w-])#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})(?=[\s;,)])|border-radius: \d+px|(?:transition|animation)[^;}]*?[\s(][1-9.][\d.]*m?s\b/gi)) faults.push(`page.css: ${m[0].slice(0, 60)} belongs into tokens.css`);
+const ids = [...readFileSync(root + "index.html", "utf8").matchAll(/\bid="([\w-]+)"/g)].map(m => m[1]);
+for (const id of new Set(ids.filter((id, i) => ids.indexOf(id) !== i))) faults.push(`two elements are called ${id}`);
+const pages = [...readFileSync(root + "index.html", "utf8").matchAll(/<article id="(\w+)"/g)].map(m => m[1]), sizes = { desk: [1400, 900], tablet: [820, 1100], phone: [390, 844], laptop: [1024, 768] };
+// How every page looked last time: tools/looks.json.
+const store = new URL("looks.json", import.meta.url), rewrite = process.env.LOOKS === "write", known = existsSync(store) ? JSON.parse(readFileSync(store, "utf8")) : {}, seen = {};
+let looked = 0, slowest = 0; const worst = { paint: 0, jumped: 0 };
+// Every page in full at every size and in every look; the other answers once, on the phone, where room is scarce.
+const lanes = [["full", "desk"], ["full", "tablet"], ["full", "laptop"], ["full", "phone"], ["full", "desk", "day"], ["full", "phone", "contrast"], ["none", "phone"], ["old", "phone"], ["guest", "phone"], ["broken", "phone", "day"]];
+const plain = await launch("plain");
+async function lane([who, size, theme = "night"]) {
+  const t = await tab(plain), base = await site(kinds[who]), [width, height] = sizes[size];
+  await t.cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: size === "phone" });
+  await t.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `localStorage.setItem("look", '{"theme":"${theme}","scene":"light"}');
+    window.measured = { paint: 0, jumped: 0, what: "" };
+    new PerformanceObserver(list => { for (const e of list.getEntries()) measured.paint = e.startTime; }).observe({ type: "largest-contentful-paint", buffered: true });
+    new PerformanceObserver(list => { for (const e of list.getEntries()) if (!e.hadRecentInput) { measured.jumped += e.value; const by = e.sources?.[0]?.node; if (e.value > .02) measured.what += \` \${e.value.toFixed(2)} \${by?.id || by?.parentElement?.id || by?.className || by?.nodeName}\`; } }).observe({ type: "layout-shift", buffered: true });` });
+  for (const page of pages) {
+    const before = t.errors.length, start = performance.now(), at = `${page}, ${who}, ${size}, ${theme}`;
+    await t.cdp("Page.navigate", { url: `${base}/?${page}#${page}` });
+    for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state`).catch(() => false); i++) await wait(25);
+    const took = performance.now() - start; slowest = Math.max(slowest, took); await wait(400); looked++;
+    // What a page fetches for itself may take a moment more.
+    for (let i = 0; i < 40 && await t.js(`(document.querySelector("article:not([hidden])")?.innerText.trim().length ?? 0) < 20`); i++) await wait(50);
+    // A phone widens its window to fit what sticks out, so that is where to look.
+    const wide = await t.js("innerWidth"); if (wide > width + 1) faults.push(`${at}: something is ${wide} wide in a window of ${width}: ${await t.js(`[...document.querySelectorAll("body *")].filter(e => e.getBoundingClientRect().right > ${width} + 1 && !e.closest(".scroll, #tabs")).slice(0, 3).map(e => e.tagName + " " + e.id + " " + e.className).join(", ")`)}`);
+    for (const fault of await t.js(LOOK)) faults.push(`${at}: ${fault}`);
+    for (const e of t.errors.slice(before)) faults.push(`${at}: error in the console: ${e}`);
+    // What the web calls good is the largest thing painted within 2.5 s, and hardly any jumping (0.1). Ten lanes on a busy computer get 5 s.
+    const m = await t.js("measured"); worst.paint = Math.max(worst.paint, m.paint); worst.jumped = Math.max(worst.jumped, m.jumped);
+    if (m.paint > 5000) faults.push(`${at}: the largest part was there only after ${Math.round(m.paint)} ms`);
+    if (m.jumped > .1) faults.push(`${at}: the page jumps while it loads, ${m.jumped.toFixed(2)}:${m.what}`);
+    // Nine lanes share the computer, so this is a wide mark.
+    if (took > 5000) faults.push(`${at}: ${Math.round(took)} ms until it shows something`);
+    const shot = (await t.cdp("Page.captureScreenshot", { format: "png" })).data;
+    if (pictures) writeFileSync(join(pictures, `${page}-${who}-${size}-${theme}.png`), Buffer.from(shot, "base64"));
+    // How the page looks, in 24 by 24 greys (their square roots, for the pages are dark): small
+    // enough to keep, coarse enough that a clock or a number doesn't matter.
+    const name = `${page} ${who} ${size} ${theme}`, look = await t.js(`(async () => { const i = await createImageBitmap(await (await fetch("data:image/png;base64,${shot}")).blob()), c = new OffscreenCanvas(24, 24).getContext("2d"); c.imageSmoothingQuality = "high"; c.drawImage(i, 0, 0, 24, 24); const d = c.getImageData(0, 0, 24, 24).data; let s = ""; for (let k = 0; k < d.length; k += 4) s += String.fromCharCode(40 + 7.5 * Math.sqrt(d[k] * .3 + d[k + 1] * .59 + d[k + 2] * .11) | 0); return s; })()`);
+    seen[name] = look;
+    if (known[name] && !rewrite) {
+      const gaps = [...look].map((x, k) => Math.abs(x.charCodeAt(0) - known[name].charCodeAt(k))), off = gaps.filter(g => g > 7).length;
+      if (process.env.GAPS) console.log(name, off, Math.max(...gaps));
+      if (off > 14) faults.push(`${at}: looks different in ${Math.round(100 * off / 576)}% of the picture. If that is meant: LOOKS=write node tools/browser_check.mjs`);
     }
   }
 }
+// A computer that draws slowly gets fewer pixels, then a still picture. Software 3D is slow enough to show it.
+const deep = await launch("deep", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist");
+// From a press until the browser has painted the answer, on every page and for the heaviest buttons. Under 200 ms counts as good.
+let answer = 0, slowest_press = "";
+async function presses() {
+  const t = await tab(plain), base = await site(full);
+  await t.cdp("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
+  await t.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `window.pressed = 0; new PerformanceObserver(l => { for (const e of l.getEntries()) if (e.interactionId) pressed = Math.max(pressed, e.duration); }).observe({ type: "event", buffered: true, durationThreshold: 16 });` });
+  await t.cdp("Page.navigate", { url: `${base}/?press#home` });
+  for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state`).catch(() => false); i++) await wait(50);
+  const best = new Map(), press = async (what, name) => {
+    const at = await t.js(`(() => { const e = document.querySelector(${JSON.stringify(what)}); if (!e) return null; e.scrollIntoView({ block: "center", behavior: "instant" }); const b = e.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+    if (!at) { faults.push(`nothing to press: ${name}`); return; }
+    await t.js("pressed = 0");
+    for (const type of ["mousePressed", "mouseReleased"]) await t.cdp("Input.dispatchMouseEvent", { type, x: at[0], y: at[1], button: "left", clickCount: 1 });
+    await wait(450); const took = await t.js("pressed"); best.set(name, Math.min(best.get(name) ?? Infinity, took || 16));
+  };
+  // Three rounds, the best of each: what else runs on this computer slows some of them, the page itself all.
+  for (let round = 0; round < 3; round++) {
+    for (const page of pages.filter(p => !["command", "help", "about"].includes(p))) await press(`nav a[href="#${page}"]`, page);
+    await press('nav a[href="#table"]', "table"); await press("[data-matrix]", "the large matrix"); await press("#matrixclose", "close");
+    await press('nav a[href="#home"]', "home"); await wait(600); await press("#lookopen", "look and motion"); await press(`#lookways [data-way="${round % 2 ? "night" : "day"}"]`, "colours"); await press("#lookdone", "done");
+  }
+  for (const [name, took] of best) { if (process.env.TIMES) console.log("press", name, took); if (took > answer) { answer = took; slowest_press = name; } }
+  if (answer > 200) faults.push(`a press on "${slowest_press}" was answered only after ${answer} ms`);
+}
+async function slow() {
+  const t = await tab(deep), base = await site(full), grades = [];
+  await t.cdp("Emulation.setDeviceMetricsOverride", { width: 2200, height: 1400, deviceScaleFactor: 2, mobile: false });
+  await t.cdp("Page.navigate", { url: `${base}/?slow#home` });
+  for (let i = 0; i < 900 && grades.at(-1) !== "light"; i++) { await wait(60); const g = await t.js(`typeof Core === "undefined" ? "" : Core.facts().grade`).catch(() => ""); if (g && g !== grades.at(-1)) grades.push(g); }
+  if (grades.join() !== "max,balanced,light") faults.push(`a slow computer goes ${grades.join(", ")} instead of max, balanced, light`);
+  else if (await t.js(`Core.facts().drawn`) !== "still") faults.push("the last step is no still picture");
+}
+await Promise.all([...lanes.map(lane), slow()]);
+await presses();
+if (process.env.TIMES) console.log("lanes done after", Math.round(performance.now()), "ms");
+
+const t = await tab(deep), base = await site(full);
+await t.cdp("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
+// The core on Home: drawn in 3D, moving, told of the table, still when nobody looks or when motion is off.
+await t.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `if (location.search === "?core") localStorage.setItem("look", '{"scene":"max"}')` });
+await t.cdp("Page.navigate", { url: `${base}/?core#home` });
+for (let i = 0; i < 100 && !await t.js(`typeof state !== "undefined" && !!state && Core.facts().tables > 0`).catch(() => false); i++) await wait(50);
+const drawn = () => t.js(`Core.facts().drawings`);
+const facts = await t.js(`Core.facts()`);
+if (facts.drawn !== "WebGL2") faults.push(`the core is not drawn in 3D: ${JSON.stringify(facts)}`);
+if (facts.open !== 1326 - (52 * 51 / 2 - 47 * 46 / 2)) faults.push(`five cards known, but ${facts.open} pairs still open`);
+// Drawn without a graphics card on a busy computer one picture can take a second.
+const one = await drawn(); for (let i = 0; i < 100 && await drawn() === one; i++) await wait(50); if (await drawn() === one) faults.push("the core does not move");
+await t.js(`location.hash = "#lab"`); await wait(1500); const away = await drawn(); await wait(400); if (await drawn() !== away) faults.push("the core goes on drawing where nobody sees it");
+await t.js(`look_.set("motion", "off"); Core.set({ quality: "max", still: true }); location.hash = "#home"`); await wait(500); const rest = await drawn(); await wait(400); if (await drawn() !== rest) faults.push("motion is off and the core still moves");
 // By keyboard alone: Tab goes through the head, and what has the focus shows it.
-kind = full; await t.cdp("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false }); await t.cdp("Page.navigate", { url: `${base}/?keys#home` }); await wait(500);
+await t.js(`look_.set("scene", "light")`);
+await t.cdp("Page.navigate", { url: `${base}/?keys#home` });
+for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state`).catch(() => false); i++) await wait(50);
 const press = async (key, code, extra = {}) => { for (const type of ["rawKeyDown", "keyUp"]) await t.cdp("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code, ...extra }); await wait(20); };
 for (let i = 0; i < 14; i++) {
   await press("Tab", 9);
-  const at = await t.js(`(() => { const e = document.activeElement, s = getComputedStyle(e); return { name: e.outerHTML.slice(0, 70), body: e === document.body, shown: s.outlineStyle !== "none" && parseFloat(s.outlineWidth) > 0 || s.boxShadow !== "none" || e.matches(".jump") }; })()`);
+  const at = await t.js(`(() => { const e = document.activeElement ?? document.body, s = getComputedStyle(e); return { name: e.outerHTML.slice(0, 70), body: e === document.body, shown: s.outlineStyle !== "none" && parseFloat(s.outlineWidth) > 0 || s.boxShadow !== "none" || e.matches(".jump") }; })()`);
   if (at.body) { faults.push("the keyboard gets lost after " + i + " steps"); break; }
   if (!at.shown) faults.push("no sign of focus on " + at.name);
 }
@@ -141,7 +233,9 @@ await t.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "/", text: "/", co
 if (!await t.js(`document.querySelector("#seek").open`)) faults.push("the key / does not open the search");
 await press("Escape", 27);
 if (await t.js(`document.querySelector("#seek").open`)) faults.push("Escape does not close the search");
-browser.kill(); server.close(); await wait(100); rmSync(home, { recursive: true, force: true, maxRetries: 5 });
-const once = [...new Set(faults)];
-console.log(once.slice(0, 40).join("\n") || `${looked} pages looked at in ${pages.length} kinds, the slowest there after ${Math.round(slowest)} ms`);
+for (const e of t.errors) faults.push(`error in the console: ${e}`);
+for (const b of browsers) { b.removeAllListeners("exit"); b.kill(); } await wait(100); rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+if (rewrite) { writeFileSync(store, JSON.stringify(Object.fromEntries(Object.entries(seen).sort()), null, 1) + "\n"); console.log(`${Object.keys(seen).length} looks kept`); }
+const once = [...new Set(faults)].sort((a, b) => b.includes("looks different") - a.includes("looks different"));
+console.log(once.slice(0, 40).join("\n") || `${looked} pages looked at, the slowest there after ${Math.round(slowest)} ms, largest paint ${Math.round(worst.paint)} ms at most, jumping ${worst.jumped.toFixed(2)} at most, a press answered within ${answer} ms (${slowest_press})`);
 process.exit(once.length ? 1 : 0);

@@ -29,19 +29,23 @@ pub struct Session {
     pub seat: Seat = Seat {},
     pub table: Table = Table {},
     pub turn: Option<Turn> = .None,
-    /// Hand and token of the last turn, to answer each only once.
-    answered: str = "",
+    /// Hand and token of the last turns on this line, to answer each only once, also when an old one comes again.
+    answered: Vec<str> = [],
     /// The turn, as in `answered`, that waits for the venue to show us our cards again.
     asked: str = "",
     /// A resync for our held seat is on its way. Until it is here, news of the table waits in
     /// `held`: the answer repeats it, together with what we missed before it.
     catching_up: bool = false,
     held: Vec<std.json.Value> = [],
+    /// The venue left our last resync without an answer.
+    mute: bool = false,
     /// The hand we were in when the program last stopped, and our cards in it.
     past_hand: str = "",
     past_hole: Vec<u8> = [],
     /// We already fell back after a rejection of this turn.
     retried: bool = false,
+    /// The turn in `turn` has its answer.
+    given: bool = false,
     pub auto_rebuy: bool = false,
     /// The buy-in we want, and the one we ask for now.
     want: i64,
@@ -85,6 +89,8 @@ pub struct Session {
 const AUTO_REBUY: str = r#"{"type":"set_auto_rebuy","enabled":true}"#
 /// The venue's smallest buy-in.
 const MIN_BUY_IN: i64 = 1000
+/// So many answered turns are remembered: more than a hand has.
+const TURNS: u64 = 32
 /// Below this a bigger stack is worth the hands missed on the way to it.
 const SHORT: i64 = 2500
 /// Wait before queueing again after meeting one of our own bots.
@@ -116,7 +122,7 @@ priv fn Session.requests(s: Session, asks: Vec<Ask>) -> Vec<Out> {
 /// A new socket is open and authenticated or about to be.
 pub fn Session.connected(mut s: Session, now: u64) -> Vec<Out> {
     s.turn = .None
-    s.answered = ""
+    s.answered = []
     if s.table.hand is .Some(h0) {
         let h = h0.clone()
         h.broken = true
@@ -126,8 +132,10 @@ pub fn Session.connected(mut s: Session, now: u64) -> Vec<Out> {
     s.auto_rebuy = false
     let out: Vec<Out> = [Out.Send(AUTO_REBUY.clone())]
     out.append_move(s.requests(s.seat.connected(now)))
+    s.up_from_table()
     s.left = ""
     s.held = []
+    s.mute = false
     s.catching_up = s.seat.state == SeatState.Seated
     out
 }
@@ -189,7 +197,7 @@ pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
 
 pub fn Session.wake(mut s: Session, now: u64) -> Vec<Out> {
     // No answer to the resync, but the table is alive: go on with what we have.
-    if s.catching_up && now >= s.seat.due && !s.held.is_empty() { return s.release(0, now) }
+    if s.catching_up && now >= s.seat.due && !s.held.is_empty() { return newest_turn(s.go_on(now)) }
     let left = s.seat.table.clone()
     let asks = s.seat.wake(now)
     let lost = asks.len() == 1 && (asks[0] is .Leave)
@@ -202,14 +210,23 @@ pub fn Session.wake(mut s: Session, now: u64) -> Vec<Out> {
     out
 }
 
-/// Handles what was held back, leaving out table events up to number `seq`, already replayed.
-priv fn Session.release(mut s: Session, seq: i64, now: u64) -> Vec<Out> {
+/// No answer to our resync will come. Asking again, for our cards, would only cost a waiting turn more time.
+priv fn Session.go_on(mut s: Session, now: u64) -> Vec<Out> {
+    s.mute = true
+    s.release(0, false, now)
+}
+
+/// Handles what was held back, leaving out table events up to number `seq`, already replayed. With `answered`
+/// the snapshot had a turn for us: it was taken after all this was sent, so any other turn is over.
+priv fn Session.release(mut s: Session, seq: i64, answered: bool, now: u64) -> Vec<Out> {
     s.catching_up = false
     let held = std.mem.take(mut s.held)
     let out: Vec<Out> = []
     for m in held {
         // Turns are private, so never replayed; one that is answered already is skipped later.
-        if str_of(m, "type") != "your_turn" && (int_of(m, "table_seq") ?? 0) <= seq { continue }
+        if str_of(m, "type") == "your_turn" {
+            if answered { continue }
+        } else if (int_of(m, "table_seq") ?? 0) <= seq { continue }
         out.append_move(s.message(m, now))
     }
     out
@@ -251,6 +268,7 @@ pub fn Session.score(s: Session) -> Option<i64> {
 
 /// Season chips off the table, after a refused buy-in or a bust.
 pub fn Session.balance(mut s: Session, chips: i64, now: u64) -> Vec<Out> {
+    s.lost_table()
     s.counted(chips, 0)
     if chips >= MIN_BUY_IN {
         s.buy_in = std.num.min(s.want, chips)
@@ -272,7 +290,36 @@ priv fn of_a_hand(kind: str) -> bool {
         || kind == "hole_cards" || kind == "your_turn" || kind == "table_state"
 }
 
-priv fn Session.message(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
+fn Session.message(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
+    let out = s.take_in(m, now)
+    s.up_from_table()
+    newest_turn(move out)
+}
+
+/// Messages that waited together can bring two turns. The first is over then: thinking about it would
+/// answer the second with a move meant for another spot.
+priv fn newest_turn(move outs: Vec<Out>) -> Vec<Out> {
+    let left: u64 = 0
+    for o in outs { if o is .Think(_) { left += 1 } }
+    if left < 2 { return move outs }
+    let kept: Vec<Out> = []
+    for o in move outs {
+        if o is .Think(_) {
+            left -= 1
+            if left > 0 { continue }
+        }
+        kept.push(move o)
+    }
+    kept
+}
+
+/// Whatever took our seat took the hand with it, and the resync we waited for. Kept, a hand would show us as
+/// playing, and a paused bot waits for the end of its hand before it rests.
+priv fn Session.up_from_table(mut s: Session) {
+    if s.seat.state != SeatState.Seated && (s.table.hand.is_some() || s.catching_up) { s.lost_table() }
+}
+
+priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
     let kind = str_of(m, "type")
     let table_id = str_of(m, "table_id")
     if s.catching_up && of_a_hand(kind) {
@@ -486,6 +533,7 @@ priv fn Session.player_left(mut s: Session, m: std.json.Value, now: u64) -> Vec<
 
 /// Our view after a dropped connection or a quiet table. `known` is the newest event we had.
 priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64) -> Vec<Out> {
+    s.mute = false
     let events = list_of(m, "replayed_events")
     // A replay that ends in a closed table means the seat is already gone.
     if !events.is_empty() && str_of(events[events.len() - 1], "type") == "table_closed" {
@@ -522,7 +570,7 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     let newest = int_of(m, "to_table_seq") ?? 0
     if s.seat.table == table_id { s.seat.seq = std.num.max(s.seat.seq, newest) }
     let out = s.resumed_turn(snapshot, id)
-    if s.catching_up { out.append_move(s.release(newest, now)) }
+    if s.catching_up { out.append_move(s.release(newest, !out.is_empty(), now)) }
     out
 }
 
@@ -544,7 +592,7 @@ priv fn Session.your_turn(mut s: Session, m: std.json.Value, now: u64) -> Vec<Ou
     s.table.your_turn(m)
     s.recollect()
     let key = "$hand_id|$token"
-    if s.table.lacks_cards(hand_id) && !s.seat.table.is_empty() && key != s.answered && key != s.asked {
+    if !s.mute && s.table.lacks_cards(hand_id) && !s.seat.table.is_empty() && !s.answered.contains(key) && key != s.asked {
         s.asked = key
         return s.ask_for_cards(m, now)
     }
@@ -563,9 +611,11 @@ priv fn Session.ask_for_cards(mut s: Session, m: std.json.Value, now: u64) -> Ve
 
 priv fn Session.take_turn(mut s: Session, hand_id: str, token: str, offer: Offer) -> Vec<Out> {
     let key = "$hand_id|$token"
-    if key == s.answered { return [] }
-    s.answered = key
+    if s.answered.contains(key) { return [] }
+    if s.answered.len() >= TURNS { let _ = s.answered.remove(0) ?? "" }
+    s.answered.push(key)
     s.retried = false
+    s.given = false
     // Every turn gets an answer: without the whole picture, check or fold.
     let known = if s.table.hand is .Some(h) { h.id == hand_id } else { false }
     let spot: Option<svan.api.Spot> = if known { s.table.spot(offer) } else { .None }
@@ -581,6 +631,8 @@ priv fn Session.take_turn(mut s: Session, hand_id: str, token: str, offer: Offer
 /// The engine's move for the turn that is waiting.
 pub fn Session.answer(mut s: Session, move_: svan.api.Move) -> Vec<Out> {
     let .Some(turn) = s.turn else { return [] }
+    if s.given { return [] }
+    s.given = true
     let wire = turn.offer.wire(move_)
     s.sent += 1
     let body = std.json.object()
@@ -608,6 +660,7 @@ priv fn Session.rejected(mut s: Session, code: str, m: std.json.Value, now: u64)
         return [note]
     }
     s.retried = true
+    s.given = false
     let out = s.answer(.Fold)
     out.push(note)
     out
@@ -649,6 +702,8 @@ priv fn Session.error(mut s: Session, code: str, m: std.json.Value, now: u64) ->
         s.left = ""
         s.catching_up = !s.seat.table.is_empty()
     }
+    // Our resync was one request too many: no answer comes, and a turn may be waiting for it.
+    if code == "rate_limited" && s.catching_up { out.append_move(s.go_on(now)) }
     out.push(note)
     out
 }

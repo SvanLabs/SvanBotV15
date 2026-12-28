@@ -1,0 +1,68 @@
+/* Every colour, shadow, corner and duration of the page. page.css uses only these names.
+   What they mean: beam is what matters now (chosen, live, ours), violet is thought, green and red are only ever chips won
+   and lost or good and bad, amber waits. Three looks: night (as below), day, contrast. look.js picks one before the page shows. */
+@font-face { font-family: Saira; src: url(/saira.woff2) format("woff2"); font-display: swap; font-weight: 300 700; font-stretch: 87.5% 125% }
+@font-face { font-family: Plain; src: url(/familjen-grotesk.woff2) format("woff2"); font-display: swap; font-weight: 400 700 }
+@font-face { font-family: Data; src: url(/martian-mono.woff2) format("woff2"); font-display: swap; font-weight: 400 600 }
+
+:root {
+  color-scheme: dark;
+  /* surfaces, from the deepest up */
+  --night: oklch(.125 .017 255); --bar: oklch(.145 .02 255); --box: oklch(.178 .021 256); --lift: oklch(.228 .026 256); --high: oklch(.28 .032 255);
+  --edge: oklch(.295 .03 255); --rim: oklch(.43 .042 250); --glint: oklch(.95 .03 220 / .16);
+  /* words */
+  --text: oklch(.965 .008 230); --dim: oklch(.765 .03 240); --ink: oklch(.17 .03 250);
+  /* light */
+  --beam: oklch(.84 .125 212); --beam-soft: oklch(.84 .125 212 / .16); --beam-far: oklch(.84 .125 212 / .06);
+  --steel: oklch(.62 .075 238); --ice: oklch(.91 .045 220);
+  --violet: oklch(.72 .145 295); --violet-soft: oklch(.72 .145 295 / .14);
+  --amber: oklch(.83 .13 82);
+  --up: oklch(.82 .15 163); --down: oklch(.76 .13 14); --alarm: oklch(.57 .19 18); --alarm-back: oklch(.23 .06 18);
+  /* three lines in one graph */
+  --s1: oklch(.79 .125 212); --s2: oklch(.72 .145 295); --s3: oklch(.83 .13 82);
+  /* depth */
+  --shade: oklch(0 0 0 / .42); --shade-deep: oklch(0 0 0 / .72); --well: oklch(.09 .015 255); --veil: oklch(.09 .015 255 / .78);
+  --low: 0 1px 0 var(--glint) inset, 0 1px 2px var(--shade), 0 10px 30px -14px var(--shade-deep);
+  --float: 0 1px 0 var(--glint) inset, 0 24px 70px -18px var(--shade-deep);
+  --glow: 0 0 0 1px var(--beam), 0 0 24px -4px oklch(.84 .125 212 / .55);
+  --grid-line: oklch(.7 .06 230 / .045);
+  /* shape */
+  --pad: 20px; --round: 14px; --round-small: 9px; --pill: 99px;
+  /* type */
+  --display: Saira, "Segoe UI", sans-serif; --body: Plain, "Segoe UI", sans-serif; --data: Data, ui-monospace, monospace;
+  /* movement: quick for an answer, calm for a change of place, slow for arriving */
+  --quick: .12s; --calm: .28s; --slow: .7s; --ease: cubic-bezier(.22, .8, .25, 1);
+  --spring: linear(0, .33 8%, .72 17%, .98 27%, 1.06 36%, 1.045 48%, 1.005 63%, .995 76%, 1);
+  --tiny: 4px; --breath: 2s;
+  /* the scene on Home and the poker table: night in every theme */
+  --scene-night: oklch(.125 .017 255); --scene-ink: oklch(.17 .03 250); --scene-plate: oklch(.16 .022 256); --scene-raised: oklch(.26 .03 253); --scene-rail: oklch(.33 .035 250); --scene-shadow: oklch(.2 .027 255); --scene-cloth: oklch(.21 .035 248); --scene-pool: oklch(.36 .07 230); --scene-line: oklch(.6 .065 230); --scene-bright: oklch(.8 .055 226); --scene-moon: oklch(.965 .008 230); --scene-soft: oklch(.87 .025 234); --scene-neon: oklch(.84 .125 212); --scene-win: oklch(.82 .15 163); --scene-winlow: oklch(.42 .085 164); --scene-loss: oklch(.76 .13 14); --scene-mind: oklch(.72 .145 295); --scene-black: oklch(0 0 0); --scene-white: oklch(1 0 0);
+  /* playing cards, chips, our bots, the svan */
+  --face: oklch(.985 .004 230); --face-low: oklch(.915 .012 235); --spades: oklch(.24 .02 255); --hearts: oklch(.53 .2 22); --diamonds: oklch(.5 .15 255); --clubs: oklch(.47 .11 160);
+  --back-1: oklch(.34 .09 258); --back-2: oklch(.2 .05 262);
+  --chip-gold: oklch(.8 .13 85); --chip-violet: oklch(.6 .17 295); --chip-ink: oklch(.35 .02 255); --chip-green: oklch(.62 .12 163); --chip-red: oklch(.58 .19 18); --chip-pale: oklch(.72 .02 240);
+  --bot-1: oklch(.75 .14 35); --bot-2: oklch(.79 .11 235); --bot-3: oklch(.76 .13 310); --bot-4: oklch(.83 .13 165); --bot-5: oklch(.83 .13 82);
+  --beak: oklch(.76 .15 55); --feather: oklch(.97 .008 230);
+}
+:root[data-theme="day"] {
+  color-scheme: light;
+  --night: oklch(.945 .01 235); --bar: oklch(.98 .005 235); --box: oklch(.99 .003 235); --lift: oklch(.955 .01 235); --high: oklch(.915 .018 235);
+  --edge: oklch(.875 .017 238); --rim: oklch(.7 .035 240); --glint: oklch(1 0 0 / .8);
+  --text: oklch(.23 .03 252); --dim: oklch(.46 .032 248); --ink: oklch(.99 .003 235);
+  --beam: oklch(.49 .108 232); --beam-soft: oklch(.49 .108 232 / .13); --beam-far: oklch(.49 .108 232 / .05);
+  --steel: oklch(.55 .075 238); --ice: oklch(.42 .075 235);
+  --violet: oklch(.5 .18 295); --violet-soft: oklch(.5 .18 295 / .1); --amber: oklch(.55 .115 70);
+  --up: oklch(.47 .11 160); --down: oklch(.51 .17 18); --alarm: oklch(.53 .19 20); --alarm-back: oklch(.95 .025 18);
+  --s1: oklch(.52 .11 232); --s2: oklch(.52 .18 295); --s3: oklch(.6 .125 70);
+  --shade: oklch(.35 .04 250 / .14); --shade-deep: oklch(.35 .04 250 / .3); --well: oklch(.905 .014 236); --veil: oklch(.35 .04 250 / .45);
+  --glow: 0 0 0 1px var(--beam), 0 6px 20px -8px oklch(.49 .108 232 / .5);
+  --grid-line: oklch(.45 .06 235 / .05);
+}
+:root[data-theme="contrast"] {
+  --night: oklch(0 0 0); --bar: oklch(0 0 0); --box: oklch(.08 0 0); --lift: oklch(.16 0 0); --high: oklch(.24 0 0);
+  --edge: oklch(.55 0 0); --rim: oklch(.75 0 0); --text: oklch(1 0 0); --dim: oklch(.9 0 0);
+  --beam: oklch(.9 .15 200); --violet: oklch(.84 .11 300); --up: oklch(.88 .19 155); --down: oklch(.82 .12 15); --steel: oklch(.8 .05 235);
+  --grid-line: oklch(0 0 0 / 0);
+}
+:root[data-motion="off"] { --quick: 0s; --calm: 0s; --slow: 0s }
+@media (prefers-reduced-motion: reduce) { :root { --quick: 0s; --calm: 0s; --slow: 0s } }
+@media (max-width: 640px) { :root { --pad: 14px; --round: 12px } }

@@ -3,19 +3,23 @@
 <meta charset="utf-8">
 <title>Svan</title>
 <meta name="viewport" content="viewport-fit=cover, width=device-width, initial-scale=1">
-<meta name="theme-color" content="#2b301f">
+<meta name="theme-color" content="#070a10">
 <meta name="description" content="SvanBot V15 plays poker. Watch it live.">
 <link rel="icon" href="/icon-192.png">
+<link rel="manifest" href="/app.webmanifest">
 <link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="preload" href="/saira.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/page.css">
+<script src="/look.js"></script>
 
 <svg class="gone" aria-hidden="true">
   <symbol id="bird" viewBox="0 0 64 56">
     <path d="M45 34C53 24 38 20 41 11 42 7 46 5 50 7" fill="none" stroke="currentColor" stroke-width="6.5" stroke-linecap="round"/>
     <path fill="currentColor" d="M2 27C7 32 12 30 17 27 26 22 37 24 43 29 47 32 51 34 51 39 51 49 40 54 27 54 13 54 3 43 2 27Z"/>
-    <path fill="none" stroke="#0004" stroke-width="1.6" stroke-linecap="round" d="M12 37C20 42 30 42 38 36M17 44C23 47 30 47 35 44"/>
-    <path fill="#f08a3c" d="M52.500 5.500 62 10.500 52 11.500Z"/>
-    <circle cx="49.500" cy="7" r="1.100" fill="#20241a"/>
+    <path fill="none" stroke="var(--shade)" stroke-width="1.6" stroke-linecap="round" d="M12 37C20 42 30 42 38 36M17 44C23 47 30 47 35 44"/>
+    <path fill="var(--beak)" d="M52.500 5.500 62 10.500 52 11.500Z"/>
+    <circle cx="49.500" cy="7" r="1.100" fill="var(--ink)"/>
   </symbol>
   <symbol id="h" viewBox="0 0 20 20"><path d="M10 18.500 2.700 10.800C-.8 6.900 2 1.800 6 1.800c1.800 0 3.200 1 4 2.600.8-1.600 2.200-2.600 4-2.600 4 0 6.800 5.100 3.300 9Z"/></symbol>
   <symbol id="d" viewBox="0 0 20 20"><path d="M10 .8Q13 5.800 17 10 13 14.200 10 19.200 7 14.200 3 10 7 5.800 10 .8Z"/></symbol>
@@ -45,12 +49,30 @@
 <p id="note" role="alert" hidden></p>
 
 <main id="main" tabindex="-1">
+<div id="wait" role="status"><svg aria-hidden="true"><use href="#bird"/></svg><p id="waitwords">Asking the bots</p></div>
 <article id="home">
-  <section id="hero"><div id="scene" role="img"></div><div id="score"></div></section>
+  <section id="hero" aria-label="The bots now">
+    <div id="scene"><canvas tabindex="0" role="img" aria-label="The Intelligence Core"></canvas></div>
+    <div id="swim" aria-hidden="true"><svg><use href="#bird"/></svg><svg><use href="#bird"/></svg></div>
+    <div id="score"></div>
+    <div id="core"><p id="corewords"></p><div><button type="button" id="hold" aria-pressed="false">Pause</button> <button type="button" popovertarget="coretell">What am I looking at?</button></div></div>
+  </section>
+  <div id="coretell" class="tell" popover>
+    <h2>The Intelligence Core</h2>
+    <ul>
+      <li><i style="--c:var(--ice)"></i><p><b>1,326 points</b><span>One for every pair of cards a player can hold, the strongest at the top. That is what the bot weighs for each opponent. A pair goes dark when one of its cards lies on the table.</span></p></li>
+      <li><i style="--c:var(--violet)"></i><p><b>How bright they are</b><span id="coreshine"></span></p></li>
+      <li><i style="--c:var(--beam)"></i><p><b>The orbits</b><span>One for each bot at a table, with its players in their seats. More chips, more light.</span></p></li>
+      <li><i style="--c:var(--up)"></i><p><b>Sparks and rings</b><span>A spark is an action, just now, at that table. A ring on the water is the end of a hand: green when we won chips, red when we lost some.</span></p></li>
+      <li><i style="--c:var(--feather)"></i><p><b>The svan</b><span>Crosses the water once a season, from its first day to its last.</span></p></li>
+    </ul>
+    <p class="dim">The turning is only for the eye. Turn it yourself with the mouse, a finger or the arrow keys.</p>
+  </div>
   <section class="box alarm" id="trouble" hidden></section>
   <section class="box ready" id="notice" hidden></section>
   <section class="box" id="opsbox" hidden><header><h2>Operator panel</h2><p>How fast each bot answers, and what went wrong, over the last hour</p></header><div id="ops"></div><div id="playing"></div></section>
   <dl class="tiles" id="tiles"></dl>
+  <section class="box" id="pulsebox"><header><h2>Live activity</h2><p>every action at our tables since you opened this page, bright ones are ours</p></header><div id="pulse"></div></section>
   <section class="box" id="moments" hidden><header><h2>Moments</h2><p>from each bot's last 20 hands</p></header><div id="highs"></div></section>
   <div class="halves">
     <div>
@@ -64,7 +86,11 @@
       <section class="box" id="daysbox" hidden><header><h2>Day by day</h2><p>UTC, all bots</p></header><div id="days"></div></section>
     </div>
   </div>
-  <p class="row"><button type="button" id="arrange">Choose what Home shows</button></p>
+  <p class="row"><a class="button" href="#command">Command centre</a><button type="button" id="arrange">Choose what Home shows</button></p>
+  <section id="story" aria-labelledby="storyname" hidden>
+    <header><p class="over">How it decides</p><h2 id="storyname">One decision, from the inside</h2><p id="storysub"></p></header>
+    <ol class="acts"><li><div id="say1"></div><div id="act1"></div></li><li><div id="say2"></div><div id="act2"></div></li><li><div id="say3"></div><div id="act3"></div></li><li><div id="say4"></div><div id="act4"></div></li></ol>
+  </section>
 </article>
 
 <article id="table" hidden>
@@ -84,7 +110,7 @@
   <h1 class="gone">Players</h1>
   <dl class="tiles" id="usual" hidden></dl>
   <section class="box"><header><h2>At our tables now</h2><p id="nowsub"></p></header><div class="people" id="nowlist"></div></section>
-  <section class="box" id="mapbox" hidden><header><h2>Who plays how</h2><p>further right plays more hands, higher raises more; a bigger dot is more hands, blue is at our tables now</p></header><div id="map"></div></section>
+  <section class="box" id="mapbox" hidden><header><h2>Who plays how</h2><p>further right plays more hands, higher raises more; a bigger dot is more hands, violet is at our tables now</p></header><div class="picks" id="mapway" role="group" aria-label="View"><button type="button" data-way="flat" aria-pressed="true">Flat</button><button type="button" data-way="space" aria-pressed="false">In space, with folds</button></div><div id="map"></div><div id="room" hidden><canvas tabindex="0" role="img" aria-label="Opponents in space. The list below holds the same numbers."></canvas><p id="roomsay" role="status"></p><p class="legend"><span><i style="--c:var(--up)"></i>lost chips at our tables</span><span><i style="--c:var(--down)"></i>won some</span><span><i style="--c:var(--text)"></i>white ring: at our tables now</span></p><p class="dim">Right plays more hands, up raises more, back folds to more bets. Drag or use the arrow keys to look around, press a point for the player.</p></div></section>
   <section class="box"><header><h2>Players we have met</h2><p id="metsub"></p></header>
     <div class="tools" id="tools"><input type="search" id="find" aria-label="Find a player" placeholder="Find a player" autocomplete="off"><div class="picks" id="sort" role="group" aria-label="Show"><button data-by="all" aria-pressed="true">Everyone</button><button data-by="sure" aria-pressed="false">30 hands or more</button><button data-by="now" aria-pressed="false">At our tables</button></div></div>
     <div id="met"></div><button id="every" hidden></button></section>
@@ -97,6 +123,7 @@
     <div class="watch"><div id="again"></div><section class="box" id="then" aria-label="What the bot thought"></section></div>
     <div class="reel"><button type="button" data-go="first" aria-label="To the start">&#8676;</button><button type="button" data-go="back">Back</button><button type="button" class="go" data-go="play" id="play">Play</button><button type="button" data-go="next">Next</button><button type="button" data-go="last" aria-label="To the end">&#8677;</button><input type="range" id="reel" min="0" value="0" aria-label="Action"><button type="button" data-go="close">Close</button></div>
     <p class="say" id="stepped"></p>
+    <div id="tree"></div>
   </section>
   <div class="tools"><div class="picks" id="handbots" role="group" aria-label="Bot"></div><div class="picks" id="handkinds" role="group" aria-label="Hands"></div></div>
   <dl class="tiles" id="handtiles" hidden></dl>
@@ -107,6 +134,7 @@
       <label>Bot<select name="bot" id="whose"><option value="">All</option></select></label>
       <label>Place<select name="place"><option value="">Any</option><option value="BTN">Button</option><option value="CO">Cutoff</option><option value="HJ">Hijack</option><option value="UTG">First to act</option><option value="SB">Small blind</option><option value="BB">Big blind</option></select></label>
       <label>Ended by<select name="end"><option value="">Any way</option><option value="show">Showdown</option><option value="won">Everyone folded</option><option value="fold">We folded</option></select></label>
+      <label>Result<select name="went"><option value="">Won or lost</option><option value="won">Won</option><option value="lost">Lost</option></select></label>
       <label>Won or lost at least<input name="least" type="number" min="0" step="100" inputmode="numeric" placeholder="0"></label>
       <label>Our cards<input name="cards" autocomplete="off" maxlength="4" placeholder="AKs, 77"></label>
       <label>Day (UTC)<input name="day" type="date"></label>
@@ -120,6 +148,7 @@
 <article id="stats" hidden>
   <h1 class="gone">Stats</h1>
   <section class="box"><header><h2>Where the chips come from</h2><p id="statsub"></p></header><p class="dim" id="statnote"></p><div class="picks" id="statluck" role="group" aria-label="Luck of all-ins"></div><div class="picks" id="statbots" role="group" aria-label="Bot"></div></section>
+  <section class="box" id="heatbox" hidden><header><h2 id="by-hand">By starting hand</h2><p>suited to the right, two suits to the left, pairs down the middle</p></header><div id="heat"></div><p class="dim" id="heatsub"></p></section>
   <div class="grids" id="grids"></div>
 </article>
 
@@ -143,11 +172,24 @@
     <div class="tools sieve" id="labtools" hidden><label>Show<select id="labkind"><option value="">All</option><option value="kept">Kept</option><option value="dropped">Dropped</option><option value="other">No change needed</option></select></label><label>Find<input type="search" id="labfind" autocomplete="off" placeholder="nets, river, balanced"></label></div>
     <ul class="lines tried" id="tried"></ul></section>
   <div id="labmore" hidden>
+    <section class="box"><header><h2>What our decisions bring</h2><p id="spotsub"></p></header><p class="dim">Chips from the decision to the end of the hand, without the luck of all-ins. Folding would bring 0. A line is marked only when luck can't explain it, with all lines counted together.</p>
+      <div class="tools sieve"><label>Hands<select id="spotdays"><option value="">The season</option><option value="recent">The last days</option></select></label><label>Show<select id="spotkind"><option value="">All</option><option value="leak">Marked</option><option value="raise">Raises</option></select></label></div><div id="spots"></div></section>
     <section class="box"><header><h2>Versions</h2><p>what each changed, and what the bots won with it</p></header><div id="labversions"></div></section>
     <section class="box"><header><h2>Nets in use</h2><p>who plays the others' hands inside the bot's head</p></header><div id="nets"></div></section>
     <section class="box"><header><h2>Gates</h2><p>what must be shown before we call it proven</p></header><ul class="lines" id="gates"></ul></section>
     <p class="dim">This page only shows. Tests are started on the server, never from here: the website runs beside the bots' keys.</p>
   </div>
+</article>
+
+<article id="command" hidden>
+  <h1 class="gone">Command centre</h1>
+  <div class="bridge">
+    <section id="bridgecore" aria-label="The Intelligence Core"></section>
+    <div id="bridgescore"></div>
+    <div id="bridgetables"></div>
+    <section class="box" id="bridgepulse"><header><h2>Live activity</h2></header><div id="pulse2"></div></section>
+  </div>
+  <p class="row"><button type="button" id="wholescreen">Full screen</button><a class="button" href="#home">Leave</a></p>
 </article>
 
 <article id="help" hidden>
@@ -159,7 +201,8 @@
     <li><b>Played safe</b><span>A turn answered without thinking, as after a lost connection: a free check, or a fold.</span></li>
   </ul></section>
   <section class="box"><h2>Keys</h2><ul class="notes plain">
-    <li><b>/</b><span>Search: pages, bots, players, and for the owner the beginning of a hand's number.</span></li>
+    <li><b>/ or Ctrl K</b><span>Search and commands: pages, bots, players, experiments, settings, and for the owner the beginning of a hand's number.</span></li>
+    <li><b>Questions</b><span>For the owner, in the search: "biggest losses on the button", "hands with AKs against bob", "results by position", "slow decisions", "weak spots". Simple rules turn them into the filters of a page, and say which.</span></li>
     <li><b>1 to 5</b><span>On the Table page: another bot.</span></li>
     <li><b>Arrow keys</b><span>On the season graph: from point to point.</span></li>
   </ul></section>
@@ -200,7 +243,7 @@
 </article>
 </main>
 
-<footer><p>SvanBot V15<span id="version"></span>. <a href="#help">Help</a> <a href="#about">About</a></p></footer>
+<footer><p>SvanBot V15<span id="version"></span>. <a href="#help">Help</a> <a href="#about">About</a> <button type="button" id="lookopen">Look and motion</button></p></footer>
 
 <dialog id="seek" aria-label="Search">
   <label>Search<input id="seekfor" type="search" autocomplete="off" placeholder="A page, a bot, a player or a hand's number"></label>
@@ -211,6 +254,20 @@
   <p>Kept in this browser. Troubles always show.</p>
   <ul class="lines" id="choices"></ul>
   <p class="row"><button type="button" class="go" id="chosen">Done</button><button type="button" id="usualhome">As it was</button></p>
+</dialog>
+<dialog id="matrix" aria-labelledby="matrixname">
+  <header><div><h2 id="matrixname"></h2><p class="dim">The bot's estimate at that moment, from what everyone could see. Pairs run down the middle, suited hands to the right.</p></div><button type="button" id="matrixclose">Close</button></header>
+  <div class="tools sieve" id="matrixtools"></div>
+  <div id="matrixgrid"></div>
+  <p class="legend" id="matrixkey"></p>
+  <p class="row"><button type="button" id="matrixcopy">Copy as text</button></p>
+</dialog>
+<dialog id="looks" aria-labelledby="looksname">
+  <h2 id="looksname">Look and motion</h2>
+  <p class="dim">Kept in this browser.</p>
+  <div id="lookways"></div>
+  <p class="dim" id="lookrate"></p>
+  <p class="row"><button type="button" class="go" id="lookdone">Done</button><button type="button" id="lookreset">As it was</button></p>
 </dialog>
 <dialog id="door" aria-labelledby="doorname">
   <form method="post" action="/login">
@@ -225,4 +282,10 @@
   <div id="whobody"></div>
 </dialog>
 <div id="tip" role="status" hidden></div>
+<script src="/light.js"></script>
+<script src="/core.js"></script>
+<script src="/views.js"></script>
+<script src="/space.js"></script>
+<script src="/sound.js"></script>
 <script src="/page.js"></script>
+<script src="/palette.js"></script>
