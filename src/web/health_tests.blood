@@ -19,9 +19,11 @@ test "a broken line, a missing hand and a late copy show" {
         // Four turns of the last day, one of them safe; one hand written, one lost, two broken lines.
         assert out.contains("\"bots\":[[\"me\",4,1,1,1,2,${NOW - 5}]]")
         assert out.contains(r#"["Before the flop",2,10,30,30],["Flop",0,0,0,0],["Turn",0,0,0,0],["River",1,700,700,700]"#)
-        assert out.contains(r#""why":[["no cards",1]]"#) && out.contains(r#""lines":7,"missing":0,"late":true}"#)
+        assert out.contains(r#""why":[["no cards",1]]"#) && out.contains(r#""events":[["#) && out.contains(r#""fit":null"#) && out.contains(r#""lines":7,"missing":0,"late":true}"#)
         assert h.json(NOW, "{\"at\":${NOW - LATE_MS},\"lines\":7,\"missing\":0}", Machine {}).contains(r#""late":false}"#)
         assert h.json(NOW, "", Machine {}).contains(r#""saved":null"#) && h.json(NOW, "{\"at\":", Machine {}).contains(r#""saved":null"#)
+        assert out.contains("[$long_ago,\"me\",\"Me\",\"\",\"no cards\"]") && out.contains("[$long_ago,\"me\",\"Me\",\"\",\"hand not saved\"]")
+        assert h.json(NOW, "", Machine {}, "{\"at\":1}\n").contains(r#""fit":{"at":1},"#) && h.json(NOW, "", Machine {}, "{broken").contains(r#""fit":null"#)
         // Only what is new is read; the lost hand turning up late is no longer missing.
         std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":${NOW - 9},\"id\":\"kept\"}\nnonsense\n{\"t\":${NOW - 8},\"id\":\"lost\"}\n")?
         h.catch_up(dir.path(), NOW)?

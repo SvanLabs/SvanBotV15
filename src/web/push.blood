@@ -53,14 +53,14 @@ pub fn Told.due(t: Told, now: i64) -> bool { now - t.looked >= SLOW_MS }
 
 /// Compares the client's files with what was told, and returns what is new. `more` is the slow
 /// part, when it is due.
-pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<(Known, Version)>) -> Vec<News> {
+pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<(Known, Version, bool)>) -> Vec<News> {
     let out: Vec<News> = []
     let slow = more.is_some()
-    if move more is .Some((known, v)) {
+    if move more is .Some((known, v, paused)) {
         t.looked = now
         t.known = known
         for i in 0..2u64 {
-            let text = rest_json(t.known, i == 1, v)
+            let text = rest_json(t.known, i == 1, v, paused)
             if text != t.rest[i] {
                 out.push(News { topic: TOPICS[i].clone(), kind: "rest", text: "{\"now\":$now,\"rest\":$text}" })
                 t.rest[i] = text
@@ -91,7 +91,7 @@ pub fn pulse(data: str, up: Updates) needs { std.sys.Fs, std.sys.Clock, http.Sse
             continue
         }
         let now = wall_ms()
-        let more: Option<(Known, Version)> = if told.due(now) { .Some((load_known(data), up.look())) } else { .None }
+        let more: Option<(Known, Version, bool)> = if told.due(now) { .Some((load_known(data), up.look(), svan.client.paused(data))) } else { .None }
         for n in told.look(live_files(data), now, move more) {
             http.SseHub.publish(n.topic, http.SseFrame { event: n.kind.clone(), data: n.text.clone() })
         }

@@ -153,6 +153,36 @@ priv fn Session.recollect(mut s: Session) {
     s.table.hand = .Some(h)
 }
 
+/// The table and the running hand as we know them, kept on disk for the case that we are restarted.
+@derive(std.Json)
+struct Running {
+    /// Unix milliseconds.
+    at: i64,
+    id: str,
+    seq: i64,
+    table: Table,
+}
+
+/// The venue holds a seat for two minutes. What is older is of no use.
+const HELD_MS: i64 = 110_000
+
+/// What to keep of the running hand; empty between hands.
+pub fn Session.running(s: Session, now: i64) -> str {
+    if s.table.hand.is_none() || s.seat.table.is_empty() { return "" }
+    std.json.encode(Running { at: now, id: s.seat.table.clone(), seq: s.seat.seq, table: s.table.clone() })
+}
+
+/// Goes on in the hand we were restarted in, as after a lost connection: the venue is asked only for what
+/// we missed, and the hand counts as known only if it accounts for the pot.
+pub fn Session.resume(mut s: Session, text: str, now: i64) {
+    let r = std.json.decode<Running>(text) ?? return
+    if now - r.at > HELD_MS || now < r.at || r.id.is_empty() || r.table.hand.is_none() { return }
+    s.seat.joined(r.id, 0)
+    s.seat.seq = r.seq
+    s.table = r.table.clone()
+    if r.table.hand is .Some(h) { s.hole = h.hole.clone() }
+}
+
 pub fn Session.wake(mut s: Session, now: u64) -> Vec<Out> {
     // No answer to the resync, but the table is alive: go on with what we have.
     if s.catching_up && now >= s.seat.due && !s.held.is_empty() { return s.release(0, now) }
@@ -505,7 +535,8 @@ priv fn Session.resumed_turn(mut s: Session, snapshot: std.json.Value, hand_id: 
 priv fn Session.your_turn(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out> {
     let hand_id = str_of(m, "hand_id")
     let token = str_of(m, "turn_token")
-    if token.is_empty() { return [] }
+    // An answer needs both; the venue takes the turn itself when none comes.
+    if token.is_empty() || hand_id.is_empty() { return [] }
     s.table.your_turn(m)
     s.recollect()
     let key = "$hand_id|$token"

@@ -290,3 +290,36 @@ test "a big venue message arrives, one over 5 MB is refused and not held in memo
         }
     }
 }
+
+test "a paused bot leaves between hands and does not come back until the pause is over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+        provide { http.Client.Reactor(rest) } {
+            let dir = std.r#test.TempDir.with_prefix("svan")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            for d in ["live", "web"] { std.sys.Fs.make_dir_all("${dir.path()}/$d")? }
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let base = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let cfg = Settings { url: "ws://$base/ws", api: "http://127.0.0.1:9/api", data_dir: dir.path().clone(), local: true }
+            std.sys.write_text(pause_file(cfg.data_dir), "paused\n")?
+            let stop = std.sync.Atomic.new(false)
+            let crew = std.sync.Mutex.new<Crew>(Crew { size: 1, pro: true })
+            scope {
+                // It says that it rests, and never dials.
+                let bot = fork { run_bot(0, Bot { name: "me", key: "test-key" }, cfg.clone(), stop, crew) }
+                let said: str = ""
+                for _ in 0..30 {
+                    if said.contains(PAUSED) { break }
+                    pause(1, stop)
+                    said = std.sys.Fs.read_text("${cfg.data_dir}/live/me.json") ?? ""
+                }
+                stop.store(true, std.sync.Ordering.Relaxed)
+                let _ = std.tasks.Task.join_ok(move bot)
+                assert said.contains(PAUSED)
+            }
+            let _ = std.sync.Mutex.into_inner(move crew)
+            assert !std.sys.Fs.exists("${cfg.data_dir}/wire-me.log")?
+        }
+    }
+}

@@ -6,6 +6,8 @@ namespace svan.web
 const DAY_MS: i64 = 86_400_000
 /// A hand is over and written this long after a decision in it.
 const HAND_MS: i64 = 600_000
+/// The page lists this many of the latest troubles.
+const EVENTS: u64 = 30
 /// The copy is made every night; two hours late is late.
 const LATE_MS: i64 = 26 * 3_600_000
 
@@ -123,8 +125,9 @@ fn saved_of(text: str) -> Option<(i64, i64, i64)> {
 priv fn quote(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
 
 /// `{"at":..,"streets":[[name,turns,usual ms,slow ms,slowest ms],..],"bots":[[bot,turns,safe,hands,missing,broken,last],..],
-/// "why":[[reason,turns],..],"logs":bytes,"saved":{..} or null,"started":..,"used":..,"free":..,"total":..}`
-pub fn Health.json(h: Health, now: i64, saved: str, m: Machine) -> str {
+/// "why":[[reason,turns],..],
+/// "events":[[when,bot,log,hand,what],..] newest first,"fit":{..} or null,"logs":bytes,"saved":{..} or null,"started":..,"used":..,"free":..,"total":..}`
+pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -> str {
     let names: [str; 4] = ["Before the flop", "Flop", "Turn", "River"]
     let streets: Vec<str> = []
     for i in 0u64..4 {
@@ -134,6 +137,7 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine) -> str {
         streets.push("[${quote(names[i])},${ms.len()},${pct_of(ms, 50) ?? 0},${pct_of(ms, 95) ?? 0},${pct_of(ms, 100) ?? 0}]")
     }
     let bots: Vec<str> = []
+    let events: Vec<(i64, str)> = []
     for (file, broken) in h.broken.entries() {
         if !file.starts_with("decisions-") { continue }
         let raw = file["decisions-".len()..file.len()].clone()
@@ -147,8 +151,18 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine) -> str {
             if t.bot != bot { continue }
             turns += 1
             last = std.num.max(last, t.at)
-            if t.ms < 0 { safe += 1 }
-            if !t.hand.is_empty() && t.at >= since && t.at < now - HAND_MS && !h.done.contains("$bot ${t.hand}") { lost.insert(t.hand.clone(), true) }
+            let name = h.names.lookup(bot) ?? bot
+            let log: str = raw[0..raw.len() - ".jsonl".len()].clone()
+            if t.ms < 0 {
+                safe += 1
+                // Only a hand that was saved can be shown.
+                let saved: str = if h.done.contains("$bot ${t.hand}") { t.hand.clone() } else { "" }
+                events.push((t.at, "[${t.at},${quote(name)},${quote(log)},${quote(saved)},${quote(t.why)}]"))
+            }
+            if !t.hand.is_empty() && t.at >= since && t.at < now - HAND_MS && !h.done.contains("$bot ${t.hand}") {
+                if !lost.contains(t.hand) { events.push((t.at, "[${t.at},${quote(name)},${quote(log)},\"\",\"hand not saved\"]")) }
+                lost.insert(t.hand.clone(), true)
+            }
         }
         let hands: u64 = 0
         for (id, at) in h.done.entries() { if at > now - DAY_MS && id.starts_with("$bot ") { hands += 1 } }
@@ -156,6 +170,11 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine) -> str {
         bots.push("[${quote(h.names.lookup(bot) ?? bot)},$turns,$safe,$hands,${lost.len()},$bad,$last]")
     }
     bots.sort()
+    events.sort_by { a, b => b.0.cmp(a.0) }
+    let told: Vec<str> = []
+    for e in events { if told.len() < EVENTS { told.push(e.1.clone()) } }
+    let whole = try std.json.Value.parse(fit)
+    let fits: str = if whole is .Ok(_) { fit.trim().clone() } else { "null" }
     let reasons = Map.new<str, u64>()
     for t in h.turns { if t.ms < 0 { reasons.insert(t.why.clone(), (reasons.lookup(t.why) ?? 0) + 1) } }
     let why: Vec<str> = []
@@ -165,7 +184,7 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine) -> str {
         .Some((at, lines, missing)) => "{\"at\":$at,\"lines\":$lines,\"missing\":$missing,\"late\":${now - at > LATE_MS}}",
         .None => "null",
     }
-    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
+    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"events\":[${std.text.join(told, ",")}],\"fit\":$fits,\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
 }
 
 /// A whole file whose length the system doesn't tell, as those in `/proc`. Empty where there is none.

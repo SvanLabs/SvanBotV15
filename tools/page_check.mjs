@@ -59,9 +59,9 @@ vm.runInContext(`
   for (const b of state.bots) { watched = b.bot; for (const name of PAGES) DRAW[name](); }
   past = { more: true, hands: [{ bot: "a" + evil.text, log: evil.text, id: evil.text, at: 5, net: 50, hole: "AhKs", board: "Td2s6d", pot: 90, end: evil.text, place: evil.text, v: evil.text }] };
   drawPast();
-  counted = Date.now(); stats = { unknown: 1, bad: 1, undated: 1, rows: [["all", "all", 9, 5, 5, 9], ...GROUPS.map(g => [g[0], evil.text, 400, 5, 5, 9])] };
-  drawStats();
-  examined = Date.now(); health = { at: 1, streets: [[evil.text, 5, 5, 5, 5]], bots: [[evil.text, 5, 5, 5, 5, 5, 5]], why: [[evil.text, 5]], logs: 5, saved: { at: 1, lines: 5, missing: 5, late: true }, started: 5, used: 5, free: 5, total: 5 };
+  counted = Date.now(); stats = { unknown: 1, bad: 1, undated: 1, rows: [["all", "all", 9, 5, 5, 9, 9, 5, 5, 9], ["version", evil.text, 9, 5, 5, 9, 9, 5, 5, 9], ...GROUPS.map(g => [g[0], evil.text, 400, 5, 5, 9, 9, 5, 5, 9])] };
+  drawStats(); lucky = false; drawStats();
+  examined = Date.now(); health = { at: 1, streets: [[evil.text, 5, 5, 5, 5]], bots: [[evil.text, 5, 5, 5, 5, 5, 5]], why: [[evil.text, 5]], events: [[5, evil.text, evil.text, evil.text, evil.text]], fit: { at: 5, hands: 5, habits: [[evil.text, 5, 5, 5, 5, 5]] }, logs: 5, saved: { at: 1, lines: 5, missing: 5, late: true }, started: 5, used: 5, free: 5, total: 5 };
   drawHealth();
   const line = { deal: { btn: 1, seats: [[0, "a" + evil.text, 980, 20], [1, evil.text, 990, 10]] }, bb: 20, b: "Td2s6d", a: [[1, "c", 10], [0, "x", 0], [1, "r", 40], [0, "f", 0]], cuts: [2], sd: { 1: evil.text }, won: [1], t: 5, id: evil.text, v: evil.text, h: "AhKs" };
   once = { hand: line, bot: "a" + evil.text, net: 5, at: 0, thinks: [{ hole: "AhKs", think: state.bots[0].think }, { hole: "AhKs", think: state.bots[0].think }] };

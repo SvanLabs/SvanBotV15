@@ -27,7 +27,11 @@ test "hands are found newest first, page by page, each once" {
         assert !hands_json(dir.path(), Wanted.from("bot=ME"), ours).contains("\"us\"")
         assert hands_json(dir.path(), Wanted.from("least=61"), ours) == r#"{"hands":[],"more":false}"#
         assert hands_json(dir.path(), Wanted.from("least=60&player=bo&end=won&place=SB"), ours).contains("b70")
-        for none in ["player=nobody", "end=show", "place=BTN", "before=5"] { assert hands_json(dir.path(), Wanted.from(none), ours) == r#"{"hands":[],"more":false}"# }
+        // The biggest first, newest among equals no matter; one page.
+        let most = hands_json(dir.path(), Wanted.from("order=most"), ours)
+        assert most.starts_with(r#"{"hands":[{"bot":""#) && most.ends_with(r#""more":false}"#)
+        assert hands_json(dir.path(), Wanted.from("v=AB&day=1970-01-01&least=60"), ours).contains("b70")
+        for none in ["v=b", "day=2026-12-28", "cards=AK", "player=nobody", "end=show", "place=BTN", "before=5"] { assert hands_json(dir.path(), Wanted.from(none), ours) == r#"{"hands":[],"more":false}"# }
     }
 }
 
@@ -53,4 +57,10 @@ test "our place at the table" {
     for i in 0u8..6 { players.push(svan.api.Player { seat: i, name: "p$i", stack: 2000, post: if i == 0 { 10 } else if i == 1 { 20 } else { 0 } }) }
     let h = svan.api.Record { button: 5, big_blind: 20, players, board: [], acts: [], shown: [], winners: [] }
     for i in 0u64..6 { assert place_of(h, i) == names[i] }
+}
+
+test "our cards are found by rank, by suit and in either order" {
+    for want in ["AK", "ka", "AKs", "AhKh", "khah"] { assert holds("AhKh", want) }
+    for want in ["AQ", "AKo", "AhKs", "A", "", "AKsx"] { assert !holds("AhKh", want) }
+    assert holds("7c7d", "77") && holds("7c7d", "77o") && !holds("7c7d", "77s") && !holds("", "77")
 }

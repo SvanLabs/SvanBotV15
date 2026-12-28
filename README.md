@@ -98,7 +98,7 @@ bet again or fold, were on average 0.8 percentage points from what the simulator
 ### Known limits
 
 - Simulator results don't predict results against real players. Players it has never met are harder to foresee.
-- Against balanced, solid players a win is not proven: -34 ± 43 bb/100 in the simulator.
+- Against balanced, solid players a win is not proven: -4 ± 33 bb/100 over 34,560 hands in the simulator.
 - It expects too few folds when it bets a very deep stack after the flop, so it is a little too optimistic there.
 - It limps nearly every hand on the button, aces included. Real opponents may learn to punish that.
 

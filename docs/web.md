@@ -58,6 +58,9 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
   the log's actions; what the bot thought comes from its decision log.
 - **Stats** (owner only): big blinds won per 100 hands with a 95% interval, from the hand logs. Hands without a time may be last season's
   and are left out; so the count is below the venue's. Held against the venue over the same 14 hours, every bot's result was within 1.4%.
+- **Pause** (owner only, on Home): leaves `<data>/web/paused`. Each bot finishes its hand, leaves the table and rests until the file is
+  gone, also through restarts and updates. Not possible while a new version is on trial.
+- **Hands** (owner only): by bot, place, ending, size, our cards, day, version and player, newest or biggest first; `#hands/LOG/ID` opens one.
 - **Health** (owner only): the last 24 hours from the bots' own records, worst first. A hand counts as missing when a bot decided
   something in it and it is not in the hand log ten minutes later. The nightly copy leaves a note in `SVAN_SAVED`; it is late after 26 hours.
 - **An hour**: the change in the standings over the last day at most, once there is an hour of them. Before that, the
