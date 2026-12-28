@@ -81,7 +81,7 @@ class Table:
     def offer(s):
         h, i = s.hand, s.me; owed = h.owed(i); most = h.bet[i] + h.stack[i]
         out = [dict(action='fold'), dict(action='call', amount=owed) if owed else dict(action='check')]
-        if h.may_raise(i, False): out += [dict(action='raise', min=min(h.level + h.step, most), max=most), dict(action='all_in', amount=most)]
+        if h.may_raise(i): out += [dict(action='raise', min=min(h.level + h.step, most), max=most), dict(action='all_in', amount=most)]
         return out
     def resync(s, since):
         if not s.hand: return dict(type='resync_response', table_id=s.id, to_table_seq=s.seq, replayed_events=[], snapshot=dict(street='idle', waiting_reason='between_hands_delay', seats=[]))
@@ -171,7 +171,7 @@ class Table:
         await asyncio.sleep(.1)
     def done(s, i, what, to):
         h = s.hand; was, bet, level = h.stack[i], h.bet[i], h.level; owed = h.owed(i)
-        if what == 'all_in': what, to = ('raise', bet + was) if h.may_raise(i, False) else ('call', 0)
+        if what == 'all_in': what, to = ('raise', bet + was) if h.may_raise(i) else ('call', 0)
         if what == 'raise': h.act(i, 'r', to)
         elif what == 'fold': h.act(i, 'f', 0)
         else: h.act(i, 'c', 0)
@@ -182,7 +182,7 @@ class Table:
     async def other(s, i):
         h, x = s.hand, s.rng.random()
         if x < .3 and h.owed(i): return s.done(i, 'fold', 0)
-        if x > .75 and h.may_raise(i, False):
+        if x > .75 and h.may_raise(i):
             most = h.bet[i] + h.stack[i]; low = min(h.level + h.step, most)
             return s.done(i, 'raise', most if x > .97 else min(most, low + s.rng.randrange(1 + sum(h.total))))
         s.done(i, 'call', 0)

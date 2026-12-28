@@ -1,0 +1,219 @@
+/// How the bots and their data are doing, over the last day: how long they think, turns they played without
+/// thinking, hands that are missing from the logs, broken lines, the nightly copy and memory. The keeper
+/// reads what is new every two minutes into `<data>/web/health.json`. For the owner; it changes nothing.
+namespace svan.web
+
+const DAY_MS: i64 = 86_400_000
+/// A hand is over and written this long after a decision in it.
+const HAND_MS: i64 = 600_000
+/// The copy is made every night; two hours late is late.
+const LATE_MS: i64 = 26 * 3_600_000
+
+/// One of our turns. `ms` is -1 when it was played safe, `why` says the reason.
+struct Turn {
+    bot: str,
+    at: i64,
+    ms: i64 = -1,
+    street: u64 = 0,
+    hand: str = "",
+    why: str = "",
+}
+
+pub struct Health {
+    /// How far each log was read, in bytes, and the broken lines in it.
+    seen: Map<str, u64> = Map.new<str, u64>(),
+    broken: Map<str, u64> = Map.new<str, u64>(),
+    turns: Vec<Turn> = [],
+    /// When each hand in the hand logs ended, by "bot id".
+    done: Map<str, i64> = Map.new<str, i64>(),
+    /// From when on a bot's hands can be found by their id. Only for bots with older hands, saved without one.
+    since: Map<str, i64> = Map.new<str, i64>(),
+    /// The bots' names at the venue by the names of their files.
+    names: Map<str, str> = Map.new<str, str>(),
+    /// All logs together, in bytes.
+    size: u64 = 0,
+}
+
+/// What the running bots' program and the computer say. All 0 where there is no `/proc`.
+@derive(Copy)
+pub struct Machine {
+    started: i64 = 0,
+    used: u64 = 0,
+    free: u64 = 0,
+    total: u64 = 0,
+}
+
+/// One line of a decision log or a hand log. False when it is broken.
+fn Health.take(mut h: Health, bot: str, decision: bool, line: str) -> bool {
+    let .Ok(_) = try std.json.Value.parse(line) else { return false }
+    let c = std.json.Cursor.new(line)
+    if decision {
+        let why = c.str_or("safe", "") ?? ""
+        let ms: i64 = if why.is_empty() { c.i64_or("ms", 0) ?? 0 } else { -1 }
+        let street = std.num.clamp(c.i64_or("street", 0) ?? 0, 0, 3).to_u64()
+        h.turns.push(Turn { bot: bot.clone(), at: c.i64_or("at", 0) ?? 0, ms, street, hand: c.str_or("hand", "") ?? "", why })
+    } else {
+        let id = c.str_or("id", "") ?? ""
+        let at = c.i64_or("t", 0) ?? 0
+        if id.is_empty() { h.since.insert(bot.clone(), std.i64.MAX) } else {
+            if h.since.lookup(bot) == .Some(std.i64.MAX) { h.since.insert(bot.clone(), at) }
+            h.done.insert("$bot $id", at)
+        }
+    }
+    true
+}
+
+/// Reads what is new in all logs and forgets what is older than a day.
+pub fn Health.catch_up(mut h: Health, data: str, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    h.size = 0
+    h.names = names_by_file(data)
+    for e in std.sys.Fs.list(data)? {
+        let decision = e.name.starts_with("decisions-")
+        if !(decision || e.name.starts_with("hands-")) || !e.name.ends_with(".jsonl") { continue }
+        let start: u64 = if decision { "decisions-".len() } else { "hands-".len() }
+        let bot = std.text.lower(e.name[start..e.name.len() - ".jsonl".len()].clone())
+        let fd: std.os.Fd = std.sys.Fs.open("$data/${e.name}", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        h.size += size
+        let at = h.seen.lookup(e.name) ?? 0
+        let broken = h.broken.lookup(e.name) ?? 0
+        // The client began a new file.
+        if size < at { at = 0; broken = 0 }
+        loop {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Fs.read_at(fd, at, CHUNK, mut buf)? == 0 { break }
+            let from: u64 = 0
+            let b = buf.view_of()
+            for i in 0u64..b.len {
+                if b[i] != 10 { continue }
+                let line = std.text.from_utf8_slice(b[from..i]) ?? "not text"
+                if !line.is_empty() && !h.take(bot, decision, line) { broken += 1 }
+                from = i + 1
+            }
+            if from == 0 { break }
+            at += from
+            h.forget(now)
+        }
+        h.seen.insert(e.name.clone(), at)
+        h.broken.insert(e.name.clone(), broken)
+    }
+    h.forget(now)
+}
+
+priv fn Health.forget(mut h: Health, now: i64) {
+    let turns: Vec<Turn> = []
+    for t in h.turns { if t.at > now - DAY_MS { turns.push(t.clone()) } }
+    h.turns = turns
+    let done = Map.new<str, i64>()
+    // A little longer than the turns, so the oldest turn still finds its hand.
+    for (id, at) in h.done.entries() { if at > now - DAY_MS - HAND_MS { done.insert(id.clone(), at) } }
+    h.done = done
+}
+
+/// The nightly copy's own note, `{"at":..,"lines":..,"missing":..}`, as (when, lines, lines missing in it).
+fn saved_of(text: str) -> Option<(i64, i64, i64)> {
+    let .Ok(_) = try std.json.Value.parse(text) else { return .None }
+    let c = std.json.Cursor.new(text)
+    let at = c.i64_or("at", 0) ?? 0
+    if at <= 0 { return .None }
+    .Some((at, c.i64_or("lines", 0) ?? 0, c.i64_or("missing", 0) ?? 0))
+}
+
+priv fn quote(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+/// `{"at":..,"streets":[[name,turns,usual ms,slow ms,slowest ms],..],"bots":[[bot,turns,safe,hands,missing,broken,last],..],
+/// "why":[[reason,turns],..],"logs":bytes,"saved":{..} or null,"started":..,"used":..,"free":..,"total":..}`
+pub fn Health.json(h: Health, now: i64, saved: str, m: Machine) -> str {
+    let names: [str; 4] = ["Before the flop", "Flop", "Turn", "River"]
+    let streets: Vec<str> = []
+    for i in 0u64..4 {
+        let ms: Vec<i64> = []
+        for t in h.turns { if t.street == i && t.ms >= 0 { ms.push(t.ms) } }
+        ms.sort()
+        streets.push("[${quote(names[i])},${ms.len()},${pct_of(ms, 50) ?? 0},${pct_of(ms, 95) ?? 0},${pct_of(ms, 100) ?? 0}]")
+    }
+    let bots: Vec<str> = []
+    for (file, broken) in h.broken.entries() {
+        if !file.starts_with("decisions-") { continue }
+        let raw = file["decisions-".len()..file.len()].clone()
+        let bot = std.text.lower(raw[0..raw.len() - ".jsonl".len()].clone())
+        let turns: u64 = 0
+        let safe: u64 = 0
+        let last: i64 = 0
+        let lost = Map.new<str, bool>()
+        let since = h.since.lookup(bot) ?? 0
+        for t in h.turns {
+            if t.bot != bot { continue }
+            turns += 1
+            last = std.num.max(last, t.at)
+            if t.ms < 0 { safe += 1 }
+            if !t.hand.is_empty() && t.at >= since && t.at < now - HAND_MS && !h.done.contains("$bot ${t.hand}") { lost.insert(t.hand.clone(), true) }
+        }
+        let hands: u64 = 0
+        for (id, at) in h.done.entries() { if at > now - DAY_MS && id.starts_with("$bot ") { hands += 1 } }
+        let bad = broken + (h.broken.lookup("hands-$raw") ?? 0)
+        bots.push("[${quote(h.names.lookup(bot) ?? bot)},$turns,$safe,$hands,${lost.len()},$bad,$last]")
+    }
+    bots.sort()
+    let reasons = Map.new<str, u64>()
+    for t in h.turns { if t.ms < 0 { reasons.insert(t.why.clone(), (reasons.lookup(t.why) ?? 0) + 1) } }
+    let why: Vec<str> = []
+    for (reason, times) in reasons.entries() { why.push("[${quote(reason)},$times]") }
+    why.sort()
+    let copy = match saved_of(saved) {
+        .Some((at, lines, missing)) => "{\"at\":$at,\"lines\":$lines,\"missing\":$missing,\"late\":${now - at > LATE_MS}}",
+        .None => "null",
+    }
+    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
+}
+
+/// A whole file whose length the system doesn't tell, as those in `/proc`. Empty where there is none.
+priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Fs.read_some(fd, mut buf) ?? 0) > 0 {}
+    std.text.from_utf8_slice(buf.view_of()) ?? ""
+}
+
+/// The number after `name` at the start of a line.
+fn number_after(text: str, name: str) -> u64 {
+    for line in text.lines() {
+        if !line.starts_with(name) { continue }
+        let rest: str = line[name.len()..line.len()].clone()
+        for word in rest.replace("\t", " ").split(" ") {
+            if !word.trim().is_empty() { return std.num.parse_u64(word.trim()) ?? 0 }
+        }
+    }
+    0
+}
+
+/// When a process started, from its `stat` line: the 22nd field, in hundredths of a second after `boot`.
+/// The program's name may hold spaces, so counting begins after its bracket.
+fn start_of(stat: str, boot: u64) -> i64 {
+    let cut = stat.rfind(") ") ?? return 0
+    let i: u64 = 3
+    let rest: str = stat[cut + 2..stat.len()].clone()
+    for word in rest.split(" ") {
+        if i == 22 { return ((std.num.parse_u64(word) ?? 0) * 10 + boot * 1000).to_i64() }
+        i += 1
+    }
+    0
+}
+
+/// Memory, and the bots' program of this same user: others may run a copy for a test.
+pub fn look_at_machine() -> Machine needs { std.sys.Fs } {
+    let mem = proc_text("/proc/meminfo")
+    let m = Machine { free: number_after(mem, "MemAvailable:") * 1024, total: number_after(mem, "MemTotal:") * 1024 }
+    let me = number_after(proc_text("/proc/self/status"), "Uid:")
+    let entries = std.sys.Fs.list("/proc") ?? return m
+    for e in entries {
+        if (std.num.parse_u64(e.name) ?? 0) == 0 || proc_text("/proc/${e.name}/comm").trim() != "svan" { continue }
+        let status = proc_text("/proc/${e.name}/status")
+        if number_after(status, "Uid:") != me { continue }
+        m.started = start_of(proc_text("/proc/${e.name}/stat"), number_after(proc_text("/proc/stat"), "btime "))
+        m.used = number_after(status, "VmRSS:") * 1024
+    }
+    m
+}

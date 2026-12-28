@@ -98,11 +98,10 @@ class Hand:
             i = (s.last + k) % s.n
             if i in s.rich() and (s.owed(i) or (i not in s.faced and len(s.rich()) > 1)): return i
         return None
-    def may_raise(s, i, strict):
-        """Not after a raise that was no full one. By the rule book several short ones add up."""
+    def may_raise(s, i):
+        """Not after a raise that was no full one, until several short ones add up to one."""
         if s.bet[i] + s.stack[i] <= s.level or len(s.rich()) < 2: return False
-        if i not in s.faced: return True
-        return s.level - s.faced[i] >= s.step if strict else False
+        return i not in s.faced or s.level - s.faced[i] >= s.step
     def act(s, i, what, to):
         s.last = i
         if what == 'f': s.folded.add(i); return
@@ -115,7 +114,7 @@ class Hand:
 
 def check_hands(program, seed, hands):
     out = subprocess.run([program, 'play', str(seed), str(hands)], capture_output=True, text=True, check=True).stdout
-    bad, known, turns, split, side, done, h = [], 0, 0, 0, 0, 0, None
+    bad, again, turns, split, side, done, h = [], 0, 0, 0, 0, 0, None
     for line in out.splitlines():
         w = line.split()
         def wrong(what): bad.append(f'seed {seed}, hand {start}: {what} at {line}')
@@ -129,8 +128,8 @@ def check_hands(program, seed, hands):
             turns += 1; i, call, can, low, high, pot = map(int, w[1:7])
             if h.turn() != i: wrong(f'the turn is {h.turn()}\'s'); dead = True; continue
             if h.owed(i) != call: wrong(f'a call costs {h.owed(i)}')
-            if h.may_raise(i, False) != bool(can): wrong(f'raising allowed: {h.may_raise(i, False)}')
-            elif h.may_raise(i, True) != bool(can): known += 1
+            if h.may_raise(i) != bool(can): wrong(f'raising allowed: {h.may_raise(i)}')
+            elif can and i in h.faced: again += 1
             most = h.bet[i] + h.stack[i]
             if can and (low, high) != (min(h.level + h.step, most), most): wrong(f'raises go from {min(h.level + h.step, most)} to {most}')
             if sum(h.total) != pot: wrong(f'the pot is {sum(h.total)}')
@@ -147,7 +146,7 @@ def check_hands(program, seed, hands):
             if paid != right: wrong(f'the payout is {right}')
             if left != h.stack: wrong(f'the stacks are {h.stack}')
     if done != hands: bad.append(f'seed {seed}: {done} hands came to an end, not {hands}')
-    return bad, known, turns, split, side
+    return bad, again, turns, split, side
 
 def main():
     program = os.path.abspath(sys.argv[1]); hands = int(sys.argv[2]) if len(sys.argv) > 2 else 200000
@@ -157,7 +156,7 @@ def main():
         got = [p.result() for p in parts]
     wrong = [b for g in got for b in g[0]]
     print(f'hands: {hands // 40 * 40} with {sum(g[2] for g in got)} turns, {sum(g[3] for g in got)} with several paid, {sum(g[4] for g in got)} with side pots: {len(wrong)} wrong')
-    print(f'known: {sum(g[1] for g in got)} turns where short all-ins add up to a full raise and the rule book lets a player raise again; we do not')
+    print(f'{sum(g[1] for g in got)} turns where short all-ins add up to a full raise and a player may raise again')
     for b in (bad + wrong)[:12]: print('  ' + b)
     sys.exit(bool(bad + wrong))
 

@@ -24,7 +24,11 @@ behind a private network, not on the open internet.
 | File | Does |
 |---|---|
 | `src/web/view.blood` | What may be shown, to guests and to the owner |
-| `src/web/reads.blood` | How others play, counted from `<data>/hands-*.jsonl` |
+| `src/web/reads.blood` | Plays every logged hand (`<data>/hands-*.jsonl`) over and counts what each player did |
+| `src/web/profile.blood` | All we know about one player, and `/api/player?name=...` for the owner, from `<data>/web/players.json` |
+| `src/web/past.blood` | All hands for the owner: `/api/hands` (by bot, place, end, size, player; 50 at a time) and `/api/hand` (one hand with every thought) |
+| `src/web/stats.blood` | Stats for the owner, `/api/stats`: every hand of the season once, by bot, place, street, stack, players, day and version |
+| `src/web/health.blood` | Health for the owner, `/api/health`: thinking times, turns played safe, missing hands, broken lines, the nightly copy and memory, over the last day |
 | `src/web/keeper.blood` | Every two minutes: public standings, the season so far, reads, into `<data>/web/known.json` |
 | `src/web/site.blood`, `main.blood` | Routes, sign-in, start-up |
 | `src/web/push.blood` | Tells every open page what changed, about 30 ms after a bot wrote it |
@@ -50,6 +54,12 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
   Until a bot stands there, the client's own `hands` and `net` are shown.
 - **Latest hands**, the moments and the result at the table: the client's own. After a restart it goes on from its last
   `live/<bot>.json`, so an update loses nothing. Only a missing or damaged file starts them at nothing.
+- **All hands this season** (Hands, owner only): from the hand logs. Older hands without a time are left out. The replay rebuilds the table from
+  the log's actions; what the bot thought comes from its decision log.
+- **Stats** (owner only): big blinds won per 100 hands with a 95% interval, from the hand logs. Hands without a time may be last season's
+  and are left out; so the count is below the venue's. Held against the venue over the same 14 hours, every bot's result was within 1.4%.
+- **Health** (owner only): the last 24 hours from the bots' own records, worst first. A hand counts as missing when a bot decided
+  something in it and it is not in the hand log ten minutes later. The nightly copy leaves a note in `SVAN_SAVED`; it is late after 26 hours.
 - **An hour**: the change in the standings over the last day at most, once there is an hour of them. Before that, the
   time between the bot's latest hands.
 - The curve and the graph come from `race` in `known.json`: a point every half hour, started over each season.
@@ -62,6 +72,13 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
 
 The home page is about the bot that is on. One whose `trouble` starts with "Resting:" is shown as resting; any
 other `trouble` is why the venue does not let it play and gets a red box.
+
+- **One player** (click a name): counted from our own hand logs, so only hands at our tables. "Chips won at our
+  tables" is against everyone there, not only us. The log says who won but not how much: a hand with side pots
+  whose winners put in different amounts has no price and is left out (about 2 in 100). "Usual" is everyone we met,
+  added up, without our own bots. "What stands out" lists only habits more than 2.5 standard errors from usual.
+  The lines over time leave out hands from before the log had a time.
+- **Best and worst at our tables** (Home): the same number, for players seen in at least 30 hands with a price.
 
 ## Look at it without live bots
 

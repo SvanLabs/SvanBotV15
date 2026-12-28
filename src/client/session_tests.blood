@@ -89,6 +89,11 @@ test "a hand is recorded for the opponent model and the log" {
     // The engine reads the log back exactly.
     let logged = std.bytes.of_str(history_line(record, Source { id: "h\"1", at: 1798388400000, version: "ab12cd3" }))
     assert svan.engine.read_hand(logged.view_of())? == record
+    // With our cards and result, as the client writes it, it reads the same.
+    assert s.hole_text() == "AhKd" && s.last_net == .Some(80)
+    let full = history_line(record, Source { id: "h1", at: 5, version: "ab", hole: s.hole_text(), net: s.last_net })
+    assert full.ends_with(r#""t":5,"id":"h1","v":"ab","h":"AhKd","net":80}"#)
+    assert svan.engine.read_hand(std.bytes.of_str(full).view_of())? == record
     s.stamp(1_700_000_000_000)
     let view = s.view("me", 5, true)
     let parsed = std.json.Value.parse(view)?

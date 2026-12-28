@@ -109,6 +109,16 @@ priv fn order(req: http.Request, owner: bool, up: Updates) -> http.Response need
     answer(202, "text/plain; charset=utf-8", "On its way.\n")
 }
 
+/// How one player plays: `/api/player?name=...`, for the owner.
+priv fn player(req: http.Request, owner: bool, data: str) -> http.Response needs { std.sys.Fs } {
+    if !owner { return answer(403, "text/plain; charset=utf-8", "How others play is for the owner.\n") }
+    let query = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
+    match dossier(data, http.Form.get_cloned(query, "name") ?? "") {
+        .Some(text) => answer(200, "application/json", text),
+        .None => answer(404, "text/plain; charset=utf-8", "We have not met this player.\n"),
+    }
+}
+
 pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs { std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
@@ -118,6 +128,11 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
         b.add(.Post, "/login", LOGIN)?
         b.add(.Post, "/update", 5)?
         b.add(.Post, "/logout", 6)?
+        b.add(.Get, "/api/player", 7)?
+        b.add(.Get, "/api/hands", 8)?
+        b.add(.Get, "/api/hand", 9)?
+        b.add(.Get, "/api/stats", 10)?
+        b.add(.Get, "/api/health", 11)?
         for i in 0u64..files.pictures.len() { b.add(.Get, files.pictures[i].path, FIRST_PICTURE + i.to_u32())? }
     }
 
@@ -132,6 +147,7 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
         }
         let now = wall_ms()
         let until = signed_until(req, key, now)
+        let query: str = std.text.from_utf8_slice(req.query()) ?? ""
         match route {
             0 => answer(200, "text/html; charset=utf-8", files.html),
             1 => answer(200, "text/css; charset=utf-8", files.css),
@@ -139,6 +155,17 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
             3 => answer(200, "application/json", state_json(live_files(data), load_known(data), now, until > 0, up.look(), until, until == 0 && !cookie_of(req).is_empty())),
             5 => order(req, until > 0, up),
             6 => answer(204, "text/plain; charset=utf-8", "").with_header("Set-Cookie", cookie("", 0)),
+            7 => player(req, until > 0, data),
+            // They hold our cards and thoughts.
+            8 | 9 | 10 | 11 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),
+            8 => answer(200, "application/json", hands_json(data, Wanted.from(query), names_of(live_files(data)))),
+            9 => {
+                let q = http.Form.parse(query)
+                if hand_json(data, http.Form.get_cloned(q, "bot") ?? "", http.Form.get_cloned(q, "id") ?? "") is .Some(found) { answer(200, "application/json", found) }
+                else { answer(404, "text/plain; charset=utf-8", "This hand is not in the logs.\n") }
+            },
+            10 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/stats.json") ?? "{\"at\":0,\"unknown\":0,\"bad\":0,\"undated\":0,\"rows\":[]}"),
+            11 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/health.json") ?? "null"),
             _ => sign_in(req, key, now),
         }
     }

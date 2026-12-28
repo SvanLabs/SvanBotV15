@@ -70,6 +70,8 @@ pub struct Session {
     pub here_net: i64 = 0,
     /// Why we are not at a table, in the venue's words. Empty when all is well.
     pub trouble: str = "",
+    /// What the last finished hand brought us, if the venue said how the stacks ended.
+    pub last_net: Option<i64> = .None,
     /// The last hand's outcome, for the website. Empty while a hand runs.
     result: str = "",
     /// How the engine saw its last decision of this hand, as JSON. Empty: nothing to show.
@@ -356,7 +358,8 @@ priv fn Session.table_event(mut s: Session, kind: str, m: std.json.Value) {
 priv fn Session.hand_result(mut s: Session, m: std.json.Value) -> Vec<Out> {
     s.turn = .None
     let .Some(record) = s.table.hand_result(m) else { return [] }
-    let net = s.won(m, record)
+    s.last_net = s.won(m, record)
+    let net = s.last_net ?? 0
     s.hands += 1
     s.net += net
     s.here_hands += 1
@@ -367,14 +370,13 @@ priv fn Session.hand_result(mut s: Session, m: std.json.Value) -> Vec<Out> {
 }
 
 /// Chips we won or lost in a finished hand; 0 when we were not in it.
-priv fn Session.won(s: Session, m: std.json.Value, record: svan.api.Record) -> i64 {
-    let .Some(hero) = s.table.hero else { return 0 }
-    let .Some(finals) = m.get_view("final_stacks") else { return 0 }
-    let .Some(end) = chips_of(finals, "$hero") else { return 0 }
+priv fn Session.won(s: Session, m: std.json.Value, record: svan.api.Record) -> Option<i64> {
+    let hero = s.table.hero?
+    let end = chips_of(m.get_view("final_stacks")?, "$hero")?
     for p in record.players {
-        if p.seat == hero { return end - p.stack }
+        if p.seat == hero { return .Some(end - p.stack) }
     }
-    0
+    .None
 }
 
 priv fn Session.lobby_event(mut s: Session, kind: str, m: std.json.Value, now: u64) -> Vec<Out> {

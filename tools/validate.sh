@@ -58,6 +58,8 @@ run nets tools/build_nets.py check && ok "$(tail -1 "$log/nets.log")"
 
 # Cards, betting rules and side pots against a second opinion that shares no code with ours.
 run referee tools/referee.py target/v-referee 100000 && ok "the referee agrees: $(grep -c " 0 wrong" "$log/referee.log") of 2 parts"
+# The players of the field tests stand on the same referee.
+run field tools/independent_field.py check && ok "the field tests' own players keep the rules"
 # A full disk may cost lines, never damage one.
 tools/full_disk.sh target/v-full >"$log/full.log" 2>&1; case $? in 0) ok "a full disk: $(tail -1 "$log/full.log")" ;; 3) warn "a full disk was not tried: $(tail -1 "$log/full.log")" ;; *) fail "a full disk: $(tail -1 "$log/full.log")" ;; esac
 

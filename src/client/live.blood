@@ -33,6 +33,9 @@ const MAX_BACKOFF_S: u64 = 120
 const STABLE_NS: u64 = 60_000_000_000
 /// How long a send may block before the socket counts as dead.
 const SEND_NS: u64 = 10_000_000_000
+/// The largest message taken from the venue. Real ones are a few kilobytes; a bigger one than this
+/// is refused before it is read, so nothing broken can fill the memory.
+const MOST_BYTES: u64 = 5_000_000
 /// Ping this often; the venue answers, so silence means a dead socket.
 const PING_NS: u64 = 20_000_000_000
 const DEAD_NS: u64 = 75_000_000_000
@@ -199,11 +202,17 @@ pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<
     }
 }
 
+/// How to call the venue. `local` is for tests: without encryption, on this computer.
+fn dial_config(local: bool) -> http.WsDialConfig {
+    let most = http.WsClientConfig { max_frame_bytes: MOST_BYTES, max_message_bytes: MOST_BYTES }
+    http.WsDialConfig { allow_insecure: local, allow_private_ips: local, client: most }
+}
+
 /// One socket's life. Returns why it ended.
 fn Player.connection(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.HostLookup, http.Client }
 {
-    let dial = http.WsDialConfig { allow_insecure: p.cfg.local, allow_private_ips: p.cfg.local }
+    let dial = dial_config(p.cfg.local)
     let auth = "Bearer ${p.bot.key}"
     try {
         let ws = http.WsConn.connect(p.cfg.url, [("Authorization", auth)], .None, dial)?
@@ -341,7 +350,7 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> O
 
 priv fn Player.finished(mut p: Player, move record: svan.api.Record) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let path = "${p.cfg.data_dir}/hands-${p.bot.name}.jsonl"
-    let from = Source { id: p.session.table.done.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone() }
+    let from = Source { id: p.session.table.done.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: p.session.hole_text(), net: p.session.last_net }
     // From the log we learn our own hand and what the others have seen meanwhile.
     try {
         history_append(path, record, from)?

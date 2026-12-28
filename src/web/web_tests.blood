@@ -76,13 +76,13 @@ test "the page reads what the client really writes" {
 }
 
 test "a hand counts entries, raises and folds to bets" {
-    let reads = Map.new<str, Read>()
+    let reads = Map.new<str, Profile>()
     count_hand(mut reads, HAND)
     count_hand(mut reads, "not a hand")
     count_hand(mut reads, r#"{"deal":{"seats":[[0]]}}"#)
-    assert reads.get("ann")? == Read { hands: 1 }
-    assert reads.get("bo")? == Read { hands: 1, plays: 1, faced: 1, folds: 1 }
-    assert reads.get("cy")? == Read { hands: 1, plays: 1, raises: 1 }
+    assert reads.get("ann")?.read() == Read { hands: 1 }
+    assert reads.get("bo")?.read() == Read { hands: 1, plays: 1, faced: 1, folds: 1 }
+    assert reads.get("cy")?.read() == Read { hands: 1, plays: 1, raises: 1 }
 }
 
 test "standings keep the leaders and our bots, and a new season starts the race over" {
@@ -130,6 +130,9 @@ test "signing in: a wrong key gets nothing, the right one shows the cards" {
             let mine = http.call(.Get, "/api/state", "Cookie: ${cookie.split(";")[0]}")
             assert body(mine).contains("AhKs")
             assert http.call(.Get, "/web-key").status == 404
+            // Looking through all hands is for the owner.
+            for path in ["/api/hands", "/api/hand?bot=Svanar&id=h1", "/api/stats"] { assert http.call(.Get, path).status == 403 }
+            assert body(http.call(.Get, "/api/hands", "Cookie: ${cookie.split(";")[0]}")) == r#"{"hands":[],"more":false}"#
             // Updates: only the owner, only what is offered or kept, and one at a time.
             let head = "Origin: http://localhost\r\nCookie: ${cookie.split(";")[0]}\r\nContent-Type: application/x-www-form-urlencoded"
             for dir in ["next", "desk"] { std.sys.Fs.make_dir_all("$data/$dir")? }
@@ -223,14 +226,39 @@ test "signing out takes the cookie away" {
     }
 }
 
-test "the list of players we met has the most hands first, with ranks, and an end" {
-    let reads = Map.new<str, Read>()
-    for i in 0u64..150 { reads.insert("p$i", Read { hands: i }) }
+test "the list of players we met has the most hands first, with ranks, without us, and an end" {
+    let people = Map.new<str, Profile>()
+    for i in 0u64..500 { people.insert("p$i", Profile { hands: i }) }
+    people.insert("me", Profile { hands: 900 })
     let ranks = Map.new<str, u64>()
-    ranks.insert("p149", 3)
-    let list = most_seen(reads, ranks)
-    assert list.len() == 100 && list[0].name == "p149" && list[0].rank == 3
-    assert list[99].read.hands == 50 && list[99].rank == 0
+    ranks.insert("p499", 3)
+    let list = most_seen(people, ["me"], ranks)
+    assert list.len() == 400 && list[0].name == "p499" && list[0].rank == 3
+    assert list[399].read.hands == 100 && list[399].rank == 0
+}
+
+test "a player's profile is for the owner, by any spelling of the name" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        let people = People {}
+        people.players.insert("<b>eve</b> & co", Profile { hands: 7 })
+        people.board.insert("far", Rank { rank: 9, name: "Far", score: 1 })
+        std.sys.Fs.write_atomic("$data/web/players.json", std.json.encode(people))?
+        provide { Site(data, KEY, assets(), Updates {}) } {
+            let eve = "/api/player?name=%3CB%3EEve%3C%2FB%3E+%26%20co"
+            let no = http.call(.Get, eve)
+            assert no.status == 403 && !body(no).contains("hands")
+            let me = signed_in()
+            let yes = http.call(.Get, eve, me)
+            assert yes.status == 200 && body(yes).contains("\"hands\":7") && body(yes).contains("\"rank\":null")
+            assert body(http.call(.Get, "/api/player?name=FAR", me)).contains("\"profile\":null")
+            assert http.call(.Get, "/api/player?name=nobody", me).status == 404
+            assert http.call(.Get, "/api/player", me).status == 404
+        }
+    }
 }
 
 test "the stream tells only what changed, and guests nothing private" {

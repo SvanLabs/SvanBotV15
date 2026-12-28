@@ -98,14 +98,22 @@ bet again or fold, were on average 0.8 percentage points from what the simulator
 ### Known limits
 
 - Simulator results don't predict results against real players. Players it has never met are harder to foresee.
-- Against maniacs, players who raise with almost anything, its edge over a plain solid player is small: 61 ± 54 bb/100.
-- With very large raises on the turn it wins fewer chips than it expects.
+- Against balanced, solid players a win is not proven: -34 ± 43 bb/100 in the simulator.
+- It expects too few folds when it bets a very deep stack after the flop, so it is a little too optimistic there.
 - It limps nearly every hand on the button, aces included. Real opponents may learn to punish that.
 
 
 ## Quick start
 
-You need a Debian or Ubuntu x86-64 system and an OpenPoker key.
+You need an OpenPoker key and one of these systems. GitHub builds and tests the bot on all three with every update.
+
+| System | Needs first |
+| --- | --- |
+| Debian or Ubuntu, x86-64 | nothing |
+| macOS 15 or newer, Apple chip | Apple's Command Line Tools; the script asks for them |
+| Windows 10 or 11, 64-bit | Git, LLVM and Visual Studio's C++ Build Tools |
+
+On Linux or a Mac:
 
 ```sh
 git clone https://github.com/SvanLabs/SvanBotV15 && cd SvanBotV15
@@ -113,6 +121,20 @@ tools/setup.sh                                   # clang, Blood, packages, tests
 export PATH="$HOME/.blood/bin:$PATH"
 target/svan --check                              # plays one spot without the network
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+winget install Git.Git LLVM.LLVM
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+# open a new PowerShell window, then:
+git clone https://github.com/SvanLabs/SvanBotV15; cd SvanBotV15
+powershell -ExecutionPolicy Bypass -File tools\setup.ps1
+target\svan.exe --check
+```
+
+Blood itself calls its Windows support experimental. The updater and the services under [Operation](#operation) need
+Linux; on a Mac or Windows you start the bot and the website yourself.
 
 Add your key, one `name key` line per bot, and start it:
 
@@ -122,6 +144,9 @@ printf '%s %s\n' 'MyBot' 'YOUR_OPENPOKER_KEY' > secrets/keys && chmod 600 secret
 target/svan                                      # connects and plays; data goes to ./data
 target/svan-web                                  # the website, at http://localhost:8015 (another terminal)
 ```
+
+On Windows, make the folder `secrets` and the text file `secrets\keys` by hand, then start `target\svan.exe` and
+`target\svan-web.exe`.
 
 > [!IMPORTANT]
 > Keep keys in `secrets/`, which Git ignores. Run one program per key: two with the same key take the seat from each other.

@@ -49,6 +49,27 @@ test "a short all-in can be called but not raised again" {
     assert t.actor == 1 && t.can_raise()
 }
 
+test "short all-ins that add up to a full raise open the betting again" {
+    // One bets 100 after the flop and one calls; the next two go all-in for 150 and for 199 or 200.
+    for last in [199i32, 200] {
+        let t = Table.deal([1000i32, 170, 20 + last, 1000], [0i32, 10, 20, 0], 0, 20)
+        t.call()
+        t.call()
+        t.call()
+        t.call()
+        t.next_street()
+        t.call()
+        t.call()
+        t.raise_to(100)
+        t.call()
+        assert t.actor == 1 && t.high == 100
+        t.raise_to(150)
+        t.raise_to(last)
+        assert t.actor == 3 && t.high == last
+        assert t.can_raise() == (last == 200)
+    }
+}
+
 test "side pots go to those who can win them" {
     let stacks: [i32; 3] = [500, 1000, 100]
     let posts: [i32; 3] = [0, 10, 20]

@@ -1,0 +1,5 @@
+# Texts are compared byte by byte in tests and by the updater: the same line endings everywhere.
+* text=auto eol=lf
+*.png binary
+*.webp binary
+*.woff2 binary

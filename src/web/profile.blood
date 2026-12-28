@@ -1,0 +1,210 @@
+/// All we know about how one player plays, counted from our own hand logs (`reads.blood`). The
+/// owner's page asks for one at a time (`/api/player`); the keeper writes them all to one file.
+namespace svan.web
+
+/// Hands from one place at the table.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Spot {
+    pub hands: u64 = 0,
+    pub plays: u64 = 0,
+    pub raises: u64 = 0,
+}
+
+/// The flop, the turn or the river.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Street {
+    pub seen: u64 = 0,
+    /// Turns with nothing to call, and bets made then.
+    pub free: u64 = 0,
+    pub bets: u64 = 0,
+    /// Turns with a bet to call, and what came of them.
+    pub faced: u64 = 0,
+    pub folds: u64 = 0,
+    pub calls: u64 = 0,
+    pub raises: u64 = 0,
+}
+
+/// Three hours of play, from `at` on (Unix ms).
+@derive(Copy, std.Json, Eq, Show)
+pub struct Span {
+    pub at: i64,
+    pub hands: u64 = 0,
+    pub plays: u64 = 0,
+    pub raises: u64 = 0,
+    pub net: i64 = 0,
+}
+
+/// Cards the whole table saw at a showdown.
+@derive(std.Json, Eq, Show)
+pub struct Shown {
+    pub at: i64,
+    pub hole: str,
+    pub board: str,
+    pub net: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Profile {
+    pub hands: u64 = 0,
+    /// Hands with chips put in by choice before the flop, raised there, and only called the big blind.
+    pub plays: u64 = 0,
+    pub raises: u64 = 0,
+    pub limps: u64 = 0,
+    /// First raises before the flop, and their sizes added up, in tenths of a big blind.
+    pub opens: u64 = 0,
+    pub open_tenths: u64 = 0,
+    /// Could raise a raise before the flop, and did.
+    pub could3: u64 = 0,
+    pub did3: u64 = 0,
+    /// Raised first, was raised again, and folded.
+    pub faced3: u64 = 0,
+    pub gave3: u64 = 0,
+    /// Raised last before the flop and could bet the flop first, and did.
+    pub could_c: u64 = 0,
+    pub did_c: u64 = 0,
+    /// Faced such a bet, and folded.
+    pub faced_c: u64 = 0,
+    pub gave_c: u64 = 0,
+    pub showdowns: u64 = 0,
+    pub showwins: u64 = 0,
+    /// Chips won, over the `priced` hands: see `Scene.prize`.
+    pub net: i64 = 0,
+    pub priced: u64 = 0,
+    /// Unix ms, 0 when the logs don't say.
+    pub first: i64 = 0,
+    pub last: i64 = 0,
+    /// Early, middle, before the button, button, small blind, big blind.
+    pub spots: Vec<Spot> = [Spot {}, Spot {}, Spot {}, Spot {}, Spot {}, Spot {}],
+    pub streets: Vec<Street> = [Street {}, Street {}, Street {}],
+    /// Bets and raises after the flop by part of the pot: up to 40%, 75%, 110%, and more.
+    pub sizes: Vec<u64> = [0, 0, 0, 0],
+    /// Oldest first.
+    pub spans: Vec<Span> = [],
+    /// Newest first.
+    pub shown: Vec<Shown> = [],
+}
+
+/// Everyone the keeper has counted, by lower-case name: `<data>/web/players.json`.
+@derive(std.Json)
+pub struct People {
+    pub players: Map<str, Profile> = Map.new<str, Profile>(),
+    /// The whole leaderboard.
+    pub board: Map<str, Rank> = Map.new<str, Rank>(),
+    pub ours: Vec<str> = [],
+    /// All but our own bots, added up: what is usual.
+    pub field: Profile = Profile {},
+}
+
+/// The answer to `/api/player`.
+@derive(std.Json)
+struct Dossier {
+    name: str,
+    ours: bool,
+    rank: Option<Rank>,
+    profile: Option<Profile>,
+    field: Profile,
+}
+
+pub fn Profile.add(mut a: Profile, b: Profile) {
+    a.hands += b.hands
+    a.plays += b.plays
+    a.raises += b.raises
+    a.limps += b.limps
+    a.opens += b.opens
+    a.open_tenths += b.open_tenths
+    a.could3 += b.could3
+    a.did3 += b.did3
+    a.faced3 += b.faced3
+    a.gave3 += b.gave3
+    a.could_c += b.could_c
+    a.did_c += b.did_c
+    a.faced_c += b.faced_c
+    a.gave_c += b.gave_c
+    a.showdowns += b.showdowns
+    a.showwins += b.showwins
+    a.net += b.net
+    a.priced += b.priced
+    if b.first > 0 && (a.first == 0 || b.first < a.first) { a.first = b.first }
+    a.last = std.num.max(a.last, b.last)
+    for i in 0u64..6 { a.spots[i].add(b.spots[i]) }
+    for i in 0u64..3 { a.streets[i].add(b.streets[i]) }
+    for i in 0u64..4 { a.sizes[i] += b.sizes[i] }
+    for s in b.spans { a.add_span(s) }
+    if b.shown.is_empty() { return }
+    for s in b.shown { a.shown.push(s.clone()) }
+    a.shown.sort_by { x, y => y.at.cmp(x.at) }
+    a.shown.truncate(SHOWN)
+}
+
+priv fn Spot.add(mut a: Spot, b: Spot) {
+    a.hands += b.hands
+    a.plays += b.plays
+    a.raises += b.raises
+}
+
+priv fn Street.add(mut a: Street, b: Street) {
+    a.seen += b.seen
+    a.free += b.free
+    a.bets += b.bets
+    a.faced += b.faced
+    a.folds += b.folds
+    a.calls += b.calls
+    a.raises += b.raises
+}
+
+/// The logs of our bots are read one after the other, so spans don't come in order.
+priv fn Profile.add_span(mut a: Profile, s: Span) {
+    if a.spans.find_index({ x => x.at == s.at }) is .Some(i) {
+        a.spans[i].hands += s.hands
+        a.spans[i].plays += s.plays
+        a.spans[i].raises += s.raises
+        a.spans[i].net += s.net
+        return
+    }
+    a.spans.push(s)
+    a.spans.sort_by { x, y => x.at.cmp(y.at) }
+    if a.spans.len() > SPANS { a.spans = a.spans.slice(1, a.spans.len()) }
+}
+
+/// The short form, for the seats and the lists.
+pub fn Profile.read(p: Profile) -> Read {
+    let r = Read { hands: p.hands, plays: p.plays, raises: p.raises }
+    for s in p.streets {
+        r.faced += s.faced
+        r.folds += s.folds
+    }
+    r
+}
+
+/// One line in the list of players we met.
+pub fn Profile.rival(p: Profile, name: str, rank: u64) -> Rival {
+    let pushes: u64 = 0
+    let calls: u64 = 0
+    for s in p.streets {
+        pushes += s.bets + s.raises
+        calls += s.calls
+    }
+    Rival { name: name.clone(), read: p.read(), rank, could3: p.could3, did3: p.did3, pushes, calls, net: p.net, priced: p.priced, last: p.last }
+}
+
+/// All but `ours`, added up. Their single hands and days say nothing together.
+pub fn usual(people: Map<str, Profile>, ours: Vec<str>) -> Profile {
+    let all = Profile {}
+    for i in 0u64..people.len() {
+        if !ours.contains(people.keys_view()[i]) { all.add(people.values_view()[i]) }
+    }
+    all.shown = []
+    all.spans = []
+    all
+}
+
+/// What we know about `name`. `None` when we never met and the leaderboard has no such player.
+fn dossier(data: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let people = try { std.json.decode<People>(std.sys.Fs.read_text("$data/web/players.json")?)? } catch { _ => return .None }
+    let key = std.text.lower(name)
+    let rank = people.board.lookup(key)
+    let profile = people.players.lookup(key)
+    if rank.is_none() && profile.is_none() { return .None }
+    let shown: str = if rank is .Some(r) { r.name.clone() } else { key.clone() }
+    .Some(std.json.encode(Dossier { name: shown, ours: people.ours.contains(key), rank, profile, field: people.field }))
+}

@@ -151,6 +151,9 @@ fn Session.remember(mut s: Session, net: i64, m: std.json.Value, record: svan.ap
     s.recent = kept
 }
 
+/// Our cards in the hand that runs or just finished. Empty while we don't know them.
+pub fn Session.hole_text(s: Session) -> str { svan.poker.cards_text(s.hole.view_of()) }
+
 /// Dates the hand that just finished.
 pub fn Session.stamp(mut s: Session, at_ms: i64) {
     if !s.recent.is_empty() && s.recent[0].at == 0 { s.recent[0].at = at_ms }

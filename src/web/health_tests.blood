@@ -1,0 +1,60 @@
+namespace svan.web
+
+const NOW: i64 = 1_798_390_000_000
+
+priv fn turn(at: i64, hand: str, rest: str) -> str { "{\"at\":$at,\"v\":\"ab\",\"hand\":\"$hand\",$rest}\n" }
+
+test "a broken line, a missing hand and a late copy show" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let long_ago = NOW - HAND_MS - 1
+        let log = "${dir.path()}/decisions-Me.jsonl"
+        let text = "${turn(NOW - DAY_MS - 5, "old", "\"street\":0,\"ms\":9000")}${turn(long_ago, "kept", "\"street\":0,\"ms\":10")}${turn(long_ago, "lost", "\"street\":3,\"ms\":700")}${turn(long_ago, "lost", "\"safe\":\"no cards\"")}{\"at\":17\n${turn(NOW - 5, "running", "\"street\":0,\"ms\":30")}"
+        std.sys.write_text(log, text)?
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":${NOW - 9},\"id\":\"kept\"}\nnonsense\n")?
+        let h = Health {}
+        h.catch_up(dir.path(), NOW)?
+        let out = h.json(NOW, "{\"at\":${NOW - LATE_MS - 1},\"lines\":7,\"missing\":0}", Machine {})
+        // Four turns of the last day, one of them safe; one hand written, one lost, two broken lines.
+        assert out.contains("\"bots\":[[\"me\",4,1,1,1,2,${NOW - 5}]]")
+        assert out.contains(r#"["Before the flop",2,10,30,30],["Flop",0,0,0,0],["Turn",0,0,0,0],["River",1,700,700,700]"#)
+        assert out.contains(r#""why":[["no cards",1]]"#) && out.contains(r#""lines":7,"missing":0,"late":true}"#)
+        assert h.json(NOW, "{\"at\":${NOW - LATE_MS},\"lines\":7,\"missing\":0}", Machine {}).contains(r#""late":false}"#)
+        assert h.json(NOW, "", Machine {}).contains(r#""saved":null"#) && h.json(NOW, "{\"at\":", Machine {}).contains(r#""saved":null"#)
+        // Only what is new is read; the lost hand turning up late is no longer missing.
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":${NOW - 9},\"id\":\"kept\"}\nnonsense\n{\"t\":${NOW - 8},\"id\":\"lost\"}\n")?
+        h.catch_up(dir.path(), NOW)?
+        assert h.json(NOW, "", Machine {}).contains("[\"me\",4,1,2,0,2,${NOW - 5}]")
+        // A day later all of it is forgotten, but the broken lines are still in the files.
+        h.catch_up(dir.path(), NOW + 2 * DAY_MS)?
+        assert h.json(NOW + 2 * DAY_MS, "", Machine {}).contains(r#"["me",0,0,0,0,2,0]"#)
+        // A new, shorter file is read from its beginning.
+        std.sys.write_text(log, turn(NOW + 2 * DAY_MS, "new", "\"street\":1,\"ms\":5"))?
+        h.catch_up(dir.path(), NOW + 2 * DAY_MS)?
+        assert h.json(NOW + 2 * DAY_MS, "", Machine {}).contains("[\"me\",1,0,0,0,1,${NOW + 2 * DAY_MS}]")
+    }
+}
+
+test "hands saved without an id don't count as missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = NOW - 3 * HAND_MS
+        std.sys.write_text("${dir.path()}/decisions-Me.jsonl", "${turn(at, "a", "\"ms\":1")}${turn(at + 20, "b", "\"ms\":1")}${turn(at + 30, "c", "\"ms\":1")}")?
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"won\":[1]}\n")?
+        let h = Health {}
+        h.catch_up(dir.path(), NOW)?
+        assert h.json(NOW, "", Machine {}).contains("[\"me\",3,0,0,0,0,")
+        // From the first hand with an id on, a hand that is not there is missing: c, not a.
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"won\":[1]}\n{\"t\":${at + 25},\"id\":\"b\"}\n")?
+        h.catch_up(dir.path(), NOW)?
+        assert h.json(NOW, "", Machine {}).contains("[\"me\",3,0,1,1,0,")
+    }
+}
+
+test "the start of a program comes from its stat line" {
+    assert start_of("77 (a b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20", 1000) == 1_002_500
+    assert start_of("", 1000) == 0 && number_after("MemTotal:       32 kB\nMemAvailable:   16 kB\n", "MemAvailable:") == 16
+    assert number_after("Name:\tsvan\nUid:\t1002\t1002\n", "Uid:") == 1002
+}
