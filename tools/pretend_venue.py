@@ -5,7 +5,7 @@ soak     only plays, as fast as the bots answer, and holds memory against hands
 cut      drops the line at the moment an answer arrives: half the answers are lost, half were taken
 kill     the same, but the whole program is killed and started again
 rubbish  the first table gets broken and senseless messages in between; the other four must not notice
-Every turn must get one legal answer in time. Cards, turns and payouts come from the rule book in
+Every turn must get one legal answer in time, and every hand the bot saw whole must be in its log, once and right. Cards, turns and payouts come from the rule book in
 referee.py, not from our code. Keys are made up and nothing leaves this computer. Exit 1 on any fault."""
 import asyncio, base64, collections, hashlib, importlib.util, json, logging, os, random, shutil, signal, struct, sys, tempfile, time
 
@@ -59,7 +59,7 @@ class Table:
         s.v, s.i, s.id, s.key, s.name = venue, i, f'table-{i}', f'made-up-key-{i}', f'Bot{i}'
         s.rng, s.line, s.seated, s.seq, s.told = random.Random(venue.seed * 10 + i), None, False, 0, []
         s.hand, s.hand_id, s.token, s.used, s.answer, s.here = None, '', '', set(), None, asyncio.Event()
-        s.n = collections.Counter(); s.slowest = 0.0; s.asked = 0.0; s.faults = []
+        s.n = collections.Counter(); s.slowest = 0.0; s.asked = 0.0; s.faults = []; s.dealt = {}; s.acts = []
     def fault(s, what):
         s.faults.append(f'{s.name}, hand {s.hand_id}: {what}' + ('' if s.faults else ''.join(f'\n   {x}' for x in s.trace)))
     def note(s, way, text):
@@ -111,13 +111,29 @@ class Table:
         may = {a['action']: a for a in s.offer()}; what = m.get('action')
         good = what in may and (what != 'raise' or isinstance(m.get('amount'), int) and may['raise']['min'] <= m['amount'] <= may['raise']['max'])
         if not good: s.fault(f'illegal {m} on {list(may.values())}'); line.send(json.dumps(dict(type='action_rejected', code='invalid_action'))); return
-        chance = {'cut': .06, 'kill': .02}.get(s.v.mode, 0); hit = s.rng.random() < chance and s.v.may_break()
+        chance = {'cut': .06, 'kill': .06}.get(s.v.mode, 0); hit = s.rng.random() < chance and s.v.may_break()
         if hit and s.rng.random() < .5:
             s.n['answers lost'] += 1; s.lost = t; s.v.break_line(s); return
         if s.lost == t: s.n['answered again'] += 1
         s.used.add(t); s.token = ''; s.answer.set_result(m)
         if hit: s.n['taken, then cut'] += 1; s.v.break_line(s)
     lost, gone, trace = None, False, []
+    def books(s, path):
+        """The bot's own log of finished hands against ours: every hand it saw whole is there once, and none is wrong."""
+        got = collections.Counter(); lines = []
+        for l in open(path) if os.path.exists(path) else []:
+            try: lines.append(json.loads(l))
+            except ValueError: s.fault(f'a broken line in its hands: {l[:80]!r}')
+        for d in lines:
+            got[d.get('id')] += 1; true = s.dealt.get(d.get('id'))
+            if not true: s.fault(f'logged hand {d.get("id")}, which never ended'); continue
+            if [[a[0], a[2]] for a in d['a']] != true['acts'] or d['b'] != ''.join(true['board']): s.fault(f'logged hand {d["id"]} wrong: {d["a"]} {d["b"]}, not {true["acts"]} {true["board"]}')
+        for k, n in got.items():
+            if n > 1: s.fault(f'logged hand {k} {n} times')
+        for k, x in s.dealt.items():
+            if k in got: s.n['hands logged'] += 1
+            elif x['whole']: s.fault(f'hand {k} is missing from its log')
+            else: s.n['broken hands not logged'] += 1
     async def play(s):
         while True:
             await s.here.wait(); s.gone = False; await s.one(); s.v.hands += 1; s.n['hands'] += 1
@@ -132,6 +148,7 @@ class Table:
         s.hand_id = f'h{s.i}-{s.v.start}-{s.n["hands"]}'; before = h.stack[:]
         idle = rules.Hand(n, s.button, stacks); idle.stack, idle.bet, idle.total = list(stacks), [0] * n, [0] * n
         s.hand = idle; s.say(s.state('idle')); s.hand = h
+        s.acts = []; line = s.line
         s.say(dict(type='hand_start', seat=s.me, dealer_seat=s.dealer, blinds=dict(small_blind=10, big_blind=20)), True)
         s.say(s.state('preflop'))
         s.say(dict(type='hole_cards', hand_id=s.hand_id, cards=s.hole[s.me]))
@@ -146,13 +163,19 @@ class Table:
         shown = {str(i): s.hole[i] for i in live} if len(live) > 1 else {}
         s.say(dict(type='hand_result', winners=[dict(seat=i, name=s.names[i], amount=p) for i, p in enumerate(paid) if p], pot=sum(h.total),
             final_stacks={str(i): h.stack[i] + paid[i] for i in range(n)}, shown_cards=shown), True)
-        s.hand = None; await asyncio.sleep(0)
+        # Whole: on one line from the deal on, and that line lived long enough for the bot to write it down.
+        s.hand = None; x = s.dealt[s.hand_id] = dict(acts=s.acts, board=s.board, whole=False)
+        def later(): x['whole'] = line is not None and s.line is line and not s.gone and not s.v.ending
+        asyncio.get_running_loop().call_later(3, later)
+        # As at the real venue, whoever leaves after a hand is gone before the next one is dealt.
+        await asyncio.sleep(.1)
     def done(s, i, what, to):
         h = s.hand; was, bet, level = h.stack[i], h.bet[i], h.level; owed = h.owed(i)
         if what == 'all_in': what, to = ('raise', bet + was) if h.may_raise(i, False) else ('call', 0)
         if what == 'raise': h.act(i, 'r', to)
         elif what == 'fold': h.act(i, 'f', 0)
         else: h.act(i, 'c', 0)
+        s.acts.append([i, was - h.stack[i]])
         word = 'fold' if what == 'fold' else 'check' if h.stack[i] == was else 'all_in' if h.stack[i] == 0 else 'raise' if h.level > level else 'call'
         s.say(dict(type='player_action', seat=i, name=s.names[i], action=word, amount=(was - h.stack[i]) or None, street=STREETS[s.street],
             stack_before=was, stack_after=h.stack[i], pot=sum(h.total)), True)
@@ -227,6 +250,8 @@ class Venue:
             for j in jobs: j.cancel()
             server.close(); return s.report(folder)
     def report(s, folder):
+        for t in s.tables:
+            if s.mode != 'rubbish' or t.i: t.books(f'{folder}/data/hands-{t.name}.jsonl')
         faults = [f for t in s.tables for f in t.faults]
         for t in s.tables:
             path, blind, why = f'{folder}/data/decisions-{t.name}.jsonl', 0, collections.Counter()
@@ -245,6 +270,7 @@ class Venue:
         for w, k in collections.Counter(l.split(': ', 1)[1] for l in said.splitlines() if 'leaving' in l or 'warning' in l or 'short stack' in l).items(): print(f'said {k} times: {w}')
         print('kills:', s.kills, ' hands in all:', s.hands)
         if 'panic' in said.lower() or 'trap' in said.lower(): faults.append('the program crashed: ' + said[-300:])
+        if s.mode == 'kill' and not s.kills: faults.append('nothing was killed: play longer')
         if s.mode == 'soak' and len(s.memory) > 20:
             m = s.memory[len(s.memory) // 3:]; half = len(m) // 2
             a, b = (sum(x[1] for x in p) / len(p) for p in (m[:half], m[half:])); more = (sum(x[0] for x in m[half:]) - sum(x[0] for x in m[:half])) / half

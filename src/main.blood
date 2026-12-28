@@ -57,6 +57,7 @@ priv fn run() -> u8
         return 1
     }
     try { std.sys.Fs.make_dir_all("${cfg.data_dir}/live")? } catch { e => std.sys.Stdio.eprintln("data folder: $e") }
+    svan.client.lay_out_boards(cfg)
     // Opened before any task starts, so the signals reach us and not a worker.
     let watcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
         e => {

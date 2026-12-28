@@ -4,9 +4,10 @@
 /// Nothing here changes an answer, only how fast it comes.
 namespace svan.engine
 
-/// Situations kept per round, about 3 MB. The likely ones come first by themselves; from the
-/// rest on a hand is played out without notes.
-const TREE_MOST: u64 = 4096
+/// Situations kept per round. Memory is only taken for those met: some 50 MB at the most in ten
+/// rounds before the flop. With room for 4,096 those rounds took 15% longer. Beyond the cap a hand is
+/// played out without notes.
+const TREE_MOST: u64 = 262144
 const NOWHERE: u32 = 0xffff_ffff
 
 @derive(Copy)

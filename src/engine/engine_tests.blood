@@ -189,9 +189,9 @@ test "no cards are ruled out by what a player does, however odd it is for them" 
     assert least > 0.0 && most > least * 10.0
 }
 
-test "the bots play by habits only: what sets a person apart is not learned unless asked for" {
+test "the bots learn what sets a person apart, and keep it" {
     let e = Engine.new()
     let h = svan.engine.read_hand(LINE)?
     for _ in 0..3 { e.learn(h) }
-    assert e.known() == (3, 6) && !e.save().contains("\tlean")
+    assert e.known() == (3, 6) && e.save().contains("\tlean")
 }

@@ -19,3 +19,48 @@ test "a hand from the venue is thought through on every street" {
     let _ = e.decide(spot)
     assert e.samples() > 0
 }
+
+/// A hand in which "a" goes all in with `hole` and shows it, and we call.
+fn shoved(hole: str) -> svan.api.Record {
+    svan.api.Record {
+        button: 1, big_blind: 20,
+        players: [
+            svan.api.Player { seat: 1, name: "a", stack: 2000, post: 10 },
+            svan.api.Player { seat: 2, name: "us", stack: 2000, post: 20 },
+        ],
+        board: svan.poker.parse_cards(std.bytes.of_str("3d5h9cJsKd")) ?? [],
+        acts: [
+            svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 1990 },
+            svan.api.Act { seat: 2, street: 0, kind: .Call, added: 1980 },
+        ],
+        shown: [svan.api.Shown { seat: 1, cards: svan.poker.parse_cards(std.bytes.of_str(hole)) ?? [] }],
+        winners: [2],
+    }
+}
+
+test "what a person does beyond their habits is learned, saved, read back and played by" {
+    let e = Engine.new()
+    for _ in 0..12 { for hole in ["7s2h", "8d3c", "9h4s", "Tc2d", "6h3s"] { e.learn(shoved(hole)) } }
+    let text = e.save()
+    assert text.contains("a\tlean ")
+    // The same habits without the person: what an engine would know that only counts.
+    let counted: str = ""
+    for line in text.lines() { if !line.contains("\tlean ") { counted.push("$line\n") } }
+    let spot = spot_of("KsTh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 1990 }], 1980, 0, 0)
+    let again = Engine.new()
+    again.load(text)
+    let plain = Engine.new()
+    plain.load(counted)
+    let _ = e.decide(spot)
+    let _ = again.decide(spot)
+    let _ = plain.decide(spot)
+    // They showed rubbish every time, so our king is worth more than habits alone say.
+    assert (e.win() ?? 0.0) > (plain.win() ?? 1.0) + 0.02
+    assert std.f32.abs((again.win() ?? 0.0) - (e.win() ?? 1.0)) < 0.02
+    assert again.decide(spot) == svan.api.Move.Call
+}
+
+test "every net is whole and has a voice" {
+    assert self_test()
+    assert Engine.new().brain.voices() == 1 + MORE_POLICIES.len
+}

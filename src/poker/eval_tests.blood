@@ -25,6 +25,30 @@ test "kickers count only as far as five cards" {
     assert value("AcAdKhQs9c3d2h") < value("AhAsKcQdTh4d2c")
 }
 
+/// The best five of more cards can only get better: the sixth and seventh card are extra
+/// choices, never a penalty. Guards the bit encoding in `evaluate` across hand sizes
+/// (TKT-0055 gap G2), which the exhaustive five-card counts cannot see.
+test "adding cards never lowers the value" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..2000u64 {
+        let cards: Vec<u8> = []
+        let used: u64 = 0
+        while cards.len() < 7u64 {
+            let c = r.below(52).to_u8()
+            let bit = card_bit(c)
+            if used & bit == 0 {
+                used |= bit
+                cards.push(c)
+            }
+        }
+        let five = evaluate(set_of(cards[0..5]))
+        let six = evaluate(set_of(cards[0..6]))
+        let seven = evaluate(set_of(cards))
+        assert five <= six && six <= seven
+        assert (five >> 26) <= (seven >> 26)
+    }
+}
+
 test "cards survive a round trip through text" {
     for c in 0..52u64 {
         let t = card_text(c.to_u8())

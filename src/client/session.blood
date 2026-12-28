@@ -130,10 +130,12 @@ pub fn Session.connected(mut s: Session, now: u64) -> Vec<Out> {
     out
 }
 
-/// Reads the hand and our cards back from the last `view` before a restart. The venue shows a player
-/// their cards again only when it is their turn, and asking for them on our turn did not bring them.
+/// Goes on from the last `view` before a restart: what the website counts and lists, and our cards in the
+/// running hand. The venue shows a player their cards again only when it is their turn, and asking for them
+/// on our turn did not bring them.
 pub fn Session.recall(mut s: Session, view: str) {
     let v = try { std.json.Value.parse(view)? } catch { std.json.Bad { .. } => return }
+    s.recall_counts(v)
     let hole = svan.poker.parse_cards(str_of(v, "hole")) ?? []
     if hole.len() != 2 || hole[0] == hole[1] { return }
     s.past_hand = str_of(v, "hand")

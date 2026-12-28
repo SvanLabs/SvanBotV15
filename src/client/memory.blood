@@ -1,0 +1,73 @@
+/// What our bots know about players, together. The hand logs are the truth: every bot learns from the
+/// logs of all of them, and its memory of players says how far it has read. So what one bot sees, all know
+/// as soon as their own hand is over, a crash loses nothing, and a damaged memory builds itself up again.
+namespace svan.client
+
+/// Read this much of a log at a time.
+const BITE: u64 = 1024 * 1024
+
+/// How far each log was read, in bytes. In the memory's own file, so that the two can't come apart. Versions
+/// that don't know these lines pass over them.
+fn marks_text(marks: Map<str, u64>) -> str {
+    let out: str = ""
+    for (name, at) in marks.entries() { out.push("$name\tread $at\n") }
+    out
+}
+
+fn marks_of(text: str) -> Map<str, u64> {
+    let out = Map.new<str, u64>()
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 || !is_log(parts[0]) || !parts[1].starts_with("read ") { continue }
+        let at = std.num.parse_u64(parts[1]["read ".len()..parts[1].len()]) ?? continue
+        out.insert(parts[0].clone(), at)
+    }
+    out
+}
+
+priv fn is_log(name: str) -> bool { name.starts_with("hands-") && name.ends_with(".jsonl") }
+
+/// Learns every hand in the logs of `dir` that is new since `marks`, and says how many. `own` is the name of
+/// our log. A hand in which one of `me` sat is learned from our own log only.
+fn learn_logs(mut e: svan.engine.Engine, mut marks: Map<str, u64>, dir: str, own: str, me: Vec<str>) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let learned: u64 = 0
+    for f in std.sys.Fs.list(dir)? {
+        if !is_log(f.name) { continue }
+        let at = marks.lookup(f.name) ?? 0
+        let size = std.sys.Fs.stat("$dir/${f.name}")?.len
+        // Somebody shortened it. What is left was read before.
+        if size < at { marks.insert(f.name.clone(), size) }
+        if size <= at { continue }
+        let fd: std.os.Fd = std.sys.Fs.open("$dir/${f.name}", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        loop {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Fs.read_at(fd, at, BITE, mut buf)? == 0 { break }
+            let b = buf.view_of()
+            let from: u64 = 0
+            for i in 0u64..b.len {
+                if b[i] != 10 { continue }
+                let line = b[from..i]
+                from = i + 1
+                let hand = try svan.engine.read_hand(line)
+                if move hand is .Ok(h) {
+                    if f.name != own && sits(h, me) { continue }
+                    e.learn(h)
+                    learned += 1
+                }
+            }
+            // A line without its end is still being written.
+            if from == 0 { break }
+            at += from
+            marks.insert(f.name.clone(), at)
+        }
+    }
+    learned
+}
+
+priv fn sits(h: svan.api.Record, me: Vec<str>) -> bool {
+    for p in h.players { if me.contains(std.text.lower(p.name)) { return true } }
+    false
+}

@@ -38,7 +38,7 @@ Blood's standard library and packages.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/stats-dark.svg">
-  <img alt="1,326 card combinations weighed for each opponent; 12,000 simulated samples at most per decision, within 1.5 seconds; 16 cores think on one decision by default; more than 280 tests" src="docs/readme/stats-light.svg" width="100%">
+  <img alt="1,326 card combinations weighed for each opponent; 39,600 simulated samples at most per decision, within 1.5 seconds; 16 cores think on one decision by default; more than 300 tests" src="docs/readme/stats-light.svg" width="100%">
 </picture>
 
 ## How it works
@@ -58,9 +58,10 @@ Blood's standard library and packages.
 | Step | What happens | Code |
 | --- | --- | --- |
 | **Rules** | Betting, side pots and hand values. The evaluator is exact on all 133,784,560 seven-card hands. | [`src/poker`](src/poker) |
-| **Opponents** | A neural net trained on real hands says what a player with given habits does with each hand they can hold. | [`policy.blood`](src/engine/policy.blood), [`players.blood`](src/engine/players.blood) |
+| **Opponents** | Six neural nets trained on real hands say what a player with given habits does with each hand they can hold, and what a player does differently from others is learned at the table. | [`policy.blood`](src/engine/policy.blood), [`players.blood`](src/engine/players.blood) |
 | **Ranges** | Every action narrows the hands each opponent can have. | [`track.blood`](src/engine/track.blood) |
-| **Search** | Every option is played out in up to 10 rounds of 1,200 samples. No new round starts after 1.5 seconds. | [`search.blood`](src/engine/search.blood), [`engine.blood`](src/engine/engine.blood) |
+| **Memory** | How every hand ranks on every board is worked out once and kept in memory, 450 MB a bot, so thinking only looks it up. | [`atlas.blood`](src/engine/atlas.blood) |
+| **Search** | Every option is played out in up to 33 rounds of 1,200 samples. No new round starts after 1.5 seconds. | [`search.blood`](src/engine/search.blood), [`engine.blood`](src/engine/engine.blood) |
 
 Our own later moves inside those imagined hands come from a second net, which learns from what the search finds
 ([`improve.blood`](src/sim/improve.blood)).
@@ -191,7 +192,7 @@ Tools that name `data/hands.jsonl` need hands of your own: the bot logs every ha
 | [`src/update`](src/update) | The updater |
 | [`src/web`](src/web) | The website |
 | [`src/solve`](src/solve), [`src/stats`](src/stats), [`src/book`](src/book) | River solver, statistics and opponent memory; the engine does not use them |
-| [`models`](models) | The trained nets |
+| [`models`](models) | The trained nets. `tools/build_nets.py` builds them into the program |
 | [`tools`](tools), [`deploy`](deploy) | Setup, release checks, services |
 | [`docs`](docs) | Guides and measurements |
 
@@ -210,4 +211,4 @@ Tools that name `data/hands.jsonl` need hands of your own: the bot logs every ha
 ## License
 
 MIT or Apache-2.0, at your option ([MIT](LICENSE-MIT), [Apache](LICENSE-APACHE)). The website's fonts, Barlow Condensed and
-Familjen Grotesk, are under the SIL Open Font License.
+Familjen Grotesk, are under the SIL Open Font License ([text](LICENSE-FONTS)).

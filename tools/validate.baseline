@@ -1,11 +1,11 @@
 lint_warnings 65
-tests_passed 232
+tests_passed 303
 tests_not_passed 0
 replay_41639 hands35204,unread6435,stuck56,unfinished3,otherpot2
-answers 1332.72219276428227559.34547424316413412.4513654708864320.733804702759
-think_0_cards_ms 286
-think_3_cards_ms 75
-think_4_cards_ms 57
-think_5_cards_ms 11
+answers -537.48953059315686559.44825994968414557.6255984306345853.752779006958
+think_0_cards_ms 676
+think_3_cards_ms 197
+think_4_cards_ms 135
+think_5_cards_ms 8
 solve_river_ms 204
 bot_kb 2994

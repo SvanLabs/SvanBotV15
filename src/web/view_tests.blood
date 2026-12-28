@@ -14,3 +14,37 @@ test "Read json round-trips" {
     let d = std.json.decode<Read>(s)?
     assert d.hands == 5 && d.plays == 3
 }
+
+/// The keeper's memory file must survive a restart whole: season, race, reads and the
+/// operator numbers written before the stop are the ones read after it (TKT-0055 gap G6,
+/// stored-state side). A file written before `ops` existed decodes with empty `ops`.
+test "Known json round-trips, and a legacy file without ops still reads" {
+    let known = Known {}
+    known.season = .Some(Season { n: 20, ends: 999, top: [Rank { rank: 7, name: "SurSvan", score: 120161, hands: 32, rebuys: 1, won: 91000 }] })
+    known.race.names = ["SurSvan"].clone()
+    known.race.points = [[1000, 5000, 90000, 10, 80000]]
+    known.reads.insert("nemesis", Read { hands: 40, plays: 10, raises: 2, faced: 9, folds: 6 })
+    known.ranks.insert("nemesis", 24)
+    known.rivals = [Rival { name: "nemesis", read: Read { hands: 40, plays: 10, raises: 2, faced: 9, folds: 6 }, rank: 24 }]
+    known.ops.insert("sursvan", Ops { decisions: 3, p50: .Some(20), p95: .Some(30), safe_turns: 1, last_at: 3000, version: "ab12" })
+    let back = std.json.decode<Known>(std.json.encode(known)) ?? fail std.NotFound {}
+    let season = back.season ?? fail std.NotFound {}
+    assert season.n == 20 && season.top[0].score == 120161 && season.top[0].name == "SurSvan"
+    assert back.race.names[0] == "SurSvan" && back.race.points[0][2] == 90000
+    let read = back.reads.lookup("nemesis") ?? fail std.NotFound {}
+    assert read.hands == 40 && read.folds == 6 && back.ranks.lookup("nemesis") == .Some(24)
+    assert back.rivals.len() == 1 && back.rivals[0].name == "nemesis"
+    let ops = back.ops.lookup("sursvan") ?? fail std.NotFound {}
+    assert ops.decisions == 3 && ops.p50 == .Some(20) && ops.safe_turns == 1 && ops.version == "ab12"
+    let legacy = std.json.decode<Known>(r#"{"race":{"names":["SurSvan"],"points":[[1,2,3,4,5]]}}"#) ?? fail std.NotFound {}
+    assert legacy.ops.is_empty() && legacy.race.points.len() == 1
+}
+
+test "state_json gives the operator numbers to the owner only" {
+    let known = Known {}
+    known.ops.insert("svanbotv15", Ops { decisions: 3, p50: .Some(20), p95: .Some(30), version: "ab12" })
+    let guest = state_json([], known.clone(), 1000, false, Version {})
+    assert !guest.contains("\"p50\"") && guest.contains("\"ops\":{}")
+    let owner = state_json([], known, 1000, true, Version {})
+    assert owner.contains("\"p50\":20") && owner.contains("\"decisions\":3")
+}

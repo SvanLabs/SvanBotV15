@@ -119,6 +119,24 @@ pub struct Rival {
     pub rank: u64 = 0,
 }
 
+/// Operator numbers for one bot, from its decision log: how fast it answers, and how often
+/// it played safe without thinking. Owner only; `tools/ops_panel.py` says the same from the
+/// command line.
+@derive(std.Json)
+pub struct Ops {
+    /// Decisions thought in the last hour.
+    pub decisions: i64 = 0,
+    /// Decision latency in milliseconds, nearest-rank percentiles over the last hour.
+    @std.Json(omit_empty: true) pub p50: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub p95: Option<i64> = .None,
+    @std.Json(omit_empty: true) pub p99: Option<i64> = .None,
+    /// Turns answered without thinking in the last hour.
+    pub safe_turns: i64 = 0,
+    /// Time of the newest decision left, Unix ms, 0 when there is none.
+    pub last_at: i64 = 0,
+    pub version: str = "",
+}
+
 /// What the keeper finds out: the season, how it went so far, and the other players.
 @derive(std.Json)
 pub struct Known {
@@ -131,6 +149,8 @@ pub struct Known {
     pub own: Map<str, Read> = Map.new<str, Read>(),
     /// Those we have seen most, most hands first.
     pub rivals: Vec<Rival> = [],
+    /// By lower-case bot name.
+    pub ops: Map<str, Ops> = Map.new<str, Ops>(),
 }
 
 @derive(std.Json)
@@ -145,6 +165,8 @@ struct Page {
     season: Option<Season>,
     race: Race,
     rivals: Vec<Rival>,
+    /// Operator numbers by lower-case bot name. Empty for a guest.
+    ops: Map<str, Ops>,
     version: Version,
 }
 
@@ -227,5 +249,6 @@ pub fn state_json(files: Vec<str>, known: Known, now: i64, owner: bool, version:
         bots.push(b)
     }
     let rivals: Vec<Rival> = if owner { known.rivals.clone() } else { [] }
-    std.json.encode(Page { now, owner, until, ended, bots, season: known.season.clone(), race: known.race.clone(), rivals, version: version.clone() })
+    let ops = if owner { known.ops.clone() } else { Map.new<str, Ops>() }
+    std.json.encode(Page { now, owner, until, ended, bots, season: known.season.clone(), race: known.race.clone(), rivals, ops, version: version.clone() })
 }

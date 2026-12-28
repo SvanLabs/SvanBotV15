@@ -8,6 +8,51 @@ test "count_hand on bad line does nothing" {
     assert reads.len() == 0
 }
 
+/// A hand line exactly as `docs/layout.md` defines it, optional fields included (TKT-0055
+/// gap G6: a format change must not silently break the reading of old lines). Three actions
+/// before the flop (`cuts`), then Cy checks, Ann bets, Bo folds to the bet and Cy calls:
+/// Ann played after the flop only as the bettor, so she raises 0 and faces nothing.
+const GOLDEN: str = r#"{"deal":{"btn":2,"seats":[[0,"Ann",990,10],[1,"Bo",980,20],[2,"Cy",1000,0]]},"bb":20,"b":"Td2s6d3hAs","a":[[2,"r",60],[0,"c",40],[1,"c",20],[2,"x",0],[0,"r",50],[1,"f",0],[2,"c",50]],"cuts":[3],"sd":{"0":"AhKs","2":"QdQc"},"won":[0],"t":1798430000000,"id":"hand-42","v":"ab12cd3","h":"AhKs","net":120}"#
+
+test "count_hand reads a golden layout line, optional fields and all" {
+    let reads = Map.new<str, Read>()
+    count_hand(mut reads, GOLDEN)
+    assert reads.len() == 3
+    let ann = reads.lookup("ann") ?? fail std.NotFound {}
+    let bo = reads.lookup("bo") ?? fail std.NotFound {}
+    let cy = reads.lookup("cy") ?? fail std.NotFound {}
+    assert ann.hands == 1 && ann.plays == 1 && ann.raises == 0 && ann.faced == 0 && ann.folds == 0
+    assert bo.hands == 1 && bo.plays == 1 && bo.raises == 0 && bo.faced == 1 && bo.folds == 1
+    assert cy.hands == 1 && cy.plays == 1 && cy.raises == 1 && cy.faced == 1 && cy.folds == 0
+}
+
+test "count_hand on a line cut short by a crash does nothing" {
+    let reads = Map.new<str, Read>()
+    count_hand(mut reads, GOLDEN[0..120])
+    assert reads.len() == 0
+    count_hand(mut reads, GOLDEN)
+    assert reads.len() == 3
+}
+
+/// The keeper feeds every line of the hand logs to `count_hand`, damaged ones included.
+/// Random garbage must count for nothing (or at most sane counts), never crash the reader,
+/// and never poison the next good line (TKT-0055 gap G3, stored-lines side).
+test "count_hand survives garbage lines" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    let reads = Map.new<str, Read>()
+    for _ in 0..200u64 {
+        let bytes = std.bytes.Bytes.new()
+        for _i in 0..r.below(300) { bytes.push_byte((32 + r.below(95)).to_u8()) }
+        count_hand(mut reads, bytes.to_str() ?? "")
+        for (_name, read) in reads.entries() {
+            assert read.hands >= 1 && read.plays <= read.hands && read.raises <= read.hands && read.folds <= read.faced
+        }
+    }
+    count_hand(mut reads, "not json at all {{{")
+    count_hand(mut reads, GOLDEN)
+    assert reads.lookup("ann") is .Some(_)
+}
+
 test "Read.with sums fields" {
     let a = Read { hands: 1, plays: 2, raises: 3, faced: 4, folds: 5 }
     let b = Read { hands: 10, plays: 20, raises: 30, faced: 40, folds: 50 }

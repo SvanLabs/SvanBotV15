@@ -143,15 +143,15 @@ def banner(t):
 
 
 def stats(t):
-    c = Canvas(1200, 140, "1,326 card combinations weighed for each opponent. 12,000 simulated samples at most per decision, within 1.5 seconds. "
-               "16 cores think on one decision by default. More than 280 tests in the repository.", t)
+    c = Canvas(1200, 140, "1,326 card combinations weighed for each opponent. 39,600 simulated samples at most per decision, within 1.5 seconds. "
+               "16 cores think on one decision by default. More than 300 tests in the repository.", t)
     c.rect(0, 0, 1200, 140, t["panel"])
     c.line(0, 139, 1200, 139, t["edge"], 1)
     tiles = [
         ("1,326", "card combinations weighed for each opponent", "policy.blood"),
-        ("12,000", "simulated samples at most per decision", "10 rounds of 1,200, 1.5 s limit"),
+        ("39,600", "simulated samples at most per decision", "33 rounds of 1,200, 1.5 s limit"),
         ("16", "cores think on one decision by default", "1 to 64 with SVAN_WORKERS"),
-        ("280+", "tests in the repository, run by blood test", "in the *_tests.blood files"),
+        ("300+", "tests in the repository, run by blood test", "in the *_tests.blood files"),
     ]
     for i, (num, cap, note) in enumerate(tiles):
         x = 36 + i * 294
@@ -223,7 +223,7 @@ def decide(t):
                "The example numbers are made up.", t)
     steps = (("1  Read the table", "Every bet, call and fold so far, and the habits of everyone still in."),
              ("2  Narrow the hands", "Of 1,326 possible hands, keep those that fit what each player did."),
-             ("3  Play it out", "Deal hands and cards, and play every option to the end: up to 12,000 times."),
+             ("3  Play it out", "Deal hands and cards, and play every option to the end: up to 39,600 times."),
              ("4  Compare", "Take the option that wins the most chips on average."))
     w, gap = 270, 26.6
     for i, (title, sub) in enumerate(steps):

@@ -24,6 +24,7 @@ from referee import Hand
 
 HANDS, BB, BOARDS, DEALS = 240, 20, 120, 110
 SPEED = os.environ.get('SPEED', 'quick')    # `live`: a whole round of thinking, as at the table, some five times slower
+TABLE = os.environ.get('TABLE')              # a file for the ranking of every board: faster, 450 MB of memory a job. The program makes it if it is missing
 KINDS = ('solid', 'caller', 'maniac', 'trapper', 'folder', 'balanced')
 DEPTHS = (100, 100, 250, 400)       # big blinds in front of everyone, one a set in turn
 
@@ -258,7 +259,7 @@ def shares(n, button, pot, value):
 
 class Seat:
     """Our program at the table, a line at a time."""
-    def __init__(s, program, reach): s.p = subprocess.Popen([program, '0', str(reach), SPEED], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    def __init__(s, program, reach): s.p = subprocess.Popen([program, '0', str(reach), SPEED] + ([TABLE] if TABLE else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
     def tell(s, line): s.p.stdin.write(line + '\n')
     def ask(s, line):
         s.tell(line); s.p.stdin.flush(); out = s.p.stdout.readline().split()

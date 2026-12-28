@@ -16,8 +16,8 @@ RestartSec=2
 UMask=0077
 NoNewPrivileges=yes
 # A leak or a runaway loop ends this program and systemd starts it again, before it can take the
-# computer with it. It uses about 80 MB.
-MemoryMax=2G
+# computer with it. It uses about 3.6 GB, nearly all of it the ranking of every board, one copy a bot.
+MemoryMax=22G
 TasksMax=256
 LimitCORE=0
 # It never needs to change the system, only its own folder.

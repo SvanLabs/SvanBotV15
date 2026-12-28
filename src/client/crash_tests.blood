@@ -1,0 +1,62 @@
+/// A bot that stops in the middle of its turn and starts again. The helpers are copies of the ones in
+/// session_tests.blood, which are private there.
+namespace svan.client
+
+priv fn c_feed(mut s: Session, text: str) -> Vec<Out> { s.handle(text, 1_000) }
+
+priv fn c_sent(outs: Vec<Out>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in outs {
+        if o is .Send(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+priv fn c_seated() -> Session {
+    let s = Session.new(5000, "t")
+    let _ = s.connected(0)
+    let _ = c_feed(mut s, r#"{"type":"lobby_joined","position":1}"#)
+    let _ = c_feed(mut s, r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":2,"name":"me","stack":2000},{"seat":4,"name":"carol","stack":3000}]}"#)
+    s
+}
+
+priv fn c_dealt() -> Session {
+    let s = c_seated()
+    let _ = c_feed(mut s, r#"{"type":"hand_start","hand_id":"h1","table_id":"t1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)
+    let _ = c_feed(mut s, r#"{"type":"hole_cards","hand_id":"h1","cards":["Ah","Kd"]}"#)
+    let _ = c_feed(mut s, r#"{"type":"player_action","hand_id":"h1","table_id":"t1","seat":0,"name":"alice","action":"raise","amount":60,"street":"preflop","stack":1940,"stack_before":2000,"stack_after":1940,"pot":90}"#)
+    s
+}
+
+priv fn c_blind() -> Session {
+    let s = Session.new(5000, "t")
+    let _ = s.connected(0)
+    let _ = c_feed(mut s, r#"{"type":"error","code":"already_seated","table_id":"t1"}"#)
+    let _ = c_feed(mut s, r#"{"type":"resync_response","table_id":"t1","to_table_seq":7,"replayed_events":[{"type":"hand_start","hand_id":"h1","table_seq":5,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h1","table_seq":7,"seat":0,"action":"raise","amount":60,"stack_before":2000,"stack_after":1940,"pot":90}],"snapshot":{"hand_id":"h1","street":"preflop","dealer_seat":0,"big_blind":20,"pot":90,"actor_seat":2,"seats":[{"seat":0,"name":"alice","stack":1940,"bet":60,"in_hand":true},{"seat":2,"name":"me","stack":1990,"bet":10,"in_hand":true},{"seat":4,"name":"carol","stack":2980,"bet":20,"in_hand":true}],"hero":{"seat":2}}}"#)
+    s
+}
+
+priv const C_TURN: str = r#"{"type":"your_turn","hand_id":"h1","turn_token":"k1","valid_actions":[{"action":"fold"},{"action":"call","amount":50},{"action":"raise","min":100,"max":2000},{"action":"all_in","amount":2000}],"pot":90,"community_cards":[],"players":[{"seat":0,"name":"alice","stack":1940},{"seat":2,"name":"me","stack":1990},{"seat":4,"name":"carol","stack":2980}]}"#
+
+priv const C_BLIND_TURN: str = r#"{"type":"your_turn","hand_id":"h1","table_id":"t1","table_seq":9,"turn_token":"k9","valid_actions":[{"action":"fold"},{"action":"call","amount":50},{"action":"raise","min":100,"max":2000}],"pot":90,"community_cards":[]}"#
+
+priv fn c_thinks(outs: Vec<Out>) -> bool {
+    for o in outs {
+        if o is .Think(_) { return true }
+    }
+    false
+}
+
+test "a crash before the answer is sent: the restarted bot answers once, with the saved cards" {
+    let s = c_dealt()
+    let outs = c_feed(mut s, C_TURN)
+    assert c_sent(outs).is_empty()
+    let picture = s.view("me", 5, false)
+    let again = c_blind()
+    again.recall(picture)
+    let thought = c_feed(mut again, C_BLIND_TURN)
+    assert c_sent(thought).is_empty()
+    assert c_thinks(thought)
+    let answered = c_sent(again.answer(.Call))
+    assert answered.len() == 1 && answered[0].contains(r#""turn_token":"k9""#)
+}

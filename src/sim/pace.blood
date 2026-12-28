@@ -61,20 +61,24 @@ priv fn pace(mut e: svan.engine.Engine, s: svan.api.Spot, times: u64, workers: u
     "${samples * 1_000_000 / all} hands/s, ${samples / times} a decision, p50 $half ms, p95 $slow ms, print $print"
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } { work()? }
 }
 
-priv fn work() needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn work() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() < 3 {
-        std.sys.Stdio.write_out("pace <times> <patience in ms> <workers>..\n")?
+        std.sys.Stdio.write_out("pace <times> <patience in ms> <workers, or atlas>..\n")?
         return
     }
     let times = std.num.max(std.num.parse_u64(args[0]) ?? 5, 1)
+    let table = false
     for a in 2..args.len() {
+        // From here on with every board looked up in memory.
+        if args[a] == "atlas" { table = true; continue }
         let workers = std.num.parse_u64(args[a]) ?? 0
         let e = svan.engine.Engine.new()
+        if table { e.look_up(move svan.engine.Atlas.keep(svan.engine.Combos.new(), "target/atlas.bin")?) }
         e.patience_ms = std.num.parse_u64(args[1]) ?? 1500
         for s in spots() {
             std.sys.Stdio.write_out("$workers workers, ${s.board.len()} cards: ${pace(mut e, s, times, workers)}\n")?

@@ -164,6 +164,36 @@ priv fn recent_json(recent: Vec<Recent>) -> str {
     array(out)
 }
 
+/// Takes the totals and the last hands back from a `view` this program wrote. Leaving the table sets what
+/// was won there to nothing, as always.
+fn Session.recall_counts(mut s: Session, v: std.json.Value) {
+    let hands = int_of(v, "hands") ?? 0
+    let here = int_of(v, "here_hands") ?? 0
+    // The largest numbers a season can bring are far below this; a damaged file must not trap a sum later.
+    let most: i64 = 1_000_000_000_000
+    if hands < 0 || hands > most || here < 0 || here > hands { return }
+    s.hands = hands.to_u64()
+    s.net = std.num.clamp(int_of(v, "net") ?? 0, -most, most)
+    s.here_hands = here.to_u64()
+    s.here_net = std.num.clamp(int_of(v, "here_net") ?? 0, -most, most)
+    let kept: Vec<Recent> = []
+    if v.get_view("recent") is .Some(list) {
+        for i in 0u64..std.num.min(list.len(), RECENT_HANDS) {
+            let .Some(r) = list.at_view(i) else { break }
+            let end = str_of(r, "end")
+            // Written out again as fields, so only what we can have written ourselves gets through.
+            let hole = svan.poker.cards_text((svan.poker.parse_cards(str_of(r, "hole")) ?? []).view_of())
+            let board = svan.poker.cards_text((svan.poker.parse_cards(str_of(r, "board")) ?? []).view_of())
+            if str_of(r, "id").is_empty() || (end != "fold" && end != "won" && end != "show") { continue }
+            kept.push(Recent {
+                at: int_of(r, "at") ?? 0, id: str_of(r, "id"),
+                rest: "\"net\":${int_of(r, "net") ?? 0},\"hole\":\"$hole\",\"board\":\"$board\",\"pot\":${int_of(r, "pot") ?? 0},\"end\":\"$end\"",
+            })
+        }
+    }
+    s.recent = kept
+}
+
 /// The finished hand's line for the website, and what we won or lost in it.
 priv fn result_json(net: i64, record: svan.api.Record) -> str {
     let winners: Vec<str> = []

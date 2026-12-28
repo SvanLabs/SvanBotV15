@@ -53,15 +53,8 @@ number tests_not_passed "$(sed -n 's/.* failed=\([0-9]*\) skipped=\([0-9]*\) ref
 run bot-check target/svan --check && ok "the bot plays a spot by itself"
 run web-check env SVAN_PAGE=src/web/page target/svan-web --check && ok "the page is whole"
 run page-check node tools/page_check.mjs && ok "the page lets no stranger's text become HTML"
-for n in "policy learned" "own instinct"; do
-    set -- $n
-    # The net built into the program is the one in models/, which is the one that was measured.
-    python3 -I - "models/$1.net" "src/engine/$2.blood" <<'P' && ok "models/$1.net is the net built in" || fail "models/$1.net is not the net built in"
-import sys
-net=open(sys.argv[1]).read().split(); code=open(sys.argv[2]).read(); at=code.index('"')+1
-sys.exit(net != code[at:code.rindex('"')].replace('\\n','\n').split())
-P
-done
+# The nets built into the program are the ones in models/, which are the ones that were measured.
+run nets tools/build_nets.py check && ok "$(tail -1 "$log/nets.log")"
 
 # Cards, betting rules and side pots against a second opinion that shares no code with ours.
 run referee tools/referee.py target/v-referee 100000 && ok "the referee agrees: $(grep -c " 0 wrong" "$log/referee.log") of 2 parts"
@@ -70,8 +63,10 @@ tools/full_disk.sh target/v-full >"$log/full.log" 2>&1; case $? in 0) ok "a full
 
 # The real program at five tables of a venue of our own: rubbish at one table, and lines cut in the middle of answers.
 tools/pretend_venue.py target/svan cut 75 >"$log/cut.log" 2>&1 & cut=$!
+tools/pretend_venue.py target/svan kill 90 >"$log/kill.log" 2>&1 & kill=$!
 run rubbish tools/pretend_venue.py target/svan rubbish 40 && ok "rubbish at one table, the others play on: $(sed -n 's/.*hands in all: //p' "$log/rubbish.log") hands"
 wait "$cut" && ok "lines cut in the middle of an answer: every turn answered once" || fail "lines cut in the middle of an answer: $(grep FAULT "$log/cut.log" | head -1)"
+wait "$kill" && ok "killed in the middle of a hand: every turn answered once, every whole hand logged once" || fail "killed in the middle of a hand: $(grep FAULT "$log/kill.log" | head -1)"
 
 if [ -s "$hands" ]; then
     echo "== the same answers as before, on $hands"
@@ -89,7 +84,8 @@ else
     warn "no hands at $hands: tools/setup.sh fetches them. Replaying and comparing were left out"
 fi
 
-run pace target/v-pace 3 1500 1 4
+# With the table of boards, as the bots play, and without a time limit: one core is cut off before four are.
+run pace target/v-pace 3 60000 atlas 1 4
 prints() { sed -n "s/^$1 workers.*print //p" "$log/pace.log" | tr '\n' ' '; }
 [ -n "$(prints 1)" ] && [ "$(prints 1)" = "$(prints 4)" ] && ok "one core or four: the same answers" || fail "the number of cores changes the answers"
 number answers "$(prints 1 | tr -d ' ')" play

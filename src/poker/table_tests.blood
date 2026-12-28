@@ -149,3 +149,98 @@ test "limpers and raises before the flop are counted there, and only there" {
     t.call()
     assert t.limpers == 1
 }
+
+/// Payout over commitments no dealt hand produces: zero-chip live players, folded players
+/// who put in the most, tied hand values. Whatever the layers, the chips are conserved,
+/// nobody is paid below zero, and a folded player is never paid (TKT-0055 gap G2).
+test "payout keeps every committed chip, over arbitrary commitments" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..500u64 {
+        let n = 2 + r.below(5)
+        let t = six(100000)
+        t.n = n
+        let committed: i32 = 0
+        let total_in: [i32; 6] = [0i32; 6]
+        let folded: u32 = 0
+        let value: [u32; 6] = [0u32; 6]
+        for i in 0..n {
+            // Seat 0 is live (below) and always committed chips: with no live stake at all
+            // there is no layer to pay folded chips into, a state no dealt hand reaches.
+            total_in[i] = if i > 0 && r.below(4) == 0 { 0 } else { 1 + r.below(2000).to_i32() }
+            committed += total_in[i]
+            // Seats 0 and 1 always stay live, so at least two players can be paid.
+            if i >= 2 && r.below(3) == 0 { folded |= bit(i) }
+            value[i] = r.below(3).to_u32()
+        }
+        t.total_in = total_in
+        t.folded = folded
+        t.pot = committed
+        t.button = r.below(n)
+        let got = t.payout(value)
+        let paid: i32 = 0
+        for i in 0..6u64 {
+            assert got[i] >= 0
+            if i < n {
+                paid += got[i]
+                if !t.live(i) { assert got[i] == 0 }
+            } else { assert got[i] == 0 }
+        }
+        assert paid == committed
+    }
+}
+
+/// Every step of a hand, not just the end: the pot is exactly what everyone committed, no
+/// chip is created or destroyed, nobody has put in more this street than the high bet, and
+/// whoever is to act really can (TKT-0055 gap G2, betting-rule state machine). The blind
+/// posts are 10/20 with a 20 big blind, as in the random-hand test above.
+priv fn invariants(t: Table, initial: i32) {
+    let committed: i32 = 0
+    let chips: i32 = 0
+    let most: i32 = 0
+    for i in 0..t.n {
+        committed += t.total_in[i]
+        chips += t.stack[i] + t.total_in[i]
+        if t.street_in[i] > most { most = t.street_in[i] }
+        assert t.stack[i] >= 0 && t.street_in[i] >= 0 && t.total_in[i] >= 0
+    }
+    assert t.pot == committed && chips == initial && most <= t.high
+    if t.actor < t.n { assert t.can_act(t.actor) && t.to_call() >= 0 }
+}
+
+test "random hands keep their invariants at every step" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..200u64 {
+        let n = 2 + r.below(5)
+        let stacks: [i32; 6] = [0i32; 6]
+        let posts: [i32; 6] = [0i32; 6]
+        let initial: i32 = 0
+        for i in 0..n {
+            stacks[i] = 1 + r.below(if r.below(2) == 0 { 200 } else { 5000 }).to_i32()
+            initial += stacks[i]
+        }
+        let button = r.below(n)
+        let sb = if n == 2 { button } else { (button + 1) % n }
+        posts[sb] = 10
+        posts[(sb + 1) % n] = 20
+        let t = Table.deal(stacks[0..n], posts[0..n], button, 20)
+        invariants(t, initial)
+        let steps: u64 = 0
+        loop {
+            while t.actor < t.n {
+                steps += 1
+                assert steps < 400
+                let pick = r.below(10)
+                if pick < 2 && t.to_call() > 0 { t.fold() }
+                else if pick < 7 || !t.can_raise() { t.call() }
+                else {
+                    let room = (t.max_to() - t.min_to()).to_u64()
+                    t.raise_to(t.min_to() + r.below(room / 4 + 1).to_i32())
+                }
+                invariants(t, initial)
+            }
+            if t.won_early() || t.street == 3 { break }
+            t.next_street()
+            invariants(t, initial)
+        }
+    }
+}

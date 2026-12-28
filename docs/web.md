@@ -46,8 +46,10 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
 - The table page shows what a bot has: season chips, chips at the table, and the bank (season chips off the
   table). The client counts the bank from the venue's `season/me` and moves chips in and out of it as the bot
   sits down and leaves. How our own bots play (`own` in `known.json`) is for the owner only, like our cards.
-- **Since the program last started** (the Bots box, Latest hands): the client's own `hands` and `net`. They start
-  again at 0 with every restart, so they are not "today".
+- **This season** (the Bots box, All our bots): hands and chips won from the venue's standings, so no restart touches them.
+  Until a bot stands there, the client's own `hands` and `net` are shown.
+- **Latest hands**, the moments and the result at the table: the client's own. After a restart it goes on from its last
+  `live/<bot>.json`, so an update loses nothing. Only a missing or damaged file starts them at nothing.
 - **An hour**: the change in the standings over the last day at most, once there is an hour of them. Before that, the
   time between the bot's latest hands.
 - The curve and the graph come from `race` in `known.json`: a point every half hour, started over each season.

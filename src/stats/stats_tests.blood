@@ -129,3 +129,125 @@ test "sequential test has no verdict on no data" {
     let s = Sequential.new(0.05, 2.0, 0.0)
     assert Sequential.verdict(mut s, Running.new()) == 0
 }
+
+/// The verdict's bound is symmetric: negating every value and the threshold negates the
+/// mean and flips the verdict (1 becomes -1, 0 stays 0). Guards the two comparisons in
+/// `Sequential.verdict` against a flipped sign on either side (TKT-0055 gap G2).
+test "sequential verdict flips sign under negation" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    for _ in 0..200u64 {
+        let alpha = (1 + r.below(20)).to_f64() / 100.0
+        let range = (1 + r.below(40)).to_f64() * 0.25
+        let threshold = (r.below(41).to_i64() - 20).to_f64() * 0.25
+        let run = Running.new()
+        let neg = Running.new()
+        for _i in 0..1 + r.below(200) {
+            let x = (r.below(2001).to_i64() - 1000).to_f64() / 100.0
+            Running.add(mut run, x)
+            Running.add(mut neg, -x)
+        }
+        let s = Sequential.new(alpha, range, threshold)
+        let flipped = Sequential.new(alpha, range, -threshold)
+        assert Sequential.verdict(mut s, run) == -Sequential.verdict(mut flipped, neg)
+        assert s.looks == 1 && flipped.looks == 1
+    }
+    // No data stays undecided on either side.
+    let s = Sequential.new(0.05, 2.0, 3.0)
+    let flipped = Sequential.new(0.05, 2.0, -3.0)
+    assert Sequential.verdict(mut s, Running.new()) == 0 && Sequential.verdict(mut flipped, Running.new()) == 0
+}
+
+/// Welford's online update must agree with the plain two-pass computation over the same
+/// stream, and adding a constant to every value must move only the mean (TKT-0055 gap G2).
+/// The hand-worked examples above pin one stream; this pins the algebra on any stream.
+test "running mean and variance match the two-pass computation on any stream" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    for _ in 0..200u64 {
+        let n = 2 + r.below(200)
+        let xs: Vec<f64> = []
+        let sum: f64 = 0.0
+        for _i in 0..n {
+            let x = (r.below(2001).to_i64() - 1000).to_f64() / 100.0
+            xs.push(x)
+            sum += x
+        }
+        let mean = sum / n.to_f64()
+        let ss: f64 = 0.0
+        for x in xs { ss += (x - mean) * (x - mean) }
+        let run = Running.new()
+        let shifted = Running.new()
+        for x in xs {
+            Running.add(mut run, x)
+            Running.add(mut shifted, x + 37.5)
+        }
+        assert near(run.mean, mean, 1e-9)
+        assert near(Running.variance(run), ss / (n - 1).to_f64(), 1e-9)
+        assert near(shifted.mean, mean + 37.5, 1e-9)
+        assert near(Running.variance(shifted), Running.variance(run), 1e-9)
+    }
+}
+
+/// CUSUM drift, exactly: parameters are multiples of 0.25 (exact in binary floating point),
+/// so the sums are exact too. At the slack drift nothing accumulates; above it the alarm
+/// fires on the first step whose evidence passes the limit, and not one step earlier
+/// (TKT-0055 gap G2). Random streams keep both sums non-negative, and a passed limit
+/// always means the alarm is set.
+test "cusum alarms exactly when the drift evidence passes the limit" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    for _ in 0..200u64 {
+        let target = (r.below(41).to_i64() - 20).to_f64() * 0.25
+        let slack = (1 + r.below(8)).to_f64() * 0.25
+        let drift = (1 + r.below(8)).to_f64() * 0.25
+        let limit = (1 + r.below(40)).to_f64() * 0.25
+        // At the slack drift, up never grows.
+        let calm = Cusum.new(target, slack, limit)
+        for _i in 0..100u64 { Cusum.add(mut calm, target + slack) }
+        assert calm.up == 0.0 && !calm.alarm
+        // Above it, up grows by exactly the excess drift each step.
+        let steps = (limit / drift).to_i64() + 1
+        let up_chart = Cusum.new(target, slack, limit)
+        for k in 1..steps + 1 {
+            Cusum.add(mut up_chart, target + slack + drift)
+            assert up_chart.up == k.to_f64() * drift
+            assert up_chart.alarm == (k == steps)
+        }
+        // And symmetrically downwards.
+        let down_chart = Cusum.new(target, slack, limit)
+        for k in 1..steps + 1 {
+            Cusum.add(mut down_chart, target - slack - drift)
+            assert down_chart.down == k.to_f64() * drift
+            assert down_chart.alarm == (k == steps)
+        }
+        // Random stream: the sums never go negative, and crossing always alarms.
+        let wild = Cusum.new(target, slack, limit)
+        for _i in 0..200u64 {
+            let x = (r.below(2001).to_i64() - 1000).to_f64() / 100.0
+            Cusum.add(mut wild, x)
+            assert wild.up >= 0.0 && wild.down >= 0.0
+            if wild.up > limit || wild.down > limit { assert wild.alarm }
+        }
+    }
+}
+
+/// An exponentially weighted mean is a convex combination of what it has seen, so it can
+/// never leave the range of its inputs, for any weight in (0, 1] (TKT-0055 gap G2). The
+/// bound carries a 1e-12 slack: in floating point the update can round one ulp past an
+/// extreme it already equals (seen in practice: 6.1200000000000010 over a max of
+/// 6.1200000000000001), which is rounding, not the mean escaping its inputs.
+test "ewma stays within the seen range" (seed: u64) {
+    let r = svan.poker.Rng.new(seed)
+    for _ in 0..200u64 {
+        let e = Ewma.new((1 + r.below(10)).to_f64() / 10.0)
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        for i in 0..50u64 {
+            let x = (r.below(2001).to_i64() - 1000).to_f64() / 100.0
+            if i == 0 { lo = x; hi = x } else {
+                if x < lo { lo = x }
+                if x > hi { hi = x }
+            }
+            Ewma.add(mut e, x)
+            assert e.value >= lo - 1e-12 && e.value <= hi + 1e-12
+        }
+    }
+}
