@@ -1,0 +1,144 @@
+/// Where our chips come from: every hand in the logs counted once, by bot, place at the table, stack, how
+/// far we went in it, version and day. The keeper reads what is new every two minutes and leaves the result
+/// in `<data>/web/stats.json`; a new start counts from the beginning. For the owner.
+namespace svan.web
+
+/// What some hands brought, in big blinds. The squares give the interval.
+@derive(Copy)
+struct Sum {
+    hands: u64 = 0,
+    chips: i64 = 0,
+    won: f64 = 0.0,
+    square: f64 = 0.0,
+    /// When the last of them ended.
+    last: i64 = 0,
+}
+
+fn Sum.add(mut s: Sum, chips: i64, bb: i64, at: i64) {
+    let x = chips.to_f64() / std.num.max(bb, 1).to_f64()
+    s.hands += 1
+    s.chips += chips
+    s.won += x
+    s.square += x * x
+    s.last = std.num.max(s.last, at)
+}
+
+/// Big blinds won per 100 hands, and half the width of its 95% interval. 0 for fewer than two hands.
+fn Sum.rate(s: Sum) -> (f64, f64) {
+    if s.hands < 2 { return (0.0, 0.0) }
+    let n = s.hands.to_f64()
+    let mean = s.won / n
+    let spread = std.f64.sqrt(std.f64.max(s.square / n - mean * mean, 0.0) / (n - 1.0))
+    (mean * 100.0, spread * 196.0)
+}
+
+pub struct Stats {
+    /// "place BTN", "bot svanar" and so on: the group, a space, the row.
+    rows: Map<str, Sum> = Map.new<str, Sum>(),
+    /// How far each log was read, in bytes.
+    seen: Map<str, u64> = Map.new<str, u64>(),
+    /// Hands whose result the log can't tell, and lines that are no hand of ours.
+    unknown: u64 = 0,
+    bad: u64 = 0,
+    /// Hands without a time: they may belong to the season before.
+    undated: u64 = 0,
+    /// When the season began. Older hands don't count.
+    from: i64 = 0,
+}
+
+fn Stats.put(mut s: Stats, row: str, chips: i64, bb: i64, at: i64) {
+    let sum = s.rows.lookup(row) ?? Sum {}
+    sum.add(chips, bb, at)
+    s.rows.insert(row.clone(), sum)
+}
+
+/// The stack that can be won or lost, in big blinds: ours or the largest other one, if that is less.
+fn depth(h: svan.api.Record, me: u64) -> str {
+    let other: i64 = 0
+    for i in 0..h.players.len() { if i != me { other = std.num.max(other, h.players[i].stack) } }
+    let deep = std.num.min(other, h.players[me].stack) / std.num.max(h.big_blind, 1)
+    if deep < 50 { "under 50" } else if deep < 100 { "50 to 100" } else if deep < 200 { "100 to 200" } else { "over 200" }
+}
+
+/// The last street we were in the hand.
+fn reached(h: svan.api.Record, me: u64) -> str {
+    let names: [str; 4] = ["Before the flop", "Flop", "Turn", "River"]
+    for a in h.acts { if a.seat == h.players[me].seat && a.kind is .Fold { return names[std.num.min(a.street.to_u64(), 3)].clone() } }
+    if h.board.len() < 3 { return names[0].clone() }
+    if h.shown.is_empty() { names[std.num.min(h.board.len() - 2, 3)].clone() } else { "Showdown" }
+}
+
+/// Counts one line of a log. `ours` are our bots' names in lower case.
+fn Stats.count(mut s: Stats, line: str, ours: Vec<str>) {
+    let read = try svan.engine.read_hand(std.bytes.of_str(line).view_of())
+    let .Ok(h) = move read else {
+        s.bad += 1
+        return
+    }
+    let me: Option<u64> = .None
+    for i in 0..h.players.len() { if ours.contains(std.text.lower(h.players[i].name)) { me = .Some(i) } }
+    let .Some(hero) = me else {
+        s.bad += 1
+        return
+    }
+    let c = std.json.Cursor.new(line)
+    let at = c.i64_or("t", 0) ?? 0
+    if at <= 0 { s.undated += 1 }
+    if at <= 0 || at < s.from { return }
+    let known = c.i64_or("net", std.i64.MIN) ?? std.i64.MIN
+    let result: Option<i64> = if known > std.i64.MIN { .Some(known) } else { svan.sim.results.net_of(h, hero) }
+    let .Some(chips) = result else {
+        s.unknown += 1
+        return
+    }
+    let bb = h.big_blind
+    s.put("all all", chips, bb, at)
+    s.put("bot ${std.text.lower(h.players[hero].name)}", chips, bb, at)
+    s.put("place ${place_of(h, hero)}", chips, bb, at)
+    s.put("stack ${depth(h, hero)}", chips, bb, at)
+    s.put("until ${reached(h, hero)}", chips, bb, at)
+    s.put("players ${h.players.len()}", chips, bb, at)
+    let version = c.str_or("v", "") ?? ""
+    if version.len() >= 7 { s.put("version ${version[0..7]}", chips, bb, at) }
+    s.put("day ${std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000 })[0..10]}", chips, bb, at)
+}
+
+/// Counts what is new in the logs since `from`, the beginning of the season. With a new season it starts over.
+pub fn Stats.catch_up(mut s: Stats, data: str, ours: Vec<str>, from: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if from != s.from { s = Stats { from } }
+    for e in std.sys.Fs.list(data)? {
+        if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
+        let at = s.seen.lookup(e.name) ?? 0
+        let fd: std.os.Fd = std.sys.Fs.open("$data/${e.name}", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        loop {
+            let buf = std.bytes.Bytes.new()
+            if std.sys.Fs.read_at(fd, at, CHUNK, mut buf)? == 0 { break }
+            let from: u64 = 0
+            let b = buf.view_of()
+            for i in 0u64..b.len {
+                if b[i] != 10 { continue }
+                let line = std.text.from_utf8_slice(b[from..i]) ?? ""
+                if !line.is_empty() { s.count(line, ours) }
+                from = i + 1
+            }
+            if from == 0 { break }
+            at += from
+        }
+        s.seen.insert(e.name.clone(), at)
+    }
+}
+
+/// `{"at":..,"unknown":..,"bad":..,"undated":..,"rows":[["place","BTN",hands,chips,rate,±,last],...]}`
+pub fn Stats.json(s: Stats, now: i64) -> str {
+    let rows: Vec<str> = []
+    for (name, sum) in s.rows.entries() {
+        let cut = name.find(" ") ?? continue
+        let (rate, width) = sum.rate()
+        let group = std.json.Value.Str { value: name[0..cut].clone() }.encode()
+        let row = std.json.Value.Str { value: name[cut + 1..name.len()].clone() }.encode()
+        rows.push("[$group,$row,${sum.hands},${sum.chips},${std.f64.round(rate).to_i64()},${std.f64.round(width).to_i64()},${sum.last}]")
+    }
+    rows.sort()
+    "{\"at\":$now,\"unknown\":${s.unknown},\"bad\":${s.bad},\"undated\":${s.undated},\"rows\":[${std.text.join(rows, ",")}]}"
+}

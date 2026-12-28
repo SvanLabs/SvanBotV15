@@ -31,6 +31,8 @@
     <a href="#table"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2" y="5" width="16" height="10" rx="5"/><path d="M8 10h4"/></svg>Table</a>
     <a href="#players"><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="6.500" r="3.500"/><path d="M3 17.500c.8-4 3.600-5.500 7-5.500s6.200 1.500 7 5.500"/></svg>Players</a>
     <a href="#hands"><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="3" y="3" width="8" height="12" rx="1.500"/><path d="M13 5.500h2.500A1.500 1.500 0 0 1 17 7v9a1.500 1.500 0 0 1-1.500 1.500H9"/></svg>Hands</a>
+    <a href="#stats"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 17V9m4.700 8V4m4.600 13v-6m4.700 6V7"/></svg>Stats</a>
+    <a href="#health"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 10.500h4l2-5.500 4 10 2-4.500h4"/></svg>Health</a>
     <a href="#updates"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 13V3m0 0L6 7m4-4 4 4M3 13v4h14v-4"/></svg>Updates<i id="mark" hidden></i></a>
   </nav>
   <p id="line" role="status">Connecting</p>
@@ -50,9 +52,13 @@
   <div class="halves">
     <div>
       <section class="box" id="season"><header><h2>Season</h2><p id="left"></p></header><p id="outlook"></p><div id="graph"></div></section>
-      <section class="box"><header><h2>Bots</h2><p>results this season</p></header><div id="crew"></div></section>
+      <section class="box"><header><h2>Bots</h2><p>results this season</p></header><div id="crew"></div><div id="idle"></div></section>
+      <section class="box" id="foesbox" hidden><header><h2>Best and worst at our tables</h2><p>chips won by others</p></header><div id="foes"></div></section>
     </div>
-    <section class="box" id="board"><header><h2>Leaderboard</h2><p id="asof"></p></header><div id="ranks"></div></section>
+    <div>
+      <section class="box" id="board"><header><h2>Leaderboard</h2><p id="asof"></p></header><div id="ranks"></div></section>
+      <section class="box" id="daybox" hidden><header><h2 id="dayname">Last day</h2><p id="daysub"></p></header><div id="day"></div></section>
+    </div>
   </div>
 </article>
 
@@ -71,15 +77,50 @@
 
 <article id="players" hidden>
   <h1 class="gone">Players</h1>
+  <dl class="tiles" id="usual" hidden></dl>
   <section class="box"><header><h2>At our tables now</h2><p id="nowsub"></p></header><div class="people" id="nowlist"></div></section>
+  <section class="box" id="mapbox" hidden><header><h2>Who plays how</h2><p>further right plays more hands, higher raises more; a bigger dot is more hands, blue is at our tables now</p></header><div id="map"></div></section>
   <section class="box"><header><h2>Players we have met</h2><p id="metsub"></p></header>
-    <div class="tools" id="tools"><input type="search" id="find" aria-label="Find a player" placeholder="Find a player" autocomplete="off"><div class="picks" id="sort" role="group" aria-label="Sort by"><button data-by="hands" aria-pressed="true">Most hands</button><button data-by="rank" aria-pressed="false">Best rank</button><button data-by="plays" aria-pressed="false">Plays most</button></div></div>
-    <div id="met"></div></section>
+    <div class="tools" id="tools"><input type="search" id="find" aria-label="Find a player" placeholder="Find a player" autocomplete="off"><div class="picks" id="sort" role="group" aria-label="Show"><button data-by="all" aria-pressed="true">Everyone</button><button data-by="sure" aria-pressed="false">30 hands or more</button><button data-by="now" aria-pressed="false">At our tables</button></div></div>
+    <div id="met"></div><button id="every" hidden></button></section>
 </article>
 
 <article id="hands" hidden>
   <h1 class="gone">Hands</h1>
-  <section class="box"><header><h2>Latest hands</h2><p id="handsub"></p></header><ol id="feed"></ol></section>
+  <section class="box" id="replay" hidden aria-label="Replay of a hand">
+    <header><h2 id="oncename"></h2><p id="oncesub"></p></header>
+    <div class="watch"><div id="again"></div><section class="box" id="then" aria-label="What the bot thought"></section></div>
+    <div class="reel"><button type="button" data-go="first" aria-label="To the start">&#8676;</button><button type="button" data-go="back">Back</button><button type="button" class="go" data-go="play" id="play">Play</button><button type="button" data-go="next">Next</button><button type="button" data-go="last" aria-label="To the end">&#8677;</button><input type="range" id="reel" min="0" value="0" aria-label="Action"><button type="button" data-go="close">Close</button></div>
+    <p class="say" id="stepped"></p>
+  </section>
+  <div class="tools"><div class="picks" id="handbots" role="group" aria-label="Bot"></div><div class="picks" id="handkinds" role="group" aria-label="Hands"></div></div>
+  <dl class="tiles" id="handtiles" hidden></dl>
+  <section class="box" id="handline" hidden><header><h2>Chips over these hands</h2></header><div id="handplot"></div></section>
+  <section class="box"><header><h2>Latest hands</h2><p id="handsub"></p></header><div id="feed"></div></section>
+  <section class="box" id="all" hidden><header><h2>All hands this season</h2><p id="allsub"></p></header>
+    <form class="tools sieve" id="sieve">
+      <label>Bot<select name="bot" id="whose"><option value="">All</option></select></label>
+      <label>Place<select name="place"><option value="">Any</option><option value="BTN">Button</option><option value="CO">Cutoff</option><option value="HJ">Hijack</option><option value="UTG">First to act</option><option value="SB">Small blind</option><option value="BB">Big blind</option></select></label>
+      <label>Ended by<select name="end"><option value="">Any way</option><option value="show">Showdown</option><option value="won">Everyone folded</option><option value="fold">We folded</option></select></label>
+      <label>Won or lost at least<input name="least" type="number" min="0" step="100" inputmode="numeric" placeholder="0"></label>
+      <label>Player<input name="player" type="search" autocomplete="off" placeholder="Any"></label>
+    </form>
+    <ol class="feed" id="past"></ol><p class="row"><button type="button" id="older" hidden>Older hands</button></p></section>
+</article>
+
+<article id="stats" hidden>
+  <h1 class="gone">Stats</h1>
+  <section class="box"><header><h2>Where the chips come from</h2><p id="statsub"></p></header><p class="dim" id="statnote"></p></section>
+  <div class="grids" id="grids"></div>
+</article>
+
+<article id="health" hidden>
+  <h1 class="gone">Health</h1>
+  <section class="box"><header><h2>Is everything all right?</h2><p id="healthsub"></p></header><ul class="lines checks" id="checks"></ul><p class="dim" id="healthnote"></p></section>
+  <div id="healthmore" hidden>
+    <section class="box"><header><h2>Thinking time</h2><p>over the last day</p></header><div id="times"></div></section>
+    <section class="box"><header><h2>Each bot's records</h2><p>over the last day</p></header><div id="records"></div></section>
+  </div>
 </article>
 
 <article id="updates" hidden>
@@ -103,4 +144,9 @@
     <p class="row"><button class="go">Unlock</button><button type="button" id="close">Cancel</button></p>
   </form>
 </dialog>
+<dialog id="player" aria-labelledby="whoname">
+  <header><div id="whohead"></div><button class="shut" aria-label="Close">Close</button></header>
+  <div id="whobody"></div>
+</dialog>
+<div id="tip" role="status" hidden></div>
 <script src="/page.js"></script>

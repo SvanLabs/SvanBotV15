@@ -1,79 +1,227 @@
-/// Counts how the others play, from the hand logs the client writes (`docs/layout.md`).
+/// Counts how everyone plays, from the hand logs the client writes (`docs/layout.md`): a hand
+/// becomes a small `Profile` of each player in it, and those add up.
 namespace svan.web
+
+/// How many shown hands and how many spans a profile keeps, and how long a span is.
+const SHOWN: u64 = 12
+const SPANS: u64 = 240
+const SPAN_MS: i64 = 3 * 3_600_000
+/// A player who has not folded.
+const NEVER: u64 = 9
 
 fn chips_at(v: std.json.Value, i: u64) -> i64 {
     if v.at_view(i) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
-}
-
-/// Two counts of the same player as one.
-fn Read.with(a: Read, b: Read) -> Read {
-    Read { hands: a.hands + b.hands, plays: a.plays + b.plays, raises: a.raises + b.raises, faced: a.faced + b.faced, folds: a.folds + b.folds }
 }
 
 /// What one player did in one hand.
 struct Turnout {
     seat: i64,
     name: str,
-    played: bool = false,
-    raised: bool = false,
-    faced: u64 = 0,
-    folds: u64 = 0,
-    /// Chips put in on this street.
+    /// Chips put in on this street, and in the whole hand.
     bet: i64 = 0,
+    put: i64 = 0,
+    /// The street of the fold.
+    out: u64 = NEVER,
+    one: Profile = Profile {},
 }
 
-priv fn turnouts(hand: std.json.Value) -> Vec<Turnout> fails { NotFound } {
-    let out: Vec<Turnout> = []
-    let seats = hand.get("deal")?.get("seats")?
+/// A logged hand while it is played over.
+struct Scene {
+    who: Vec<Turnout>,
+    bb: i64,
+    street: u64 = 0,
+    pot: i64 = 0,
+    /// Raises before the flop, and the seats of the first and the last to raise there.
+    raises: u64 = 0,
+    first: i64 = -1,
+    leader: i64 = -1,
+    /// Bets and raises on the flop, and whether the first was the leader's.
+    flop: u64 = 0,
+    led: bool = false,
+}
+
+/// Where `i` places after the button is, among `n` players: a place in `Profile.spots`.
+priv fn spot(i: u64, n: u64) -> u64 {
+    if i == n { return 3 }
+    if n == 2 || i == 2 { return 5 }
+    if i == 1 { return 4 }
+    if i + 1 == n { 2 } else if i + 2 == n { 1 } else { 0 }
+}
+
+priv fn scene(hand: std.json.Value) -> Scene fails { NotFound } {
+    let who: Vec<Turnout> = []
+    let deal = hand.get("deal")?
+    let seats = deal.get("seats")?
+    let button: i64 = if deal.get_view("btn") is .Some(b) { b.as_i64() ?? 0 } else { 0 }
+    let pot: i64 = 0
     for i in 0u64..seats.len() {
         let s = seats.at(i)?
-        out.push(Turnout { seat: chips_at(s, 0), name: s.at(1)?.as_str() ?? "", bet: chips_at(s, 3) })
+        let blind = chips_at(s, 3)
+        pot += blind
+        who.push(Turnout { seat: chips_at(s, 0), name: std.text.lower(s.at(1)?.as_str() ?? ""), bet: blind, put: blind })
     }
-    out
+    let n = who.len()
+    for i in 0u64..n {
+        // Seats go round: those behind the button come after everyone in front of it.
+        let after: u64 = 1
+        let mine = around(who[i].seat, button)
+        for t in who { if around(t.seat, button) < mine { after += 1 } }
+        who[i].one.hands = 1
+        who[i].one.spots[spot(after, n)].hands = 1
+    }
+    let bb: i64 = if hand.get_view("bb") is .Some(b) { b.as_i64() ?? 0 } else { 0 }
+    Scene { who, bb: std.num.max(1, bb), pot }
 }
 
-/// Adds one logged hand to `reads`. A line that is not a hand counts for nothing.
-pub fn count_hand(mut reads: Map<str, Read>, line: str) {
-    let who = try {
-        let hand = std.json.Value.parse(line)?
-        let who = turnouts(hand)?
-        let acts = hand.get("a")?
-        let cuts = hand.get("cuts")?
-        let street: u64 = 0
-        for i in 0u64..acts.len() {
-            while street < cuts.len() && i.to_i64() >= chips_at(cuts, street) {
-                street += 1
-                for t in mut who { t.bet = 0 }
-            }
-            let a = acts.at(i)?
-            act(mut who, street, chips_at(a, 0), a.at(1)?.as_str() ?? "", chips_at(a, 2))
-        }
-        who
-    } catch { _ => return }
-    for t in who {
-        let name = std.text.lower(t.name)
-        let r = reads.lookup(name) ?? Read {}
-        r.hands += 1
-        if t.played { r.plays += 1 }
-        if t.raised { r.raises += 1 }
-        r.faced += t.faced
-        r.folds += t.folds
-        reads.insert(name, r)
-    }
-}
+/// Seats to walk from the button to `seat`, a whole round for the button itself.
+priv fn around(seat: i64, button: i64) -> i64 { if seat > button { seat } else { seat + 1000 } }
 
-priv fn act(mut who: Vec<Turnout>, street: u64, seat: i64, kind: str, added: i64) {
+priv fn Scene.act(mut s: Scene, seat: i64, kind: str, added: i64) {
     let top: i64 = 0
-    for t in who { top = std.num.max(top, t.bet) }
-    for i in 0u64..who.len() {
-        if who[i].seat != seat { continue }
-        if street == 0 {
-            if added > 0 { who[i].played = true }
-            if kind == "r" || kind == "a" { who[i].raised = true }
-        } else if top > who[i].bet {
-            who[i].faced += 1
-            if kind == "f" { who[i].folds += 1 }
-        }
-        who[i].bet += added
+    for t in s.who { top = std.num.max(top, t.bet) }
+    let .Some(i) = s.who.find_index({ t => t.seat == seat }) else { return }
+    let owes = top - s.who[i].bet
+    let raise = added > owes
+    if s.street == 0 { s.early(i, kind, raise, added) } else { s.late(i, kind, raise, owes, added) }
+    if kind == "f" { s.who[i].out = s.street }
+    s.who[i].bet += added
+    s.who[i].put += added
+    s.pot += added
+}
+
+/// An action before the flop.
+priv fn Scene.early(mut s: Scene, i: u64, kind: str, raise: bool, added: i64) {
+    let seat = s.who[i].seat
+    if added > 0 { s.who[i].one.plays = 1 }
+    if added > 0 && !raise && s.raises == 0 { s.who[i].one.limps = 1 }
+    if s.raises == 1 && s.leader != seat {
+        s.who[i].one.could3 = 1
+        if raise { s.who[i].one.did3 = 1 }
     }
+    if s.raises == 2 && s.first == seat {
+        s.who[i].one.faced3 = 1
+        if kind == "f" { s.who[i].one.gave3 = 1 }
+    }
+    if !raise { return }
+    s.who[i].one.raises = 1
+    if s.raises == 0 {
+        s.first = seat
+        s.who[i].one.opens = 1
+        s.who[i].one.open_tenths = std.num.max(0, (s.who[i].bet + added) * 10 / s.bb).to_u64()
+    }
+    s.raises += 1
+    s.leader = seat
+}
+
+/// An action on the flop or later. `owes` is what a call costs.
+priv fn Scene.late(mut s: Scene, i: u64, kind: str, raise: bool, owes: i64, added: i64) {
+    let at = s.street - 1
+    if s.street == 1 { s.after_leader(i, kind, raise, owes) }
+    if owes > 0 {
+        s.who[i].one.streets[at].faced += 1
+        if kind == "f" { s.who[i].one.streets[at].folds += 1 } else if raise { s.who[i].one.streets[at].raises += 1 } else { s.who[i].one.streets[at].calls += 1 }
+    } else {
+        s.who[i].one.streets[at].free += 1
+        if raise { s.who[i].one.streets[at].bets += 1 }
+    }
+    if !raise { return }
+    if s.street == 1 { s.flop += 1 }
+    let part = (added - owes) * 100 / std.num.max(1, s.pot + owes)
+    let size: u64 = if part <= 40 { 0 } else if part <= 75 { 1 } else if part <= 110 { 2 } else { 3 }
+    s.who[i].one.sizes[size] += 1
+}
+
+/// Whether the last to raise before the flop bets it first, and who folds to that bet.
+priv fn Scene.after_leader(mut s: Scene, i: u64, kind: str, raise: bool, owes: i64) {
+    if owes == 0 && s.flop == 0 && s.who[i].seat == s.leader {
+        s.who[i].one.could_c = 1
+        if raise { s.who[i].one.did_c = 1 }
+        s.led = raise
+    }
+    if owes > 0 && s.flop == 1 && s.led {
+        s.who[i].one.faced_c = 1
+        if kind == "f" { s.who[i].one.gave_c = 1 }
+    }
+}
+
+/// Who saw which street, who showed down, and who won what.
+priv fn Scene.close(mut s: Scene, hand: std.json.Value) {
+    let board: str = if hand.get_view("b") is .Some(b) { b.as_str() ?? "" } else { "" }
+    let at: i64 = if hand.get_view("t") is .Some(t) { std.num.max(0, t.as_i64() ?? 0) } else { 0 }
+    let won: Vec<i64> = []
+    if hand.get_view("won") is .Some(w) { for i in 0u64..w.len() { won.push(chips_at(w, i)) } }
+    let left: u64 = 0
+    for t in s.who { if t.out == NEVER { left += 1 } }
+    let dealt: u64 = if board.len() < 6 { 0 } else { std.num.min(3, board.len() / 2 - 2) }
+    let share = s.prize(won)
+    for i in 0u64..s.who.len() {
+        let mine = won.contains(s.who[i].seat)
+        for street in 0u64..dealt { if s.who[i].out > street { s.who[i].one.streets[street].seen = 1 } }
+        if left > 1 && s.who[i].out == NEVER {
+            s.who[i].one.showdowns = 1
+            if mine { s.who[i].one.showwins = 1 }
+        }
+        if share is .Some((most, prize)) {
+            s.who[i].one.priced = 1
+            s.who[i].one.net = if mine { prize - most } else { -std.num.min(most, s.who[i].put) }
+        }
+        let held = shown_by(hand, s.who[i].seat)
+        let net = s.who[i].one.net
+        if !held.is_empty() { s.who[i].one.shown.push(Shown { at, hole: held, board: board.clone(), net }) }
+        for p in 0u64..6 {
+            if s.who[i].one.spots[p].hands == 0 { continue }
+            s.who[i].one.spots[p].plays = s.who[i].one.plays
+            s.who[i].one.spots[p].raises = s.who[i].one.raises
+        }
+        if at == 0 { continue }
+        s.who[i].one.first = at
+        s.who[i].one.last = at
+        let one = Span { at: at - at % SPAN_MS, hands: 1, plays: s.who[i].one.plays, raises: s.who[i].one.raises, net }
+        s.who[i].one.spans.push(one)
+    }
+}
+
+/// What each winner put in, and got back. The log says who won but not how much, so a hand
+/// whose winners put in different amounts (side pots) has no price; neither has one we saw half of.
+priv fn Scene.prize(s: Scene, won: Vec<i64>) -> Option<(i64, i64)> {
+    let most: i64 = -1
+    for t in s.who {
+        if !won.contains(t.seat) { continue }
+        if most >= 0 && t.put != most { return .None }
+        most = t.put
+    }
+    if most <= 0 { return .None }
+    let pot: i64 = 0
+    for t in s.who { pot += std.num.min(most, t.put) }
+    .Some((most, pot / won.len().to_i64()))
+}
+
+priv fn shown_by(hand: std.json.Value, seat: i64) -> str {
+    let .Some(all) = hand.get_view("sd") else { return "" }
+    if all.get_view("$seat") is .Some(held) { held.as_str() ?? "" } else { "" }
+}
+
+/// Adds one logged hand to `people`, by lower-case name. A line that is not a hand counts for nothing.
+pub fn count_hand(mut people: Map<str, Profile>, line: str) {
+    let s = try { play(std.json.Value.parse(line)?)? } catch { _ => return }
+    for t in s.who {
+        let at = people.ensure(t.name.clone(), Profile {})
+        people.with_value_mut(at) { mut p => p.add(t.one) }
+    }
+}
+
+priv fn play(hand: std.json.Value) -> Scene fails { NotFound } {
+    let s = scene(hand)?
+    let acts = hand.get("a")?
+    let cuts = hand.get("cuts")?
+    for i in 0u64..acts.len() {
+        while s.street < std.num.min(3, cuts.len()) && i.to_i64() >= chips_at(cuts, s.street) {
+            s.street += 1
+            for j in 0u64..s.who.len() { s.who[j].bet = 0 }
+        }
+        let a = acts.at(i)?
+        s.act(chips_at(a, 0), a.at(1)?.as_str() ?? "", chips_at(a, 2))
+    }
+    s.close(hand)
+    s
 }

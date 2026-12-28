@@ -152,6 +152,93 @@ function rhythm(b) {
 
 const luck = hands => hands < 1000 ? "too few hands to tell skill from luck" : hands < 10000 ? "luck still weighs a lot" : "";
 
+/* ---- tables and charts ---- */
+// Every table on the page: a click on a column's name sorts by it, a second click turns it round. `columns` are
+// { name, get (what it sorts by), show (its HTML), left, up (smallest first), wide (not on a phone), hint }.
+const sorts = new Map(), tables = new Map();
+function table(id, columns, rows, { by = null, key, kind = () => "", most = Infinity, none = "Nothing yet." }) {
+  tables.set(id, { columns, again: () => table(id, columns, rows, { by, key, kind, most, none }) });
+  if (!rows.length) { draw(el(id), `<p class="dim">${none}</p>`); return; }
+  const sort = sorts.get(id) ?? (by === null ? null : { at: by, down: !columns[by].up });
+  const list = sort ? sorted(rows, columns[sort.at].get, sort.down) : rows;
+  const cls = c => `${c.left ? "l" : ""} ${c.wide ? "wide" : ""} ${c.cls ?? ""}`.trim();
+  const head = columns.map((c, i) => `<th scope="col" class="${cls(c)}"${sort?.at === i ? ` aria-sort="${sort.down ? "descending" : "ascending"}"` : ""}>${c.get ? `<button data-sort="${i}" data-table="${id}"${c.hint ? ` data-tip="${esc(c.hint)}"` : ""}>${c.name}</button>` : c.name}</th>`).join("");
+  const body = list.slice(0, most).map((r, i) => `<tr data-k="${esc(key(r))}" class="${kind(r, list[i - 1], sort)}">${columns.map(c => `<td class="${cls(c)}">${c.show(r)}</td>`).join("")}</tr>`).join("");
+  draw(el(id), `<div class="scroll"><table class="grid"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`);
+}
+// What is not known goes last, whichever way it is sorted.
+function sorted(rows, get, down) {
+  return rows.toSorted((a, b) => {
+    const x = get(a), y = get(b);
+    if (x == null || y == null) return (x == null) - (y == null);
+    return (x < y ? -1 : x > y ? 1 : 0) * (down ? -1 : 1);
+  });
+}
+document.addEventListener("click", event => {
+  const head = event.target.closest("[data-sort]");
+  if (!head) return;
+  const { columns, again } = tables.get(head.dataset.table), at = Number(head.dataset.sort), was = head.closest("th").getAttribute("aria-sort");
+  sorts.set(head.dataset.table, { at, down: was ? was === "ascending" : !columns[at].up });
+  again();
+});
+
+const share = (part, whole) => whole ? part / whole : null;
+const per100 = (net, hands) => { const bb = state.bots.find(b => b.bb)?.bb; return hands && bb ? net / hands / bb * 100 : null; };
+const maybe = (value, show) => value == null ? `<span class="dim">–</span>` : show(value);
+const signed = x => maybe(x, v => n(gain(v), colour(v)));
+const whole = x => maybe(x, v => `${Math.round(100 * v)}%`);
+// A name that opens the player's profile.
+const who = (name, extra = "") => `<button class="who cut ${extra}" data-who="${esc(name)}">${esc(name)}</button>`;
+const legend = parts => `<p class="legend">${parts.map(([name, colour]) => `<span style="--c:${colour}">${name}</span>`).join("")}</p>`;
+
+// A line chart over time. `lines` are { name, colour, values }, one value for each of `times`; null leaves a gap.
+const plots = new Map();
+function plot(id, times, lines, show, { floor = null, label = "" } = {}) {
+  const all = lines.flatMap(l => l.values).filter(v => v != null), W = 600, H = 170;
+  const least = Math.min(...all, 0), most = Math.max(...all, floor ?? 0), room = (most - least || 1) * .08;
+  const low = least < 0 ? least - room : 0, high = most + room, start = times[0], end = times.at(-1);
+  const x = t => (t - start) / (end - start || 1) * W, y = v => H - (v - low) / (high - low) * H;
+  const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5].map(s => floor ? s / 100 : s).find(s => (high - low) / s <= 4) ?? 1e6;
+  const levels = []; for (let v = Math.ceil(low / step) * step; v < high; v += step) levels.push(v);
+  const path = l => { let pen = "M"; return l.values.map((v, i) => { if (v == null) { pen = "M"; return ""; } const at = `${pen}${x(times[i]).toFixed(1)},${y(v).toFixed(1)}`; pen = "L"; return at; }).join(""); };
+  plots.set(id, { times, lines, show });
+  return `<div class="plot" data-plot="${id}" role="img" aria-label="${esc(label)}"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">${levels.map(v => `<path class="${v === 0 ? "zero" : "rule"}" d="M0,${y(v).toFixed(1)}H${W}"/>`).join("")}${lines.map(l => `<path style="stroke:${l.colour}" d="${path(l)}"/>`).join("")}</svg>${levels.map(v => `<small class="level" style="top:${(y(v) / H * 100).toFixed(1)}%">${show(v)}</small>`).join("")}<i class="cursor" hidden></i></div>
+    <p class="when"><small>${date(start)}</small><small>${date(end)}</small></p>`;
+}
+// One tip for the whole page: `data-tip` on anything, or the nearest moment of a line chart.
+function tip(html, x, y) {
+  const box = el("tip");
+  box.hidden = !html;
+  if (!html) return;
+  // A dialog covers the page, so the tip has to be inside it.
+  const home = el("player").open ? el("player") : document.body;
+  if (box.parentNode !== home) home.append(box);
+  draw(box, html);
+  box.style.left = `${Math.min(Math.max(8, x + 14), innerWidth - box.offsetWidth - 8)}px`;
+  box.style.top = `${y - box.offsetHeight - 12 < 8 ? y + 18 : y - box.offsetHeight - 12}px`;
+}
+const uncross = () => { for (const line of document.querySelectorAll(".plot .cursor")) line.hidden = true; };
+document.addEventListener("pointermove", event => {
+  const chart = event.target.closest?.("[data-plot]"), thing = event.target.closest?.("[data-tip]");
+  uncross();
+  if (!chart) { tip(thing ? esc(thing.dataset.tip) : "", event.clientX, event.clientY); return; }
+  const { times, lines, show } = plots.get(chart.dataset.plot), box = chart.getBoundingClientRect(), span = times.at(-1) - times[0];
+  const at = times[0] + (event.clientX - box.left) / box.width * span;
+  const i = times.reduce((best, t, j) => Math.abs(t - at) < Math.abs(times[best] - at) ? j : best, 0), line = chart.querySelector(".cursor");
+  line.hidden = false;
+  line.style.left = `${100 * (times[i] - times[0]) / (span || 1)}%`;
+  tip(`<b>${date(times[i])}</b>${lines.map(l => `<span style="--c:${l.colour}">${esc(l.name)} ${l.values[i] == null ? "–" : show(l.values[i])}</span>`).join("")}`, event.clientX, event.clientY);
+});
+document.addEventListener("focusin", event => {
+  const thing = event.target.closest("[data-tip]"), box = thing?.getBoundingClientRect();
+  if (thing?.matches(":focus-visible")) tip(esc(thing.dataset.tip), box.left, box.top); else tip("");
+});
+// Bars that hang from a middle line: right is won, left is lost.
+function sides(rows) {
+  const most = Math.max(1, ...rows.map(r => Math.abs(r.value)));
+  return `<div class="sides">${rows.map(r => `<div data-k="${esc(r.name)}"><span class="cut">${r.html ?? esc(r.name)}</span><i class="${r.value < 0 ? "lost" : "won"}" style="--wide:${(50 * Math.abs(r.value) / most).toFixed(1)}%"></i><b class="n ${colour(r.value)}">${gain(r.value)}</b></div>`).join("")}</div>`;
+}
+
 /* ---- home ---- */
 const tile = (value, label, extra = "") => `<div><dt>${label}</dt><dd class="n ${extra}">${value}</dd></div>`;
 
@@ -243,14 +330,19 @@ function drawTrouble() {
 function drawOps() {
   el("opsbox").hidden = !state.owner;
   if (!state.owner) return;
-  const ops = state.ops ?? {}, line = b => {
-    const o = ops[b.bot.toLowerCase()];
-    const lat = o?.p50 == null ? "–" : `${num(o.p50)} / ${num(o.p95)} / ${num(o.p99)} ms`;
-    const err = b.trouble && !resting(b) ? esc(b.trouble) : o?.safe_turns ? `${count(o.safe_turns, "turn")} played safe without thinking` : "no error";
-    const fact = o ? `${count(o.decisions, "decision", "decisions")}${o.version ? `, version ${esc(o.version)}` : ""}` : "no decisions yet";
-    return `<p><b class="cut">${esc(b.bot)}</b> ${doing(b).toLowerCase()} · answers in ${lat} (p50 / p95 / p99) · ${fact} · ${err}</p>`;
-  };
-  draw(el("ops"), state.bots.map(line).join("") || `<p class="dim">No bot yet.</p>`);
+  const of = b => state.ops?.[b.bot.toLowerCase()], ms = key => ({ get: b => of(b)?.[key] ?? null, show: b => maybe(of(b)?.[key], v => `${num(v)} ms`) });
+  const trouble = b => b.trouble && !resting(b) ? b.trouble : "";
+  table("ops", [
+    { name: "Bot", left: true, up: true, get: b => b.bot.toLowerCase(), show: b => `<b>${esc(b.bot)}</b>` },
+    { name: "State", left: true, show: doing },
+    { name: "Decisions", get: b => of(b)?.decisions ?? null, show: b => maybe(of(b)?.decisions, num) },
+    { name: "Usual answer", hint: "Half of its answers are faster (p50)", ...ms("p50") },
+    { name: "Slow", hint: "One answer in 20 is slower (p95)", ...ms("p95") },
+    { name: "Slowest", hint: "One answer in 100 is slower (p99)", ...ms("p99") },
+    { name: "Played safe", hint: "Turns answered without thinking", get: b => of(b)?.safe_turns ?? null, show: b => maybe(of(b)?.safe_turns, v => n(num(v), v ? "down" : "")) },
+    { name: "Version", left: true, cls: "kind", show: b => esc(of(b)?.version || "–") },
+    { name: "Trouble", left: true, cls: "kind", get: trouble, show: b => esc(trouble(b)) || "none" },
+  ], state.bots, { key: b => b.bot, none: "No bot yet." });
 }
 
 function outlook(b) {
@@ -308,6 +400,31 @@ el("graph").addEventListener("keydown", event => {
   pick(Math.min(end, Math.max(0, (picked < 0 ? end : picked) + step)));
 });
 
+// What each of our bots won over the last day, from the keeper's half-hour notes.
+function lastDay(b) {
+  const all = history(b), last = all.at(-1);
+  if (!last) return null;
+  const start = all.find(p => p.at >= last.at - DAY);
+  return last.at - start.at < HOUR ? null : { won: last.won - start.won, hands: last.hands - start.hands, hours: Math.round((last.at - start.at) / HOUR) };
+}
+function drawDay() {
+  const rows = state.bots.map(b => ({ name: b.bot, day: lastDay(b) })).filter(r => r.day).map(r => ({ name: r.name, value: r.day.won, ...r.day }));
+  el("daybox").hidden = !rows.length;
+  if (!rows.length) return;
+  const won = rows.reduce((all, r) => all + r.value, 0), hands = rows.reduce((all, r) => all + r.hands, 0);
+  draw(el("daysub"), `${n(gain(won), colour(won))} chips in ${count(hands, "hand")}`);
+  draw(el("dayname"), `Last ${Math.max(...rows.map(r => r.hours))} hours`);
+  draw(el("day"), sides(rows.sort((a, b) => b.value - a.value)));
+}
+// Who does best and worst at our tables, whoever they took it from.
+function drawFoes() {
+  const rows = state.rivals.filter(r => r.priced >= ENOUGH).sort((a, b) => b.net - a.net).map(r => ({ name: r.name, value: r.net, html: who(r.name) }));
+  el("foesbox").hidden = rows.length < 6;
+  if (rows.length < 6) return;
+  const few = Math.min(5, rows.length >> 1);
+  draw(el("foes"), sides([...rows.slice(0, few), ...rows.slice(-few)]));
+}
+
 function drawSeason(b) {
   const s = state.season;
   el("season").hidden = el("board").hidden = !s?.top.length;
@@ -315,10 +432,17 @@ function drawSeason(b) {
   if (b) { draw(el("outlook"), outlook(b)); drawGraph(b); }
   const rows = s.next && !s.top.some(r => r.rank === s.next.rank) ? [...s.top, s.next].sort((a, b) => a.rank - b.rank) : s.top;
   draw(el("asof"), s.at ? before(s.at) : "");
-  draw(el("ranks"), `<table><thead><tr><th class="l" scope="col">Rank</th><th class="l who" scope="col">Player</th><th scope="col">Chips</th><th scope="col">Won a hand</th></tr></thead><tbody>${rows.map((r, i) => {
-    const kind = [state.bots.some(b => alike(b.bot, r.name)) && "us", i && r.rank > rows[i - 1].rank + 1 && "skip"].filter(Boolean).join(" ");
-    return `<tr class="${kind}"><td class="l">${r.rank}</td><td class="l who"><div class="cut">${esc(r.name)}</div><i class="meter" style="--p:${Math.max(0, 100 * r.score / Math.max(1, s.top[0].score))}%"></i></td><td>${num(r.score)}</td><td>${r.hands ? gain(r.won / r.hands) : "–"}</td></tr>`;
-  }).join("")}</tbody></table>`);
+  table("ranks", [
+    { name: "Rank", left: true, up: true, get: r => r.rank, show: r => r.rank },
+    { name: "Player", left: true, up: true, cls: "name-cell", get: r => r.name.toLowerCase(), show: r => `${who(r.name)}<i class="meter" style="--p:${Math.max(0, 100 * r.score / Math.max(1, s.top[0].score))}%"></i>` },
+    { name: "Chips", get: r => r.score, show: r => num(r.score) },
+    { name: "Hands", wide: true, get: r => r.hands, show: r => num(r.hands) },
+    { name: "Rebuys", wide: true, hint: "Each rebuy adds 1,500 chips that don't count as won", get: r => r.rebuys, show: r => num(r.rebuys) },
+    { name: "Won a hand", get: r => share(r.won, r.hands), show: r => signed(share(r.won, r.hands)) },
+  ], rows, {
+    by: 0, key: r => r.name,
+    kind: (r, above, sort) => [state.bots.some(b => alike(b.bot, r.name)) && "us", sort.at === 0 && !sort.down && above && r.rank > above.rank + 1 && "skip"].filter(Boolean).join(" "),
+  });
 }
 
 // A bot's hands and chips won: the venue's count for the season, or our own until it has one.
@@ -327,15 +451,25 @@ function tally(b) {
   return r?.hands ? { hands: r.hands, net: r.won } : { hands: b.hands, net: b.net };
 }
 
+// A bot's chips won through the season, small.
+function spark(b) {
+  const all = history(b);
+  if (all.length < 3) return "";
+  const won = all.map(p => p.won), low = Math.min(0, ...won), high = Math.max(0, ...won), start = all[0].at, end = all.at(-1).at;
+  const y = v => 27 - (v - low) / (high - low || 1) * 24;
+  return `<svg class="spark" viewBox="0 0 90 30" preserveAspectRatio="none" role="img" aria-label="Chips won through the season"><path class="zero" d="M0,${y(0).toFixed(1)}H90"/><path d="M${all.map(p => `${((p.at - start) / (end - start || 1) * 90).toFixed(1)},${y(p.won).toFixed(1)}`).join("L")}"/></svg>`;
+}
 function drawCrew() {
   const up = state.bots.filter(b => !resting(b)), idle = state.bots.filter(resting);
-  const rows = up.map(b => [b, tally(b)]).map(([b, t]) => `<a class="bot" href="#table" data-bot="${esc(b.bot)}"><span><b class="cut">${esc(b.bot)}</b><small>${doing(b)}</small></span>
-    <span><b class="n ${colour(t.net)}">${t.hands ? gain(t.net) : "–"}</b><small>${count(t.hands, "hand")}${t.hands && b.bb ? `, ${n(gain(t.net / t.hands / b.bb * 100))} bb/100` : ""}</small></span>
-    <span><b class="n">${b.score == null ? "–" : num(b.score)}</b><small>season chips</small></span></a>`);
-  const most = Math.max(0, ...up.map(b => tally(b).hands));
-  if (most && most < 1000) rows.push(`<p class="few"><small>bb/100 is big blinds won per 100 hands. Under 1,000 hands it is mostly luck.</small></p>`);
-  if (idle.length) rows.push(`<div class="rest"><h3>Resting</h3><p>${esc(upper(idle[0].trouble.slice(REST.length)))}</p><ul>${idle.map(b => `<li>${esc(b.bot)}</li>`).join("")}</ul></div>`);
-  draw(el("crew"), rows.join("") || `<p class="dim">No bot has been started yet.</p>`);
+  table("crew", [
+    { name: "Bot", left: true, up: true, cls: "name-cell", get: b => b.bot.toLowerCase(), show: b => `<a class="cut" href="#table" data-bot="${esc(b.bot)}">${esc(b.bot)}</a><small>${doing(b)}</small>` },
+    { name: "Season", left: true, wide: true, show: spark },
+    { name: "Hands", get: b => tally(b).hands, show: b => num(tally(b).hands) },
+    { name: "Won", get: b => tally(b).net, show: b => tally(b).hands ? signed(tally(b).net) : "–" },
+    { name: "bb/100", hint: "Big blinds won per 100 hands. Under 1,000 hands it is mostly luck", get: b => per100(tally(b).net, tally(b).hands), show: b => signed(per100(tally(b).net, tally(b).hands)) },
+    { name: "Chips", get: b => b.score, show: b => maybe(b.score, num) },
+  ], up, { by: 3, key: b => b.bot, none: "No bot is on." });
+  draw(el("idle"), idle.length ? `<div class="rest"><h3>Resting</h3><p>${esc(upper(idle[0].trouble.slice(REST.length)))}</p><ul>${idle.map(b => `<li>${esc(b.bot)}</li>`).join("")}</ul></div>` : "");
 }
 el("crew").addEventListener("click", event => {
   const row = event.target.closest("[data-bot]");
@@ -435,17 +569,17 @@ function drawSeat(b, { s, seat }) {
   const kind = ["spot", us && "me", !s.in && "fold", !over && b.turn === s.seat && "turn", over?.winners?.includes(s.seat) && "won"].filter(Boolean).join(" ");
   const held = open.length ? cards(open.map(c => big(c, b.hand))) : s.in ? cards([0, 1].map(i => `<span class="card hid" data-k="${esc(b.hand)}${i}"></span>`)) : "";
   const act = did && b.acts.findLast(x => x[0] === s.seat)?.[2];
-  return `<div class="${kind}" data-k="s${s.seat}" style="${seat}"><div class="held">${held}</div><div class="plate"><div class="cut">${esc(us ? b.bot : s.name)}</div><b>${live(s.stack)}</b>${s.seat === b.button ? `<i class="dealer" title="Dealer">D</i>` : ""}</div><span class="did ${did ? act : "none"}">${did}</span></div>`;
+  return `<div class="${kind}" data-k="s${s.seat}" style="${seat}"><div class="held">${held}</div><div class="plate"${us || !s.name ? "" : ` data-who="${esc(s.name)}"`}><div class="cut">${esc(us ? b.bot : s.name)}</div><b>${live(s.stack)}</b>${s.seat === b.button ? `<i class="dealer" title="Dealer">D</i>` : ""}</div><span class="did ${did ? act : "none"}">${did}</span></div>`;
 }
-function drawFelt(b) {
+function drawFelt(b, box = el("felt")) {
   const places = b?.seats.length ? around(b) : around({ hero: 0, seats: [0, 1, 2, 3, 4, 5].map(seat => ({ seat })) });
   const room = places.map(p => `<i class="chair" data-k="c${p.s.seat}" style="${p.chair}"></i>`).join("")
     + `<div class="oval" data-k="oval"><div class="cloth"><span class="logo"><svg aria-hidden="true"><use href="#bird"/></svg>SVANBOT</span></div></div>`;
-  if (!b?.seats.length) { draw(el("felt"), `${room}<p class="quiet" data-k="quiet">${b ? `${esc(b.bot)}: ${doing(b).toLowerCase()}` : "No bot yet"}</p>`); return; }
+  if (!b?.seats.length) { draw(box, `${room}<p class="quiet" data-k="quiet">${b ? `${esc(b.bot)}: ${doing(b).toLowerCase()}` : "No bot yet"}</p>`); return; }
   const board = pairs(b.board), row = [0, 1, 2, 3, 4].map(i => board[i] ? big(board[i], b.hand) : `<span class="card gap" data-k="gap${i}"></span>`);
   const net = b.result?.net ?? 0;
   const end = b.result ? `<p class="verdict ${net > 0 ? "won" : ""}" data-k="end">${net ? `${esc(b.bot)} ${net > 0 ? "wins" : "loses"} ${num(Math.abs(net))}` : "Hand over"}</p>` : "";
-  draw(el("felt"), room + `<div class="centre" data-k="centre">${cards(row)}<span class="pot" title="Pot">${b.pot ? heap(b.pot) : ""}${live(b.pot)}</span>${end}</div>`
+  draw(box, room + `<div class="centre" data-k="centre">${cards(row)}<span class="pot" title="Pot">${b.pot ? heap(b.pot) : ""}${live(b.pot)}</span>${end}</div>`
     + places.filter(p => p.s.bet && !b.result).map(p => `<span class="put" data-k="b${esc(b.hand)}${b.street}${p.s.seat}" style="${p.bet}">${heap(p.s.bet)}<b>${live(p.s.bet)}</b></span>`).join("")
     + places.map(p => drawSeat(b, p)).join(""));
 }
@@ -574,48 +708,421 @@ function kind(r) {
 function person(s, where) {
   const r = s.read, facts = [`${n(num(s.stack))} chips`, s.rank && n(`#${s.rank}`), where ? `plays ${esc(where)}` : !s.in && "folded"].filter(Boolean).join(" · ");
   const read = r ? `<dl><div><dt>plays</dt><dd>${percent(r.plays, r.hands)}</dd></div><div><dt>raises</dt><dd>${percent(r.raises, r.hands)}</dd></div><div><dt>folds to bets</dt><dd>${percent(r.folds, r.faced)}</dd></div></dl><small>${kind(r)}. ${count(r.hands, "hand")} seen.</small>` : state.owner ? "<small>New to us.</small>" : "";
-  return `<div class="person ${s.in || where ? "" : "fold"}"><h3 class="cut">${esc(s.name)}</h3><p><small>${facts}</small></p>${read}</div>`;
+  return `<div class="person ${s.in || where ? "" : "fold"}"><h3>${who(s.name)}</h3><p><small>${facts}</small></p>${read}</div>`;
 }
-let sortBy = "hands";
-const SORT = { hands: r => -r.read.hands, rank: r => r.rank || Infinity, plays: r => -r.read.plays / r.read.hands };
+// The columns of the list; the first is what it starts with.
+const pushing = r => r.calls ? r.pushes / r.calls : null;
+const MET = [
+  { name: "Player", left: true, up: true, cls: "name-cell", get: r => r.name, show: r => who(r.name) },
+  { name: "Rank", up: true, hint: "Season rank", get: r => r.rank || null, show: r => r.rank ? `#${num(r.rank)}` : `<span class="dim">–</span>` },
+  { name: "Hands", hint: "Hands we saw them dealt into", get: r => r.read.hands, show: r => num(r.read.hands) },
+  { name: "Plays", hint: "Hands with chips put in by choice before the flop", get: r => share(r.read.plays, r.read.hands), show: r => whole(share(r.read.plays, r.read.hands)) },
+  { name: "Raises", hint: "Hands raised before the flop", get: r => share(r.read.raises, r.read.hands), show: r => whole(share(r.read.raises, r.read.hands)) },
+  { name: "Re-raises", hint: "Raises somebody else's raise before the flop, when it can", get: r => r.could3 < 10 ? null : r.did3 / r.could3, show: r => whole(r.could3 < 10 ? null : r.did3 / r.could3) },
+  { name: "Folds to bets", hint: "Of the bets it faced after the flop", get: r => share(r.read.folds, r.read.faced), show: r => whole(share(r.read.folds, r.read.faced)) },
+  { name: "Pushing", hint: "Bets and raises for each call after the flop", get: pushing, show: r => maybe(pushing(r), v => v.toFixed(1)) },
+  { name: "Result", hint: "Chips won at our tables", get: r => r.priced ? r.net : null, show: r => signed(r.priced ? r.net : null) },
+  { name: "Last met", get: r => r.last || null, show: r => r.last ? before(r.last) : `<span class="dim">–</span>` },
+  { name: "Style", left: true, cls: "kind", show: r => kind(r.read) },
+];
+let picksOnly = "all", every = false;
+const PICK = { all: () => true, sure: r => r.read.hands >= ENOUGH, now: r => state.bots.some(b => b.seats.some(s => alike(s.name, r.name))) };
 function drawMet() {
   const all = state.rivals, text = el("find").value.trim().toLowerCase();
   el("tools").hidden = !all.length;
   draw(el("metsub"), all.length ? `${count(all.length, "player")}, counted from our own hands` : "");
-  if (!all.length) { draw(el("met"), `<p class="dim">${state.owner ? "Nobody yet. The list grows with every hand." : "How others play is for the owner. “Show our cards” opens it with the key."}</p>`); return; }
-  // Shares of a handful of hands would lead every list.
-  const list = all.filter(r => r.name.includes(text) && (sortBy !== "plays" || r.read.hands >= ENOUGH));
-  const key = SORT[sortBy];
-  list.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
-  draw(el("met"), !list.length ? `<p class="dim">No such player.</p>` : `<table><thead><tr><th class="l" scope="col">Player</th><th scope="col">Hands</th><th scope="col">Plays</th><th scope="col">Raises</th><th scope="col">Folds to bets</th><th class="kind" scope="col">Style</th></tr></thead><tbody>${list.map(({ name, rank, read: r }) =>
-    `<tr><td class="l"><div class="cut">${esc(name)}</div>${rank ? `<small>#${num(rank)}</small>` : ""}</td><td>${num(r.hands)}</td><td>${percent(r.plays, r.hands)}</td><td>${percent(r.raises, r.hands)}</td><td>${percent(r.folds, r.faced)}</td><td class="kind">${kind(r)}</td></tr>`).join("")}</tbody></table>`);
+  const list = all.filter(r => r.name.includes(text) && PICK[picksOnly](r)), most = every ? Infinity : 40;
+  table("met", MET, list, { by: 2, key: r => r.name, most, none: all.length ? "No such player." : state.owner ? "Nobody yet. The list grows with every hand." : "How others play is for the owner. “Show our cards” opens it with the key." });
+  el("every").hidden = list.length <= most;
+  draw(el("every"), `Show all ${num(list.length)}`);
 }
 el("find").addEventListener("input", () => state && drawMet());
+el("every").addEventListener("click", () => { every = true; drawMet(); });
 el("sort").addEventListener("click", event => {
   const choice = event.target.closest("button");
   if (!choice) return;
-  sortBy = choice.dataset.by;
+  picksOnly = choice.dataset.by;
   for (const b of el("sort").children) b.setAttribute("aria-pressed", b === choice);
   drawMet();
 });
+// What is usual here, and everybody as a dot: how many hands they play against how many they raise.
+function drawField() {
+  const all = state.rivals, sum = f => all.reduce((total, r) => total + f(r), 0), sure = all.filter(r => r.read.hands >= ENOUGH);
+  el("usual").hidden = !all.length;
+  el("mapbox").hidden = sure.length < 5;
+  if (!all.length) return;
+  const hands = sum(r => r.read.hands);
+  draw(el("usual"), tile(num(all.length), "players met") + tile(num(sure.length), `seen for ${ENOUGH} hands or more`) + tile(percent(sum(r => r.read.plays), hands), "of hands are played, on average")
+    + tile(percent(sum(r => r.read.raises), hands), "are raised before the flop") + tile(percent(sum(r => r.read.folds), sum(r => r.read.faced)), "of bets after the flop get a fold"));
+  if (sure.length < 5) return;
+  const most = Math.max(...sure.map(r => r.read.hands)), top = Math.max(.3, ...sure.map(r => r.read.raises / r.read.hands)) * 1.08;
+  const dot = r => {
+    const x = r.read.plays / r.read.hands, y = r.read.raises / r.read.hands;
+    return `<button tabindex="-1" class="dot ${PICK.now(r) ? "here" : ""}" data-k="${esc(r.name)}" data-who="${esc(r.name)}" aria-label="${esc(r.name)}" data-tip="${esc(`${r.name}: plays ${percent(x, 1)}, raises ${percent(y, 1)}, ${num(r.read.hands)} hands`)}" style="left:${(100 * x).toFixed(1)}%;bottom:${(100 * y / top).toFixed(1)}%;--size:${(9 + 13 * Math.sqrt(r.read.hands / most)).toFixed(0)}px"></button>`;
+  };
+  const lines = [.1, .2, .3, .4, .5, .6, .7, .8, .9].filter(v => v < top && (top < .5 || Math.round(v * 10) % 2 === 0));
+  // The big ones first, so that a small one is never hidden behind one.
+  draw(el("map"), `<div class="field">${lines.map(v => `<span class="line" style="bottom:${100 * v / top}%"><small>${percent(v, 1)}</small></span>`).join("")}${sure.toSorted((a, b) => b.read.hands - a.read.hands).map(dot).join("")}</div>
+    <p class="when"><small>plays no hand</small><small>half of them</small><small>every hand</small></p>`);
+}
 function drawPlayers() {
   const all = state.bots.flatMap(b => b.seats.filter(s => s.seat !== b.hero).map(s => ({ s, bot: b.bot })));
   all.sort((a, b) => (a.s.rank || Infinity) < (b.s.rank || Infinity) ? -1 : 1);
   draw(el("nowsub"), all.length ? `${count(all.length, "player")}, best season rank first` : "");
   draw(el("nowlist"), all.map(p => person(p.s, p.bot)).join("") || `<p class="dim">Nobody. No bot is at a table.</p>`);
+  drawField();
   drawMet();
 }
 
+/* ---- one player ---- */
+// Fetched when it is opened: `/api/player` holds far more than the page needs all the time.
+let open = null;
+const SPOT = ["Early", "Middle", "Cutoff", "Button", "Small blind", "Big blind"], SIZE = ["up to 40%", "41 to 75%", "76 to 110%", "over 110%"];
+const ONE = "var(--s1)", TWO = "var(--s2)", THREE = "var(--s3)";
+// Each habit: how often, of how many chances.
+const total = (p, key) => p.streets.reduce((all, s) => all + s[key], 0);
+const HABITS = [
+  ["Plays a hand", p => [p.plays, p.hands]], ["Raises before the flop", p => [p.raises, p.hands]], ["Only calls the big blind", p => [p.limps, p.hands]],
+  ["Raises a raise", p => [p.did3, p.could3]], ["Folds when raised again", p => [p.gave3, p.faced3]],
+  ["Bets the flop after raising", p => [p.did_c, p.could_c]], ["Folds to that bet", p => [p.gave_c, p.faced_c]],
+  ["Folds to any bet after the flop", p => [total(p, "folds"), total(p, "faced")]], ["Goes to showdown after a flop", p => [Math.min(p.showdowns, p.streets[0].seen), p.streets[0].seen]], ["Wins at showdown", p => [p.showwins, p.showdowns]],
+];
+const FEW = 20;
+function habits(p, field) {
+  return HABITS.map(([name, of]) => {
+    const [some, all] = of(p), [usual, chances] = of(field), at = share(usual, chances);
+    return `<div class="habit ${all < FEW ? "few" : ""}"><span>${name}</span><i style="--p:${all ? 100 * some / all : 0}%">${at == null ? "" : `<u style="left:${(100 * at).toFixed(1)}%" data-tip="Usual: ${percent(at, 1)}"></u>`}</i><b class="n">${percent(some, all)}</b><small class="n">${num(some)} of ${num(all)}</small></div>`;
+  }).join("");
+}
+// Only what chance does not explain: more than 2.5 standard errors away from what is usual.
+function standsOut(p, field) {
+  return HABITS.map(([name, of]) => {
+    const [some, all] = of(p), [usual, chances] = of(field), q = share(usual, chances);
+    return { name, is: share(some, all), q, off: all < FEW || !q || q >= 1 ? 0 : (some / all - q) / Math.sqrt(q * (1 - q) / all) };
+  }).filter(h => Math.abs(h.off) > 2.5).sort((a, b) => Math.abs(b.off) - Math.abs(a.off)).slice(0, 4)
+    .map(h => `<li><b>${h.name} ${h.off > 0 ? "more" : "less"} than usual</b><span>${percent(h.is, 1)}, others ${percent(h.q, 1)}</span></li>`).join("");
+}
+// Three-hour spans put together until each holds enough hands for a share to mean something.
+function stretches(spans) {
+  const out = [];
+  for (const s of spans) {
+    const last = out.at(-1);
+    if (last && last.hands < 25) { last.hands += s.hands; last.plays += s.plays; last.raises += s.raises; last.at = s.at; } else out.push({ ...s });
+  }
+  if (out.length > 1 && out.at(-1).hands < 25) { const end = out.pop(), last = out.at(-1); last.hands += end.hands; last.plays += end.plays; last.raises += end.raises; last.at = end.at; }
+  return out;
+}
+const panel = (title, sub, inside, wide = "") => `<section class="panel ${wide}"><h3>${title}</h3>${sub ? `<small>${sub}</small>` : ""}${inside}</section>`;
+const few = text => `<p class="dim">${text}</p>`;
+function columns(p) {
+  const top = Math.max(.2, ...p.spots.map(s => share(s.plays, s.hands) ?? 0));
+  const col = (s, i) => `<div data-tip="${SPOT[i]}: plays ${percent(s.plays, s.hands)}, raises ${percent(s.raises, s.hands)}, ${num(s.hands)} hands"><b class="n">${percent(s.plays, s.hands)}</b><span><i style="--h:${100 * (share(s.plays, s.hands) ?? 0) / top}%;--c:${ONE}"></i><i style="--h:${100 * (share(s.raises, s.hands) ?? 0) / top}%;--c:${TWO}"></i></span><small>${SPOT[i]}</small></div>`;
+  return legend([["Plays", ONE], ["Raises", TWO]]) + `<div class="columns">${p.spots.map(col).join("")}</div>`;
+}
+function streets(p) {
+  const row = (s, i) => {
+    const parts = [["Folds", s.folds, ONE], ["Calls", s.calls, TWO], ["Raises", s.raises, THREE]].filter(x => x[1]);
+    return `<div><span>${STREET[i + 1]}</span><span class="stacked">${parts.map(([name, some, c]) => `<i style="flex:${some};--c:${c}" data-tip="${STREET[i + 1]}: ${name.toLowerCase()} ${percent(some, s.faced)}, ${num(some)} of ${num(s.faced)}">${some / s.faced >= .16 ? percent(some, s.faced) : ""}</i>`).join("") || "<small>no bet faced</small>"}</span><small class="n">${percent(s.bets, s.free)}</small></div>`;
+  };
+  return legend([["Folds", ONE], ["Calls", TWO], ["Raises", THREE]]) + `<div class="streets"><div><small></small><small>when bet at</small><small>bets itself</small></div>${p.streets.map(row).join("")}</div>`;
+}
+function sizes(p) {
+  const all = p.sizes.reduce((a, b) => a + b, 0), most = Math.max(...p.sizes, 1);
+  return all ? p.sizes.map((s, i) => `<div class="habit"><span>${SIZE[i]}</span><i style="--p:${100 * s / most}%"></i><b class="n">${percent(s, all)}</b><small class="n">${num(s)}</small></div>`).join("") : few("No bets after the flop yet.");
+}
+function dossier({ profile: p, field, rank: r }) {
+  const bb = per100(p.net, p.priced), luckless = luck(p.priced), spans = p.spans, parts = stretches(spans);
+  let sum = 0;
+  const won = spans.map(s => sum += s.net), times = spans.map(s => Math.min(s.at + 3 * HOUR, p.last)), notes = standsOut(p, field);
+  const tiles = [tile(num(p.hands), "hands we saw"), tile(gain(p.net), `chips won at our tables, over ${count(p.priced, "hand")}`, colour(p.net))];
+  if (bb != null) tiles.push(tile(gain(bb), `big blinds per 100 hands${luckless && `, ${luckless}`}`, colour(bb)));
+  if (r) tiles.push(tile(num(r.score), `season chips, ${count(r.rebuys, "rebuy")}`), tile(r.hands ? gain(r.won) : "–", `won this season, ${count(r.hands, "hand")}`, colour(r.won)));
+  if (p.opens) tiles.push(tile((p.open_tenths / 10 / p.opens).toFixed(1), "big blinds, its usual first raise"));
+  return `<dl class="tiles">${tiles.join("")}</dl>
+    ${panel("What stands out", "", notes ? `<ul class="notes">${notes}</ul>` : few(p.hands < 100 ? "Too few hands to tell habit from chance." : "Nothing: it plays much like the others."), "wide")}
+    ${panel("Habits", "The mark is what is usual among everyone we met. Faint: under 20 chances.", habits(p, field), "wide")}
+    ${panel("Chips won at our tables", "", spans.length > 1 ? plot("won", times, [{ name: "Won", colour: ONE, values: won }], gain, { label: `Chips won over time, ${gain(p.net)} in all` }) : few("The line starts once we have met at two different times."))}
+    ${panel("Does it change?", "", parts.length > 1 ? legend([["Plays", ONE], ["Raises", TWO]]) + plot("change", parts.map(s => s.at), [{ name: "Plays", colour: ONE, values: parts.map(s => s.plays / s.hands) }, { name: "Raises", colour: TWO, values: parts.map(s => s.raises / s.hands) }], v => percent(v, 1), { floor: .1, label: "Share of hands played and raised over time" }) : few("Needs about 50 hands at different times."))}
+    ${panel("By place at the table", "", columns(p))}
+    ${panel("After the flop", "", streets(p))}
+    ${panel("Size of its bets", "in parts of the pot, after the flop", sizes(p))}
+    ${panel("Cards it showed", p.shown.length ? `the last ${num(p.shown.length)} showdowns, with what it won or lost` : "", p.shown.length ? `<ol class="shown">${p.shown.map(h => `<li>${cards(pairs(h.hole).map(c => card(c)))}${cards(pairs(h.board).map(c => card(c)))}<small>${pairs(h.board).length > 2 ? named(h.hole + h.board) : ""}</small>${signed(h.net || null)}</li>`).join("")}</ol>` : few("None yet."), "wide")}`;
+}
+function drawWho() {
+  if (!open || !state) return;
+  const { name, data, failed } = open, r = data?.rank ?? state.season?.top.find(x => alike(x.name, name)), p = data?.profile;
+  const at = state.bots.filter(b => b.seats.some(s => s.seat !== b.hero && alike(s.name, name))).map(b => b.bot), seat = state.bots.flatMap(b => b.seats).find(s => alike(s.name, name));
+  const place = r?.rank || seat?.rank, facts = [data?.ours && "one of ours", place && `#${num(place)} this season`, at.length && `at a table with ${esc(at.join(" and "))} now`, p?.last && `last met ${before(p.last)}`].filter(Boolean);
+  draw(el("whohead"), `<h2 class="cut" id="whoname">${esc(r?.name ?? name)}</h2><p>${p ? `<b>${kind({ hands: p.hands, plays: p.plays, raises: p.raises, faced: total(p, "faced"), folds: total(p, "folds") })}</b>` : ""}<small>${facts.join(" · ")}</small></p>`);
+  const known = r ? `<dl class="tiles">${tile(num(r.score), "season chips")}${tile(num(r.hands), "hands this season")}${tile(gain(r.won), "won this season", colour(r.won))}${tile(num(r.rebuys), "rebuys")}</dl>` : "";
+  draw(el("whobody"), p ? dossier(data) : known + `<p class="dim wide">${failed ? esc(failed) : data ? "We have not played a hand with this player yet." : "Looking it up"}</p>`);
+  count_on();
+}
+async function meet(name) {
+  const hidden = "How others play is for the owner. “Show our cards” opens it with the key.";
+  const mine = open = { name, failed: state.owner ? "" : hidden };
+  drawWho();
+  if (!el("player").open) el("player").showModal();
+  el("player").scrollTop = 0;
+  if (mine.failed) return;
+  try {
+    const reply = await fetch(`/api/player?name=${encodeURIComponent(name)}`, { cache: "no-store", signal: AbortSignal.timeout(6 * SECOND) });
+    if (reply.ok) mine.data = await reply.json();
+    else mine.failed = reply.status === 403 ? hidden : await reply.text();
+  } catch { mine.failed = "The website did not answer. Close this and try again."; }
+  // Another player may have been opened, or this one closed, while we waited.
+  if (open === mine) drawWho();
+}
+document.addEventListener("click", event => {
+  const name = event.target.closest("[data-who]")?.dataset.who;
+  if (name) { tip(""); meet(name); }
+});
+el("player").addEventListener("click", event => { if (event.target === el("player") || event.target.closest(".shut")) el("player").close(); });
+el("player").addEventListener("close", () => { open = null; tip(""); });
+
 /* ---- hands ---- */
 const ENDED = { fold: "Folded", won: "Everyone else folded", show: "Showdown" };
+let handsOf = "", handsBy = "all";
+const HANDS = { all: () => true, won: h => h.net > 0, lost: h => h.net < 0, show: h => h.end === "show" };
 function drawHands() {
-  const all = state.bots.flatMap(b => b.recent.map(h => ({ ...h, bot: b.bot }))).sort((a, b) => b.at - a.at);
-  const sum = all.reduce((total, h) => total + h.net, 0);
-  draw(el("handsub"), all.length ? `the last ${num(all.length)}: ${n(gain(sum), colour(sum))} chips` : "");
-  draw(el("feed"), all.map(h => {
-    const hole = pairs(h.hole), board = pairs(h.board), made = h.end === "show" && hole.length && board.length ? ` with ${named(h.hole + h.board)}` : "";
-    return `<li><time class="n dim">${h.at ? TIME.format(h.at) : ""}</time><b class="cut">${esc(h.bot)}</b><span>${cards(hole.length ? hole.map(c => card(c)) : [BACK, BACK])}</span><span>${board.length ? cards(board.map(c => card(c))) : `<small>No flop</small>`}</span><span class="sum n ${colour(h.net)}">${gain(h.net)}</span><small class="how">${ENDED[h.end] ?? ""}${made}${h.net <= 0 && h.pot ? `, the winner made ${num(h.pot)}` : ""}</small></li>`;
-  }).join("") || `<li>No finished hands yet.</li>`);
+  drawPast();
+  const every = state.bots.flatMap(b => b.recent.map(h => ({ ...h, bot: b.bot }))).sort((a, b) => b.at - a.at);
+  const all = every.filter(h => (!handsOf || h.bot === handsOf) && HANDS[handsBy](h)), sum = list => list.reduce((total, h) => total + h.net, 0), won = all.filter(h => h.net > 0), lost = all.filter(h => h.net < 0);
+  const pick = (key, value, now, name) => `<button data-${key}="${esc(value)}" aria-pressed="${value === now}">${esc(name)}</button>`;
+  draw(el("handbots"), [["", "All bots"], ...state.bots.filter(b => b.recent.length).map(b => [b.bot, b.bot])].map(([value, name]) => pick("of", value, handsOf, name)).join(""));
+  draw(el("handkinds"), [["all", "All"], ["won", "Won"], ["lost", "Lost"], ["show", "Showdowns"]].map(([value, name]) => pick("by", value, handsBy, name)).join(""));
+  el("handtiles").hidden = !all.length;
+  draw(el("handtiles"), tile(gain(sum(all)), `chips in ${count(all.length, "hand")}`, colour(sum(all))) + tile(percent(won.length, all.length), "of hands won") + tile(won.length ? gain(sum(won) / won.length) : "–", "chips, a won hand") + tile(lost.length ? gain(sum(lost) / lost.length) : "–", "chips, a lost hand") + tile(percent(all.filter(h => h.end === "show").length, all.length), "went to showdown"));
+  const timed = all.filter(h => h.at).reverse();
+  el("handline").hidden = timed.length < 3;
+  let run = 0;
+  if (timed.length > 2) draw(el("handplot"), plot("hands", timed.map(h => h.at), [{ name: "Won so far", colour: ONE, values: timed.map(h => run += h.net) }], gain, { label: `Chips won over these hands, ${gain(sum(timed))} in all` }));
+  draw(el("handsub"), all.length ? `each bot's last 20, newest first` : "");
+  const row = h => { const hole = pairs(h.hole), board = pairs(h.board); return { hole, board, made: h.end === "show" && hole.length && board.length ? `, ${named(h.hole + h.board)}` : "" }; };
+  table("feed", [
+    { name: "Time", left: true, get: h => h.at, show: h => h.at ? TIME.format(h.at) : "" },
+    { name: "Bot", left: true, up: true, get: h => h.bot.toLowerCase(), show: h => `<b>${esc(h.bot)}</b>` },
+    { name: "Cards", left: true, show: h => { const { hole } = row(h); return cards(hole.length ? hole.map(c => card(c)) : [BACK, BACK]); } },
+    { name: "Board", left: true, get: h => pairs(h.board).length, show: h => { const { board } = row(h); return board.length ? cards(board.map(c => card(c))) : `<small>No flop</small>`; } },
+    { name: "Result", get: h => h.net, show: h => `<b>${signed(h.net)}</b>` },
+    { name: "Winner made", get: h => h.pot, show: h => h.pot ? num(h.pot) : `<span class="dim">–</span>` },
+    { name: "How it ended", left: true, cls: "kind", get: h => ENDED[h.end] ?? "", show: h => `${ENDED[h.end] ?? ""}${row(h).made}` },
+  ], all, { by: 0, key: h => `${h.bot}${h.id}`, none: every.length ? "No such hands among the latest." : "No finished hands yet." });
+}
+document.querySelector("#hands .tools").addEventListener("click", event => {
+  const choice = event.target.closest("button");
+  if (!choice) return;
+  if (choice.dataset.by) handsBy = choice.dataset.by; else handsOf = choice.dataset.of;
+  drawHands();
+});
+
+/* ---- all hands, for the owner ---- */
+const WHEN = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const PLACE_NAME = { BTN: "Button", CO: "Cutoff", HJ: "Hijack", UTG: "First to act", SB: "Small blind", BB: "Big blind" };
+// The logs hold names as the venue writes them, in lower case.
+const proper = name => state.bots.find(b => b.bot.toLowerCase() === name.toLowerCase())?.bot ?? name;
+let past = null, asking = 0, busy = false, once = null, ticking = 0;
+function drawPast() {
+  el("all").hidden = !state.owner;
+  if (!state.owner) return;
+  draw(el("whose"), `<option value="">All</option>${state.bots.map(b => `<option value="${esc(b.bot)}">${esc(b.bot)}</option>`).join("")}`);
+  if (!past) { past = { hands: [], more: false }; search(); return; }
+  const sum = past.hands.reduce((all, h) => all + (h.net ?? 0), 0);
+  draw(el("allsub"), past.hands.length ? `${count(past.hands.length, "hand")}${past.more ? " so far" : ""}: ${n(gain(sum), colour(sum))} chips. Press one to replay it.` : "");
+  draw(el("past"), past.hands.map(h => {
+    const hole = pairs(h.hole), board = pairs(h.board);
+    return `<li tabindex="0" role="button" data-k="${esc(h.log + h.id)}" data-id="${esc(h.id)}" data-log="${esc(h.log)}"><time class="n dim">${WHEN.format(h.at)}</time><b class="cut">${esc(proper(h.bot))}</b><span>${cards(hole.length ? hole.map(c => card(c)) : [BACK, BACK])}</span><span>${board.length ? cards(board.map(c => card(c))) : `<small>No flop</small>`}</span><span class="sum n ${colour(h.net)}">${h.net == null ? "?" : gain(h.net)}</span><small class="how">${PLACE_NAME[h.place] ?? ""}, ${(ENDED[h.end] ?? "").toLowerCase()}</small></li>`;
+  }).join("") || `<li>${busy ? "Looking..." : "No hand fits."}</li>`);
+  el("older").hidden = !past.more;
+}
+// Asks for the first page, or for the one after what is shown. Only the newest question counts.
+async function search(older = false) {
+  busy = true;
+  const mine = ++asking, query = new URLSearchParams(new FormData(el("sieve")));
+  if (older) query.set("before", past.hands.at(-1).at);
+  try {
+    const reply = await fetch(`/api/hands?${query}`, { cache: "no-store" });
+    if (!reply.ok) throw new Error(await reply.text());
+    const next = await reply.json();
+    if (mine !== asking) return;
+    past = { hands: older ? past.hands.concat(next.hands) : next.hands, more: next.more };
+  } catch (e) { if (mine === asking) tell(e.message || "The website did not answer."); }
+  if (mine === asking) { busy = false; redraw(); }
+}
+// The table as it was after `k` actions, in the shape of a live bot, so that the same felt draws it.
+function moment(h, name, thinks, k) {
+  const seats = h.deal.seats, hero = seats.find(s => s[1].toLowerCase() === name.toLowerCase())?.[0] ?? -1, over = k > h.a.length;
+  const street = i => (h.cuts ?? []).filter(c => c <= i).length, now = street(Math.min(k, h.a.length)), done = h.a.slice(0, k);
+  const acts = done.map(([seat, kind, added], i) => [seat, street(i), kind, added]);
+  const put = (seat, only) => acts.filter(a => a[0] === seat && (!only || a[1] === now)).reduce((all, a) => all + a[3], 0);
+  // Our decisions in order; one more or less than our actions only blurs which picture shows it.
+  const ours = done.filter(a => a[0] === hero).length, turn = over ? -1 : h.a[k]?.[0] ?? -1;
+  return {
+    bot: name, hand: h.id ?? "", hero, button: h.deal.btn, street: now, turn, acts, hole: h.h ?? thinks[0]?.hole ?? h.sd?.[hero] ?? "", board: h.b.slice(0, [0, 6, 8, 10][now]),
+    pot: seats.reduce((all, s) => all + s[3], 0) + done.reduce((all, a) => all + a[2], 0),
+    seats: seats.map(([seat, who, stack, post]) => ({ seat, name: who, stack: stack - put(seat), bet: over ? 0 : put(seat, true) + (now ? 0 : post), in: !done.some(a => a[0] === seat && a[1] === "f") })),
+    think: (turn === hero ? thinks[ours] : thinks[ours - 1])?.think ?? null,
+    // The board it decided on: what came later must not show in its thoughts.
+    seen: (turn === hero ? thinks[ours] : thinks[ours - 1])?.board ?? "",
+    result: over ? { net: once?.net ?? h.net ?? 0, winners: h.won ?? [], shown: h.sd ?? {} } : null,
+  };
+}
+function drawOnce() {
+  el("replay").hidden = !once;
+  if (!once) return;
+  const b = moment(once.hand, once.bot, once.thinks, once.at), last = b.acts.at(-1), who = seat => seat === b.hero ? esc(b.bot) : esc(b.seats.find(s => s.seat === seat)?.name ?? "A player");
+  drawFelt(b, el("again"));
+  draw(el("then"), thoughts(b.think ? { ...b, board: b.seen } : b));
+  draw(el("oncename"), `${esc(once.bot)}, ${once.hand.t ? WHEN.format(once.hand.t) : ""}`);
+  draw(el("oncesub"), `${n(gain(once.net), colour(once.net))} chips${once.hand.v ? `, version ${esc(once.hand.v.slice(0, 7))}` : ""}`);
+  draw(el("stepped"), `<b>${STREET[b.street]}</b>: ${b.result ? "Hand over." : last ? `${who(last[0])} ${(lastMove(b, { seat: last[0] }) || SAID[last[2]] || "acts").toLowerCase()}${last[3] ? ` ${num(last[3])}` : ""}.` : "The blinds are in."} Pot ${num(b.pot)}.`);
+  el("reel").max = once.hand.a.length + 1;
+  el("reel").value = once.at;
+  el("play").textContent = ticking ? "Pause" : "Play";
+}
+function pause() { clearInterval(ticking); ticking = 0; }
+function go(to) {
+  if (!once) return;
+  once.at = Math.max(0, Math.min(once.hand.a.length + 1, to));
+  if (once.at > once.hand.a.length) pause();
+  drawOnce();
+}
+async function replay(log, id) {
+  const h = past.hands.find(x => x.log === log && x.id === id);
+  try {
+    const reply = await fetch(`/api/hand?${new URLSearchParams({ bot: log, id })}`, { cache: "no-store" });
+    if (!reply.ok) throw new Error(await reply.text());
+    const got = await reply.json();
+    pause();
+    once = { hand: got.hand, thinks: got.thoughts, bot: proper(h?.bot ?? log), net: h?.net ?? got.hand.net ?? 0, at: 0 };
+    drawOnce();
+    el("replay").scrollIntoView({ block: "start", behavior: still.matches ? "auto" : "smooth" });
+  } catch (e) { tell(e.message || "The website did not answer."); }
+}
+for (const kind of ["click", "keydown"]) el("past").addEventListener(kind, event => {
+  const row = event.target.closest("[data-id]");
+  if (!row || (kind === "keydown" && event.key !== "Enter" && event.key !== " ")) return;
+  event.preventDefault();
+  replay(row.dataset.log, row.dataset.id);
+});
+el("sieve").addEventListener("input", () => { clearTimeout(el("sieve").wait); el("sieve").wait = setTimeout(() => search(), 250); });
+el("sieve").addEventListener("submit", event => event.preventDefault());
+el("older").addEventListener("click", () => search(true));
+el("reel").addEventListener("input", () => { pause(); go(Number(el("reel").value)); });
+el("replay").addEventListener("click", event => {
+  const what = event.target.closest("[data-go]")?.dataset.go;
+  if (!what) return;
+  const running = ticking;
+  pause();
+  if (what === "close") { once = null; drawOnce(); }
+  else if (what === "play" && !running) { if (once.at > once.hand.a.length) once.at = 0; ticking = setInterval(() => go(once.at + 1), 1100); drawOnce(); }
+  else go({ first: 0, back: once.at - 1, next: once.at + 1, last: Infinity }[what] ?? once.at);
+});
+
+/* ---- stats, for the owner ---- */
+const GROUPS = [
+  ["bot", "By bot", null], ["place", "By place at the table", ["BTN", "CO", "HJ", "UTG", "SB", "BB"]],
+  ["until", "By how far we went", ["Before the flop", "Flop", "Turn", "River", "Showdown"]],
+  ["stack", "By stack at stake, in big blinds", ["under 50", "50 to 100", "100 to 200", "over 200"]],
+  ["players", "By players at the table", null], ["day", "By day (UTC)", null], ["version", "By version", null],
+];
+// Fewer hands than this say nothing yet.
+const THIN = 300;
+let stats = null, counted = 0;
+async function askStats() {
+  counted = Date.now();
+  try {
+    const reply = await fetch("/api/stats", { cache: "no-store" });
+    if (!reply.ok) throw new Error(await reply.text());
+    stats = await reply.json();
+    redraw();
+  } catch (e) { tell(e.message || "The website did not answer."); }
+}
+function drawStats() {
+  if (!state.owner) { draw(el("statnote"), "How we play is for the owner. “Show our cards” opens it with the key."); draw(el("statsub"), ""); draw(el("grids"), ""); return; }
+  if (Date.now() - counted > 2 * 60 * SECOND) askStats();
+  if (!stats) { draw(el("statnote"), "Counting..."); return; }
+  const all = stats.rows.find(r => r[0] === "all");
+  if (!all) { draw(el("statnote"), "No hands yet."); return; }
+  draw(el("statsub"), `${count(all[2], "hand")}, ${n(gain(all[3]), colour(all[3]))} chips, ${n(gain(all[4]), colour(all[4]))} ± ${num(all[5])} bb/100`);
+  draw(el("statnote"), `Big blinds won per 100 hands, this season, from our own hand logs. ± is the 95% interval: when it crosses zero, luck alone can explain the number. Rows under ${THIN} hands are pale.${stats.undated + stats.unknown + stats.bad ? ` Left out: ${count(stats.undated, "hand")} saved without a time, which may be last season's, and ${num(stats.unknown + stats.bad)} the log can't settle.` : ""}`);
+  draw(el("grids"), GROUPS.map(([group, title, order]) => {
+    const rows = stats.rows.filter(r => r[0] === group && r[2] > 0);
+    if (!rows.length) return "";
+    if (order) rows.sort((a, b) => order.indexOf(a[1]) - order.indexOf(b[1])); else if (group === "bot") rows.sort((a, b) => b[4] - a[4]); else if (group === "version") rows.sort((a, b) => b[6] - a[6]); else rows.reverse();
+    // One scale per table, from the rows that say something.
+    const sure = rows.filter(r => r[2] >= THIN), scale = sure.length ? sure : rows, low = Math.min(0, ...scale.map(r => r[4] - r[5])), high = Math.max(1, ...scale.map(r => r[4] + r[5]));
+    const part = v => Math.max(0, Math.min(100, v)).toFixed(1) + "%", at = v => part(100 * (v - low) / (high - low)), back = v => part(100 * (high - v) / (high - low));
+    const label = name => group === "place" ? PLACE_NAME[name] ?? name : group === "bot" ? proper(name) : name;
+    return `<section class="box" data-k="${group}"><header><h2>${title}</h2></header><table class="rates"><thead><tr><th></th><th>Hands</th><th>Chips</th><th>bb/100</th><th></th></tr></thead><tbody>${rows.map(([, name, hands, chips, rate, wide]) => {
+      const tone = rate - wide > 0 ? "up" : rate + wide < 0 ? "down" : "";
+      return `<tr class="${hands < THIN ? "thin" : ""}"><td>${esc(label(name))}</td><td class="n">${num(hands)}</td><td class="n ${colour(chips)}">${gain(chips)}</td><td class="n">${gain(rate)} <small>±${num(wide)}</small></td><td><span class="range ${tone}" style="--zero:${at(0)};--from:${at(rate - wide)};--to:${back(rate + wide)};--at:${at(rate)}"><i></i><b></b></span></td></tr>`;
+    }).join("")}</tbody></table></section>`;
+  }).join(""));
+}
+
+/* ---- health: owner only, counted by the keeper every two minutes ---- */
+let health = null, examined = 0;
+async function askHealth() {
+  examined = Date.now();
+  try {
+    const reply = await fetch("/api/health", { cache: "no-store" });
+    if (!reply.ok) throw new Error(await reply.text());
+    health = await reply.json();
+    redraw();
+  } catch (e) { tell(e.message || "The website did not answer."); }
+}
+const size = bytes => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${num(Math.round(bytes / 1e6))} MB`;
+const sumOf = (rows, i) => rows.reduce((all, r) => all + r[i], 0);
+// What to look at, worst first: [lamp, title, what we saw].
+function checks(h) {
+  const turns = sumOf(h.bots, 1), safe = sumOf(h.bots, 2), hands = sumOf(h.bots, 3), lost = sumOf(h.bots, 4), broken = sumOf(h.bots, 5), copy = h.saved;
+  const slow = Math.max(0, ...h.streets.map(s => s[4])), old = clock() - h.at > 10 * MINUTE;
+  const list = [
+    [old ? "bad" : "good", "These numbers", `counted ${before(h.at)}${old ? ". They should be two minutes old at most" : ""}`],
+    [safe ? "wait" : "good", "Turns played without thinking", safe ? `${num(safe)} of ${num(turns)}: ${h.why.map(([why, times]) => `${esc(why)} (${num(times)})`).join(", ")}` : `none of ${num(turns)}`],
+    [slow > 20000 ? "bad" : slow > 5000 ? "wait" : "good", "Slowest answer", `${(slow / 1000).toFixed(1)} s. The venue allows 45 s`],
+    [lost > hands / 50 ? "bad" : lost ? "wait" : "good", "Hands missing from the records", lost ? `${num(lost)}, with ${num(hands)} saved. A restart or a lost connection in the middle of a hand does this` : `none, ${num(hands)} saved`],
+    [broken ? "bad" : "good", "Broken lines in the records", broken ? num(broken) : `none in ${size(h.logs)}`],
+    copy ? [copy.late || copy.missing ? "bad" : "good", "Nightly copy off this server", `${before(copy.at)}, ${num(copy.lines)} lines checked${copy.missing ? `, ${num(copy.missing)} missing in the copy` : ""}${copy.late ? ". Last night's did not come through" : ""}`]
+      : ["wait", "Nightly copy off this server", "no note of one yet"],
+  ];
+  if (h.total) list.push([h.free < h.total / 10 ? "bad" : "good", "Memory", `${size(h.free)} of ${size(h.total)} free${h.used ? `, the bots use ${size(h.used)}` : ""}`]);
+  if (h.started) list.push(["good", "The bots' program", `started ${before(h.started)}`]);
+  const order = { bad: 0, wait: 1, good: 2 };
+  return list.sort((a, b) => order[a[0]] - order[b[0]]);
+}
+function drawHealth() {
+  el("healthmore").hidden = !state.owner || !health;
+  if (!state.owner || !health) {
+    draw(el("healthsub"), ""); draw(el("checks"), "");
+    draw(el("healthnote"), state.owner ? "Counting..." : "This is for the owner. “Show our cards” opens it with the key.");
+    if (state.owner && Date.now() - examined > 5 * SECOND) askHealth();
+    return;
+  }
+  if (Date.now() - examined > MINUTE) askHealth();
+  const all = checks(health), bad = all.filter(c => c[0] === "bad").length, wait = all.filter(c => c[0] === "wait").length;
+  draw(el("healthsub"), bad ? `<span class="down">${count(bad, "thing needs", "things need")} a look</span>` : wait ? `nothing serious, ${count(wait, "small thing")}` : "yes, everything");
+  draw(el("healthnote"), "The last 24 hours, from the bots' own records. This page only shows, it changes nothing.");
+  draw(el("checks"), all.map(([lamp, title, text]) => `<li><span><i class="lamp ${lamp}"></i>${title}</span><span class="dim">${text}</span></li>`).join(""));
+  const ms = i => ({ get: s => s[1] ? s[i] : null, show: s => s[1] ? `${num(s[i])} ms` : "–" });
+  table("times", [
+    { name: "Street", left: true, show: s => esc(s[0]) },
+    { name: "Turns", get: s => s[1], show: s => num(s[1]) },
+    { name: "Usual", hint: "Half of the answers are faster", ...ms(2) },
+    { name: "Slow", hint: "One answer in 20 is slower", ...ms(3) },
+    { name: "Slowest", ...ms(4) },
+  ], health.streets, { key: s => s[0] });
+  const warn = i => ({ get: b => b[i], show: b => n(num(b[i]), b[i] ? "down" : "") });
+  table("records", [
+    { name: "Bot", left: true, up: true, get: b => b[0], show: b => `<b>${esc(proper(b[0]))}</b>` },
+    { name: "Turns", get: b => b[1], show: b => num(b[1]) },
+    { name: "Hands", get: b => b[3], show: b => num(b[3]) },
+    { name: "Without thinking", ...warn(2) },
+    { name: "Missing hands", ...warn(4) },
+    { name: "Broken lines", hint: "In the whole record, not only the last day", ...warn(5) },
+    { name: "Last turn", get: b => b[6], show: b => b[6] ? before(b[6]) : "–" },
+  ], health.bots, { key: b => b[0], none: "No records yet." });
 }
 
 /* ---- updates ---- */
@@ -700,14 +1207,15 @@ document.addEventListener("click", async event => {
 /* ---- pages and news ---- */
 const PAGES = Array.from(document.querySelectorAll("article"), a => a.id);
 const DRAW = {
-  home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); },
-  table: drawTable, players: drawPlayers, hands: drawHands, updates: drawUpdates,
+  home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawFoes(); },
+  table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, updates: drawUpdates,
 };
 let page = "home", asked = 0;
 function drawAll() {
   asked = 0;
   if (!state) return;
   DRAW[page]();
+  drawWho();
   // The mark on the menu and the box on the home page tell of a new version.
   if (page !== "updates") drawUpdates();
   count_on();

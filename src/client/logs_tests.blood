@@ -18,6 +18,6 @@ test "a log past its size is set aside, and only one old one is kept" {
         set_aside(path, 10)?
         assert std.sys.Fs.read_text(old)? == "second long one\n"
         append_line(path, "new")?
-        assert std.sys.Fs.stat(old)?.mode & 511 == 384
+        assert std.os.target() is .Windows || std.sys.Fs.stat(old)?.mode & 511 == 384
     }
 }

@@ -1,0 +1,194 @@
+/// All hands our bots have played, from their logs, for the owner: a page of them that fits what is asked
+/// for, newest first, and one hand with everything the bot thought in it. Reads only.
+namespace svan.web
+
+/// Hands on one page.
+const AT_ONCE: u64 = 50
+
+/// What to look for. Empty or 0: anything.
+pub struct Wanted {
+    pub bot: str = "",
+    /// "fold", "won" or "show".
+    pub end: str = "",
+    /// Part of a player's name.
+    pub player: str = "",
+    /// Our place at the table, as `place_of` names it.
+    pub place: str = "",
+    /// At least this many chips won or lost.
+    pub least: i64 = 0,
+    /// Only what ended before this, Unix milliseconds: the next page.
+    pub before: i64 = 0,
+}
+
+pub fn Wanted.from(query: str) -> Wanted {
+    let q = http.Form.parse(query)
+    Wanted {
+        bot: std.text.lower(http.Form.get_cloned(q, "bot") ?? ""),
+        end: http.Form.get_cloned(q, "end") ?? "",
+        player: std.text.lower(http.Form.get_cloned(q, "player") ?? ""),
+        place: http.Form.get_cloned(q, "place") ?? "",
+        least: std.num.parse_i64(http.Form.get_cloned(q, "least") ?? "") ?? 0,
+        before: std.num.parse_i64(http.Form.get_cloned(q, "before") ?? "") ?? 0,
+    }
+}
+
+/// One of our hands in the list.
+@derive(std.Json)
+pub struct Hand {
+    pub bot: str,
+    /// Which log it is in: a bot may be called otherwise in its keys file.
+    pub log: str,
+    pub id: str,
+    pub at: i64,
+    /// Chips won or lost; left out when the log can't tell.
+    @std.Json(omit_empty: true) pub net: Option<i64> = .None,
+    pub hole: str,
+    pub board: str,
+    pub pot: i64,
+    pub bb: i64,
+    pub end: str,
+    pub place: str,
+    pub players: u64,
+    pub v: str,
+}
+
+@derive(std.Json)
+struct Leaf {
+    hands: Vec<Hand>,
+    more: bool,
+}
+
+/// Our place: how many players act after us before the flop, seen from the button.
+fn place_of(h: svan.api.Record, me: u64) -> str {
+    let n = h.players.len()
+    if h.players[me].post >= h.big_blind && h.big_blind > 0 { return "BB" }
+    if h.players[me].post > 0 { return if n == 2 { "BTN" } else { "SB" } }
+    // Seats from us on to the button.
+    let to: u64 = 0
+    let i = me
+    while i < n * 2 && h.players[i % n].seat != h.button && to < n {
+        i += 1
+        to += 1
+    }
+    if to == 0 { "BTN" } else if to == 1 { "CO" } else if to == 2 { "HJ" } else { "UTG" }
+}
+
+/// The hand in a log line as the list shows it. `ours` are our bots' names in lower case.
+fn hand_of(log: str, line: str, ours: Vec<str>) -> Option<Hand> {
+    let read = try svan.engine.read_hand(std.bytes.of_str(line).view_of())
+    let .Ok(h) = move read else { return .None }
+    let me: Option<u64> = .None
+    for i in 0..h.players.len() { if ours.contains(std.text.lower(h.players[i].name)) { me = .Some(i) } }
+    let hero = me?
+    let seat = h.players[hero].seat
+    let c = std.json.Cursor.new(line)
+    let hole = c.str_or("h", "") ?? ""
+    for s in h.shown { if hole.is_empty() && s.seat == seat { hole = svan.poker.cards_text(s.cards.view_of()) } }
+    let folded = false
+    let pot: i64 = 0
+    for p in h.players { pot += p.post }
+    for a in h.acts {
+        pot += a.added
+        if a.seat == seat && a.kind is .Fold { folded = true }
+    }
+    let known = c.i64_or("net", std.i64.MIN) ?? std.i64.MIN
+    .Some(Hand {
+        bot: h.players[hero].name.clone(), log: log.clone(), id: c.str_or("id", "") ?? "", at: c.i64_or("t", 0) ?? 0,
+        net: if known > std.i64.MIN { .Some(known) } else { svan.sim.results.net_of(h, hero) },
+        hole, board: svan.poker.cards_text(h.board.view_of()), pot, bb: h.big_blind,
+        end: if folded { "fold" } else if h.shown.is_empty() { "won" } else { "show" },
+        place: place_of(h, hero), players: h.players.len(), v: c.str_or("v", "") ?? "",
+    })
+}
+
+fn Wanted.fits(w: Wanted, h: Hand) -> bool {
+    if !w.bot.is_empty() && std.text.lower(h.bot) != w.bot { return false }
+    if !w.end.is_empty() && h.end != w.end { return false }
+    if !w.place.is_empty() && h.place != w.place { return false }
+    if w.least > 0 {
+        let net = h.net ?? 0
+        if net < w.least && net > -w.least { return false }
+    }
+    true
+}
+
+/// A log and how far back it was read: lines from `left` on are done.
+struct Reel {
+    log: str,
+    lines: Vec<str>,
+    left: u64,
+    at: i64 = 0,
+}
+
+/// Goes back to the next line that is old enough, and notes when that hand ended.
+fn Reel.back(mut r: Reel, before: i64) {
+    while r.left > 0 {
+        r.left -= 1
+        r.at = std.json.Cursor.new(r.lines[r.left]).i64_or("t", 0) ?? 0
+        if r.at > 0 && (before <= 0 || r.at < before) { return }
+    }
+    r.at = 0
+}
+
+pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.Fs } {
+    let reels: Vec<Reel> = []
+    for e in std.sys.Fs.list(data) ?? [] {
+        if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
+        let lines: Vec<str> = []
+        for l in (std.sys.Fs.read_text("$data/${e.name}") ?? "").lines() { lines.push(l.clone()) }
+        let r = Reel { log: e.name["hands-".len()..e.name.len() - ".jsonl".len()].clone(), left: lines.len(), lines }
+        r.back(w.before)
+        reels.push(r)
+    }
+    let out: Vec<Hand> = []
+    let more = false
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..reels.len() {
+            if reels[i].at == 0 { continue }
+            if next is .Some(j) { if reels[j].at >= reels[i].at { continue } }
+            next = .Some(i)
+        }
+        let .Some(i) = next else { break }
+        let line = reels[i].lines[reels[i].left].clone()
+        // Names are in the line as they are, so most hands without the player need no reading.
+        if w.player.is_empty() || std.text.lower(line).contains(w.player) {
+            if hand_of(reels[i].log, line, ours) is .Some(h) {
+                if w.fits(h) {
+                    if out.len() == AT_ONCE {
+                        more = true
+                        break
+                    }
+                    out.push(h)
+                }
+            }
+        }
+        reels[i].back(w.before)
+    }
+    std.json.encode(Leaf { hands: out, more })
+}
+
+/// The log line of hand `id` as it is, and the lines of all decisions the bot took in it. `log` is
+/// the name in the file names, and must be one of a log that is there.
+pub fn hand_json(data: str, log: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if id.is_empty() { return .None }
+    let there = false
+    for e in std.sys.Fs.list(data) ?? [] { if e.name == "hands-$log.jsonl" { there = true } }
+    if !there { return .None }
+    let found: str = ""
+    for l in (std.sys.Fs.read_text("$data/hands-$log.jsonl") ?? "").lines() {
+        if l.contains(id) && is_of(l, "id", id) { found = l.clone() }
+    }
+    if found.is_empty() { return .None }
+    let thoughts: Vec<str> = []
+    for l in (std.sys.Fs.read_text("$data/decisions-$log.jsonl") ?? "").lines() {
+        if l.contains(id) && is_of(l, "hand", id) { thoughts.push(l.clone()) }
+    }
+    .Some("{\"hand\":$found,\"thoughts\":[${std.text.join(thoughts, ",")}]}")
+}
+
+/// Whether the line is whole JSON with this value.
+priv fn is_of(line: str, key: str, value: str) -> bool {
+    let v = try { std.json.Value.parse(line)? } catch { _ => return false }
+    if v.get_view(key) is .Some(x) { (x.as_str() ?? "") == value } else { false }
+}

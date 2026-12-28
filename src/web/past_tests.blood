@@ -1,0 +1,56 @@
+namespace svan.web
+
+const ANN: str = r#"{"deal":{"btn":2,"seats":[[0,"me",990,10],[1,"Bo",980,20],[2,"Cy",1000,0]]},"bb":20,"b":"Td2s6d3hAs","a":[[2,"f",0],[0,"r",50],[1,"c",40],[0,"r",100],[1,"f",0]],"cuts":[3,5,5],"sd":{},"won":[0],"t":TIME,"id":"ID","v":"abc"}"#
+
+priv fn line(id: str, t: u64) -> str { "${ANN.replace("ID", id).replace("TIME", "$t")}\n" }
+
+test "hands are found newest first, page by page, each once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one: str = ""
+        let two: str = ""
+        for i in 1u64..=70 {
+            one.push(line("a$i", i * 10))
+            two.push(line("b$i", i * 10 + 5).replace("\"me\"", "\"us\""))
+        }
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", one)?
+        std.sys.write_text("${dir.path()}/hands-Two.jsonl", "$two{\"cut off")?
+        std.sys.write_text("${dir.path()}/decisions-One.jsonl", "")?
+        let ours: Vec<str> = ["me", "us"]
+        let first = hands_json(dir.path(), Wanted {}, ours)
+        assert first.starts_with(r#"{"hands":[{"bot":"us","log":"Two","id":"b70","at":705,"net":60,"hole":"","board":"Td2s6d3hAs","pot":220,"bb":20,"end":"won","place":"SB","players":3,"v":"abc"},{"bot":"me","log":"One","id":"a70""#)
+        assert first.ends_with(r#""more":true}"#) && first.contains(r#""id":"b46""#) && !first.contains(r#""id":"a45""#)
+        let last = hands_json(dir.path(), Wanted { before: 205 }, ours)
+        assert last.starts_with(r#"{"hands":[{"bot":"me","log":"One","id":"a20""#) && last.contains(r#""id":"a1""#) && last.ends_with(r#""more":false}"#)
+        // What is asked for, and nothing else.
+        assert !hands_json(dir.path(), Wanted.from("bot=ME"), ours).contains("\"us\"")
+        assert hands_json(dir.path(), Wanted.from("least=61"), ours) == r#"{"hands":[],"more":false}"#
+        assert hands_json(dir.path(), Wanted.from("least=60&player=bo&end=won&place=SB"), ours).contains("b70")
+        for none in ["player=nobody", "end=show", "place=BTN", "before=5"] { assert hands_json(dir.path(), Wanted.from(none), ours) == r#"{"hands":[],"more":false}"# }
+    }
+}
+
+test "one hand comes with its thoughts, and no other file can be asked for" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let full = line("h1", 5).replace("\"v\":\"abc\"", "\"v\":\"abc\",\"h\":\"AhKs\",\"net\":-7")
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", "${line("h0", 4)}$full")?
+        std.sys.write_text("${dir.path()}/decisions-One.jsonl", "{\"hand\":\"h1\",\"ms\":3}\n{\"hand\":\"h0\"}\n{\"hand\":\"h1\",\"ms\":4}\n{\"hand\":\"h1\",\"ms")?
+        std.sys.write_text("${dir.path()}/web-key", "secret")?
+        assert hand_json(dir.path(), "One", "h1") == .Some("{\"hand\":${full.trim()},\"thoughts\":[{\"hand\":\"h1\",\"ms\":3},{\"hand\":\"h1\",\"ms\":4}]}")
+        // Our cards and result as the client wrote them.
+        assert hands_json(dir.path(), Wanted {}, ["me"]).contains(r#""net":-7,"hole":"AhKs""#)
+        for log in ["", "Two", "../One", "One.jsonl", "../web-key"] { assert hand_json(dir.path(), log, "h1").is_none() }
+        for id in ["", "h", "h2", "\""] { assert hand_json(dir.path(), "One", id).is_none() }
+    }
+}
+
+test "our place at the table" {
+    let names: [str; 6] = ["SB", "BB", "UTG", "HJ", "CO", "BTN"]
+    let players: Vec<svan.api.Player> = []
+    for i in 0u8..6 { players.push(svan.api.Player { seat: i, name: "p$i", stack: 2000, post: if i == 0 { 10 } else if i == 1 { 20 } else { 0 } }) }
+    let h = svan.api.Record { button: 5, big_blind: 20, players, board: [], acts: [], shown: [], winners: [] }
+    for i in 0u64..6 { assert place_of(h, i) == names[i] }
+}

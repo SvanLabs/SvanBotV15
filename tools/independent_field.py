@@ -86,7 +86,7 @@ class View:
         s.h, s.i, s.hole, s.board, s.rng, s.story = h, i, hole, board, rng, story
         s.owed, s.pot = h.owed(i), sum(h.total)
         s.price = s.owed / (s.pot + s.owed) if s.owed else 0
-        s.can = h.may_raise(i, False)
+        s.can = h.may_raise(i)
         s.most = h.bet[i] + h.stack[i]
         s.low = min(h.level + h.step, s.most)
         s.others = [j for j in range(h.n) if j != i and j not in h.folded]
@@ -283,13 +283,13 @@ def one_hand(us, seat, kinds, late, deck, button, depth, seed, tally):
             if seat: seat.tell('board ' + ' '.join(map(str, board)))
             continue
         if i == us and seat:
-            can, owed = h.may_raise(i, False), h.owed(i); most = h.bet[i] + h.stack[i]; low = min(h.level + h.step, most)
+            can, owed = h.may_raise(i), h.owed(i); most = h.bet[i] + h.stack[i]; low = min(h.level + h.step, most)
             got = seat.ask(f'turn {owed} {low if can else 0} {most if can else 0}'); tally['turns'] += 1
             if got[-1] == 'blind': tally['blind'] += 1; got.pop()
             what, to = {'fold': 'f', 'check': 'c', 'call': 'c', 'raise': 'r'}[got[0]], int(got[1]) if len(got) > 1 else 0
             if (what == 'r' and not (can and low <= to <= most)) or (got[0] == 'check' and owed): tally['illegal'] += 1; what, to = 'f', 0
         else: what, to = PLAYER[late if late and i != us else kinds[i]](View(h, i, holes[i], board, story, rng[i]))
-        if what == 'r' and not h.may_raise(i, False): what = 'c'
+        if what == 'r' and not h.may_raise(i): what = 'c'
         if what == 'f' and not h.owed(i): what = 'c'
         if what == 'r': to = max(min(h.level + h.step, h.bet[i] + h.stack[i]), min(to, h.bet[i] + h.stack[i]))
         owed, before = h.owed(i), h.stack[i]

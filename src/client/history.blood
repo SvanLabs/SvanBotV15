@@ -34,6 +34,9 @@ pub struct Source {
     pub id: str = "",
     pub at: i64 = 0,
     pub version: str = "",
+    /// Our two cards, and the chips the hand brought us. Unknown: left out.
+    pub hole: str = "",
+    pub net: Option<i64> = .None,
 }
 
 pub fn history_line(r: svan.api.Record, from: Source) -> str {
@@ -65,6 +68,8 @@ pub fn history_line(r: svan.api.Record, from: Source) -> str {
     if from.at > 0 { line.push(",\"t\":${from.at}") }
     if !from.id.is_empty() { line.push(",\"id\":${quoted(from.id)}") }
     if !from.version.is_empty() { line.push(",\"v\":${quoted(from.version)}") }
+    if !from.hole.is_empty() { line.push(",\"h\":${quoted(from.hole)}") }
+    if from.net is .Some(chips) { line.push(",\"net\":$chips") }
     line.push("}")
     line
 }

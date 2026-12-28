@@ -165,6 +165,16 @@ priv fn judge(h: svan.api.Record, me: u64, id: str, version: str) -> Option<Play
     })
 }
 
+/// Chips `me` won or lost in the hand, by the rules. `None` when the log can't tell.
+pub fn net_of(h: svan.api.Record, me: u64) -> Option<i64> {
+    let r = replay(h)?
+    let put = r.t.total_in[me].to_i64()
+    if r.t.won_early() || !r.t.live(me) { return .Some((if r.t.live(me) { r.t.pot.to_i64() } else { 0 }) - put) }
+    let holes = holes_of(h, r)
+    if h.board.len() != 5 || !all_shown(r.t, holes) { return .None }
+    .Some(paid(r.t, holes, svan.poker.set_of(h.board), me) - put)
+}
+
 /// Reads a hands log. `names` are in lower case.
 pub fn read(text: str, names: Vec<str>) -> Log {
     let log = Log { hands: [] }

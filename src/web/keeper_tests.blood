@@ -24,13 +24,13 @@ test "a damaged memory of the season is kept beside the new one, and a missing o
 /// consume whole lines only: a line cut by the chunk end is left for the next read, never
 /// half-counted (TKT-0055 gaps G3/G6, stored-lines side).
 test "count_lines and tick_lines consume whole lines only" {
-    let reads = Map.new<str, Read>()
+    let reads = Map.new<str, Profile>()
     let text = "${HAND2}\n${HAND2}\npartial"
     let used = count_lines(std.bytes.Bytes.from_vec(move std.bytes.of_str(text)), mut reads)
     assert used == HAND2.len() * 2 + 2
     let ann = reads.lookup("ann") ?? fail std.NotFound {}
     assert ann.hands == 2
-    let reads2 = Map.new<str, Read>()
+    let reads2 = Map.new<str, Profile>()
     assert count_lines(std.bytes.Bytes.from_vec(move std.bytes.of_str(HAND2)), mut reads2) == 0 && reads2.is_empty()
     let ticks: Vec<Tick> = []
     let dtext = "{\"at\":1000,\"ms\":42}\n{\"at\":2000,\"safe\":\"x\"}\n{\"at\":3000,\"ms\":"
@@ -70,6 +70,14 @@ test "read_ops reads appends once and survives log rotation" {
         read_ops(dir.path(), 5000, mut seen, mut recent, mut ops)?
         let o = ops.lookup("x") ?? fail std.NotFound {}
         assert o.decisions == 3 && o.p50 == .Some(30) && o.version == "cd34" && o.last_at == 3500
+        // The bot has another name at the venue than in the keys file: the page looks for that one.
+        std.sys.Fs.make_dir_all("${dir.path()}/live")?
+        std.sys.write_text("${dir.path()}/live/X.json", std.json.encode(Bot { bot: "Why", at: 1, state: "playing" }))?
+        read_ops(dir.path(), 5000, mut seen, mut recent, mut ops)?
+        assert (ops.lookup("why") ?? fail std.NotFound {}).last_at == 3500
+        let h = Health {}
+        h.catch_up(dir.path(), 5000)?
+        assert h.json(5000, "", Machine {}).contains(r#"["why",1,0,"#)
     }
 }
 

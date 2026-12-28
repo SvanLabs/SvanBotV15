@@ -117,6 +117,16 @@ pub struct Rival {
     pub name: str,
     pub read: Read,
     pub rank: u64 = 0,
+    /// Could raise a raise before the flop, and did.
+    pub could3: u64 = 0,
+    pub did3: u64 = 0,
+    /// Bets and raises after the flop, and calls.
+    pub pushes: u64 = 0,
+    pub calls: u64 = 0,
+    /// Chips won, over the hands that have a price, and when we last met.
+    pub net: i64 = 0,
+    pub priced: u64 = 0,
+    pub last: i64 = 0,
 }
 
 /// Operator numbers for one bot, from its decision log: how fast it answers, and how often

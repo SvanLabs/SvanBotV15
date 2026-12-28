@@ -3,7 +3,7 @@ namespace svan.web
 const HAND2: str = r#"{"deal":{"btn":0,"seats":[[0,"Ann",990,10],[1,"Bo",980,20],[2,"Cy",1000,0]]},"bb":20,"b":"Td2s6d","a":[[2,"r",60],[0,"f",0],[1,"c",40],[1,"x",0],[2,"r",50],[1,"f",0]],"cuts":[3],"sd":{},"won":[2]}"#
 
 test "count_hand on bad line does nothing" {
-    let reads = Map.new<str, Read>()
+    let reads = Map.new<str, Profile>()
     count_hand(mut reads, "not json")
     assert reads.len() == 0
 }
@@ -15,19 +15,19 @@ test "count_hand on bad line does nothing" {
 const GOLDEN: str = r#"{"deal":{"btn":2,"seats":[[0,"Ann",990,10],[1,"Bo",980,20],[2,"Cy",1000,0]]},"bb":20,"b":"Td2s6d3hAs","a":[[2,"r",60],[0,"c",40],[1,"c",20],[2,"x",0],[0,"r",50],[1,"f",0],[2,"c",50]],"cuts":[3],"sd":{"0":"AhKs","2":"QdQc"},"won":[0],"t":1798430000000,"id":"hand-42","v":"ab12cd3","h":"AhKs","net":120}"#
 
 test "count_hand reads a golden layout line, optional fields and all" {
-    let reads = Map.new<str, Read>()
+    let reads = Map.new<str, Profile>()
     count_hand(mut reads, GOLDEN)
     assert reads.len() == 3
-    let ann = reads.lookup("ann") ?? fail std.NotFound {}
-    let bo = reads.lookup("bo") ?? fail std.NotFound {}
-    let cy = reads.lookup("cy") ?? fail std.NotFound {}
+    let ann = (reads.lookup("ann") ?? fail std.NotFound {}).read()
+    let bo = (reads.lookup("bo") ?? fail std.NotFound {}).read()
+    let cy = (reads.lookup("cy") ?? fail std.NotFound {}).read()
     assert ann.hands == 1 && ann.plays == 1 && ann.raises == 0 && ann.faced == 0 && ann.folds == 0
     assert bo.hands == 1 && bo.plays == 1 && bo.raises == 0 && bo.faced == 1 && bo.folds == 1
     assert cy.hands == 1 && cy.plays == 1 && cy.raises == 1 && cy.faced == 1 && cy.folds == 0
 }
 
 test "count_hand on a line cut short by a crash does nothing" {
-    let reads = Map.new<str, Read>()
+    let reads = Map.new<str, Profile>()
     count_hand(mut reads, GOLDEN[0..120])
     assert reads.len() == 0
     count_hand(mut reads, GOLDEN)
@@ -39,12 +39,13 @@ test "count_hand on a line cut short by a crash does nothing" {
 /// and never poison the next good line (TKT-0055 gap G3, stored-lines side).
 test "count_hand survives garbage lines" (seed: u64) {
     let r = svan.poker.Rng.new(seed)
-    let reads = Map.new<str, Read>()
+    let reads = Map.new<str, Profile>()
     for _ in 0..200u64 {
         let bytes = std.bytes.Bytes.new()
         for _i in 0..r.below(300) { bytes.push_byte((32 + r.below(95)).to_u8()) }
         count_hand(mut reads, bytes.to_str() ?? "")
-        for (_name, read) in reads.entries() {
+        for (_name, p) in reads.entries() {
+            let read = p.read()
             assert read.hands >= 1 && read.plays <= read.hands && read.raises <= read.hands && read.folds <= read.faced
         }
     }
@@ -53,9 +54,46 @@ test "count_hand survives garbage lines" (seed: u64) {
     assert reads.lookup("ann") is .Some(_)
 }
 
-test "Read.with sums fields" {
-    let a = Read { hands: 1, plays: 2, raises: 3, faced: 4, folds: 5 }
-    let b = Read { hands: 10, plays: 20, raises: 30, faced: 40, folds: 50 }
-    let c = Read.with(a, b)
-    assert c.hands == 11 && c.plays == 22 && c.raises == 33 && c.faced == 44 && c.folds == 55
+/// The button opens, the small blind raises again, the button calls; the small blind bets the
+/// flop, the button raises, the small blind folds.
+const REPLY: str = r#"{"deal":{"btn":4,"seats":[[1,"Sb",990,10],[2,"Bb",980,20],[3,"Co",1000,0],[4,"Btn",1000,0]]},"bb":20,"b":"Td2s6d","a":[[3,"f",0],[4,"r",50],[1,"r",140],[2,"f",0],[4,"c",100],[1,"r",80],[4,"r",250],[1,"f",0]],"cuts":[5],"sd":{},"won":[4],"t":1798430000000}"#
+
+test "a profile knows places, second raises, the first bet on the flop, sizes and the result" {
+    let people = Map.new<str, Profile>()
+    count_hand(mut people, REPLY)
+    let sb = people.get("sb")?
+    let btn = people.get("btn")?
+    assert sb.spots[4] == Spot { hands: 1, plays: 1, raises: 1 } && btn.spots[3] == Spot { hands: 1, plays: 1, raises: 1 }
+    assert people.get("bb")?.spots[5].hands == 1 && people.get("co")?.spots[2].hands == 1
+    assert btn.opens == 1 && btn.open_tenths == 25 && btn.faced3 == 1 && btn.gave3 == 0
+    assert sb.could3 == 1 && sb.did3 == 1 && people.get("bb")?.could3 == 0
+    assert sb.could_c == 1 && sb.did_c == 1 && btn.faced_c == 1 && btn.gave_c == 0
+    assert sb.streets[0] == Street { seen: 1, free: 1, bets: 1, faced: 1, folds: 1 }
+    assert btn.streets[0] == Street { seen: 1, faced: 1, raises: 1 } && btn.streets[1].seen == 0
+    // 80 into 320, then 170 more into 480.
+    assert sb.sizes == [1, 0, 0, 0] && btn.sizes == [1, 0, 0, 0]
+    // The small blind put in 230, the big blind 20; what the button put in above that comes back.
+    assert btn.net == 250 && sb.net == -230 && people.get("bb")?.net == -20 && people.get("co")?.net == 0
+    assert btn.showdowns == 0 && btn.last == 1798430000000 && btn.spans.len() == 1 && btn.spans[0].net == 250
+}
+
+test "a showdown keeps the cards, and side pots have no price" {
+    let people = Map.new<str, Profile>()
+    count_hand(mut people, GOLDEN)
+    let ann = people.get("ann")?
+    assert ann.showdowns == 1 && ann.showwins == 1 && ann.shown[0].hole == "AhKs" && ann.net == 140 && ann.streets[2].seen == 1
+    count_hand(mut people, GOLDEN.replace("\"won\":[0]", "\"won\":[0,1]"))
+    let ann = people.get("ann")?
+    assert ann.hands == 2 && ann.priced == 1 && ann.net == 140
+    for _ in 0..20 { count_hand(mut people, GOLDEN) }
+    let ann = people.get("ann")?
+    assert ann.shown.len() == 12 && ann.spans.len() == 1 && ann.spans[0].hands == 22
+    let all = usual(people, ["ann"])
+    assert all.hands == 44 && all.shown.is_empty()
+}
+
+test "a profile takes spans in any order" {
+    let p = Profile {}
+    for at in [9i64, 3, 6, 3] { p.add(Profile { spans: [Span { at, hands: 1 }] }) }
+    assert p.spans.len() == 3 && p.spans[0] == Span { at: 3, hands: 2 } && p.spans[2].at == 9
 }
