@@ -6,6 +6,7 @@
 namespace svan.client
 
 /// A player at the table between hands.
+@derive(std.Json)
 pub struct Occupant {
     pub seat: u8,
     pub name: str,
@@ -15,6 +16,7 @@ pub struct Occupant {
 }
 
 /// What has been seen of one seat in the current hand.
+@derive(std.Json)
 pub struct HandSeat {
     pub seat: u8,
     pub name: str,
@@ -33,6 +35,7 @@ pub struct HandSeat {
     pub acted: bool = false,
 }
 
+@derive(std.Json)
 pub struct Hand {
     pub id: str,
     pub button: u8,
@@ -50,6 +53,7 @@ pub struct Hand {
     pub broken: bool = false,
 }
 
+@derive(std.Json)
 pub struct Table {
     pub hero: Option<u8> = .None,
     pub dealer: u8 = 0,

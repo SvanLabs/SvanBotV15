@@ -124,7 +124,7 @@ function leader() {
 }
 
 // One bot's season, oldest first: the keeper's half-hour notes, then the newest standings.
-function history(b) {
+function raceOf(b) {
   const { season, race } = state;
   if (!season) return [];
   const column = 2 + 3 * race.names.findIndex(name => alike(name, b.bot));
@@ -137,7 +137,7 @@ function history(b) {
 
 // Speed per hour over the last day, or less when we know less. Nothing under an hour.
 function speed(b) {
-  const all = history(b), last = all.at(-1), start = all.find(p => p.at >= last.at - DAY);
+  const all = raceOf(b), last = all.at(-1), start = all.find(p => p.at >= last.at - DAY);
   const hours = last ? (last.at - start.at) / HOUR : 0;
   if (hours < 1) return null;
   const per = key => (last[key] - start[key]) / hours;
@@ -287,7 +287,7 @@ function drawHero(b) {
   draw(el("score"), `<p><i class="lamp ${active(b) ? "good" : ""}"></i>${esc(b.bot)}: ${doing(b).toLowerCase()}${others ? `. ${count(others, "bot rests", "bots rest")}` : ""}</p>
     <h1 class="${colour(won)}">${live(won, "gain")}</h1>
     <p>chips ${won < 0 ? "lost" : "won"} at the tables ${season ? `this season, over ${count(r.hands, "hand")}` : `over ${count(b.hands, "hand")}`}</p>`);
-  const curve = season && state.season.starts ? [[state.season.starts, 0], ...history(b).filter(p => p.at > state.season.starts).map(p => [p.at, p.won])] : [];
+  const curve = season && state.season.starts ? [[state.season.starts, 0], ...raceOf(b).filter(p => p.at > state.season.starts).map(p => [p.at, p.won])] : [];
   draw(el("scene"), scenery(el("hero").clientWidth, el("hero").clientHeight, curve));
   el("scene").setAttribute("aria-label", curve.length > 1 ? `Chips won through the season, ${gain(won)} so far` : "");
 }
@@ -326,7 +326,7 @@ function drawTrouble() {
   draw(el("trouble"), stuck.map(b => `<p><b>${esc(b.bot)} is not playing</b>${esc(b.trouble)}</p>`).join(""));
 }
 
-/* ---- operator panel: owner only, read from the decision logs, nothing to press ---- */
+/* ---- operator panel: owner only, read from the decision logs, and the pause button ---- */
 function drawOps() {
   el("opsbox").hidden = !state.owner;
   if (!state.owner) return;
@@ -343,6 +343,10 @@ function drawOps() {
     { name: "Version", left: true, cls: "kind", show: b => esc(of(b)?.version || "–") },
     { name: "Trouble", left: true, cls: "kind", get: trouble, show: b => esc(trouble(b)) || "none" },
   ], state.bots, { key: b => b.bot, none: "No bot yet." });
+  const still_in = state.bots.filter(active).length, trial = ["trial", "back"].includes(state.version.phase);
+  draw(el("playing"), state.paused
+    ? `<div class="offer"><div><h3>${still_in ? `Pausing: ${count(still_in, "bot finishes its hand", "bots finish their hands")}` : "All bots are paused"}</h3><p class="dim">They stay paused through updates and restarts until you let them play.</p></div><button class="go" data-play="play">Play again</button></div>`
+    : `<div class="offer"><p class="dim">${trial ? "A new version is on trial. Pausing works again once that is over." : "Each bot finishes its hand, then leaves the table with its chips."}</p><button data-play="pause" ${trial ? "disabled" : ""}>Pause all bots</button></div>`);
 }
 
 function outlook(b) {
@@ -358,10 +362,10 @@ function outlook(b) {
 
 let moments = [], picked = -1;
 function drawGraph(b) {
-  moments = history(b);
+  moments = raceOf(b);
   if (moments.length < 3) { draw(el("graph"), `<p class="dim">The graph starts once there is an hour of standings.</p>`); return; }
   const start = moments[0].at, end = moments.at(-1).at, W = 600, H = 200;
-  const rest = state.bots.filter(x => x !== b).map(history).filter(l => l.some(p => p.hands)).map(l => l.filter(p => p.at >= start));
+  const rest = state.bots.filter(x => x !== b).map(raceOf).filter(l => l.some(p => p.hands)).map(l => l.filter(p => p.at >= start));
   const values = [...moments.flatMap(p => [p.first, p.score]), ...rest.flat().map(p => p.score)];
   const step = [500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000].find(s => Math.max(...values) / s <= 4) ?? 1e6;
   const ceiling = Math.max(...values) * 1.05, x = t => (t - start) / (end - start) * W, y = v => H - v / ceiling * H;
@@ -402,7 +406,7 @@ el("graph").addEventListener("keydown", event => {
 
 // What each of our bots won over the last day, from the keeper's half-hour notes.
 function lastDay(b) {
-  const all = history(b), last = all.at(-1);
+  const all = raceOf(b), last = all.at(-1);
   if (!last) return null;
   const start = all.find(p => p.at >= last.at - DAY);
   return last.at - start.at < HOUR ? null : { won: last.won - start.won, hands: last.hands - start.hands, hours: Math.round((last.at - start.at) / HOUR) };
@@ -453,7 +457,7 @@ function tally(b) {
 
 // A bot's chips won through the season, small.
 function spark(b) {
-  const all = history(b);
+  const all = raceOf(b);
   if (all.length < 3) return "";
   const won = all.map(p => p.won), low = Math.min(0, ...won), high = Math.max(0, ...won), start = all[0].at, end = all.at(-1).at;
   const y = v => 27 - (v - low) / (high - low || 1) * 24;
@@ -855,7 +859,7 @@ function drawWho() {
   const place = r?.rank || seat?.rank, facts = [data?.ours && "one of ours", place && `#${num(place)} this season`, at.length && `at a table with ${esc(at.join(" and "))} now`, p?.last && `last met ${before(p.last)}`].filter(Boolean);
   draw(el("whohead"), `<h2 class="cut" id="whoname">${esc(r?.name ?? name)}</h2><p>${p ? `<b>${kind({ hands: p.hands, plays: p.plays, raises: p.raises, faced: total(p, "faced"), folds: total(p, "folds") })}</b>` : ""}<small>${facts.join(" · ")}</small></p>`);
   const known = r ? `<dl class="tiles">${tile(num(r.score), "season chips")}${tile(num(r.hands), "hands this season")}${tile(gain(r.won), "won this season", colour(r.won))}${tile(num(r.rebuys), "rebuys")}</dl>` : "";
-  draw(el("whobody"), p ? dossier(data) : known + `<p class="dim wide">${failed ? esc(failed) : data ? "We have not played a hand with this player yet." : "Looking it up"}</p>`);
+  draw(el("whobody"), p ? dossier(data) + `<p class="row wide"><button data-with="${esc(name)}">Our hands with this player</button></p>` : known + `<p class="dim wide">${failed ? esc(failed) : data ? "We have not played a hand with this player yet." : "Looking it up"}</p>`);
   count_on();
 }
 async function meet(name) {
@@ -934,6 +938,7 @@ function drawPast() {
     return `<li tabindex="0" role="button" data-k="${esc(h.log + h.id)}" data-id="${esc(h.id)}" data-log="${esc(h.log)}"><time class="n dim">${WHEN.format(h.at)}</time><b class="cut">${esc(proper(h.bot))}</b><span>${cards(hole.length ? hole.map(c => card(c)) : [BACK, BACK])}</span><span>${board.length ? cards(board.map(c => card(c))) : `<small>No flop</small>`}</span><span class="sum n ${colour(h.net)}">${h.net == null ? "?" : gain(h.net)}</span><small class="how">${PLACE_NAME[h.place] ?? ""}, ${(ENDED[h.end] ?? "").toLowerCase()}</small></li>`;
   }).join("") || `<li>${busy ? "Looking..." : "No hand fits."}</li>`);
   el("older").hidden = !past.more;
+  el("keep").hidden = !past.hands.length;
 }
 // Asks for the first page, or for the one after what is shown. Only the newest question counts.
 async function search(older = false) {
@@ -988,7 +993,7 @@ function go(to) {
   drawOnce();
 }
 async function replay(log, id) {
-  const h = past.hands.find(x => x.log === log && x.id === id);
+  const h = past?.hands.find(x => x.log === log && x.id === id);
   try {
     const reply = await fetch(`/api/hand?${new URLSearchParams({ bot: log, id })}`, { cache: "no-store" });
     if (!reply.ok) throw new Error(await reply.text());
@@ -996,6 +1001,8 @@ async function replay(log, id) {
     pause();
     once = { hand: got.hand, thinks: got.thoughts, bot: proper(h?.bot ?? log), net: h?.net ?? got.hand.net ?? 0, at: 0 };
     drawOnce();
+    // The address now leads to this hand, for whoever has the key.
+    history.replaceState(null, "", `#hands/${encodeURIComponent(log)}/${encodeURIComponent(id)}`);
     el("replay").scrollIntoView({ block: "start", behavior: still.matches ? "auto" : "smooth" });
   } catch (e) { tell(e.message || "The website did not answer."); }
 }
@@ -1019,16 +1026,43 @@ el("replay").addEventListener("click", event => {
   else go({ first: 0, back: once.at - 1, next: once.at + 1, last: Infinity }[what] ?? once.at);
 });
 
+el("keep").addEventListener("click", () => {
+  const columns = ["time", "bot", "place", "players", "cards", "board", "big blind", "pot", "won or lost", "ended", "version", "id"];
+  // A spreadsheet would run a text that begins like a formula.
+  const cell = x => { const s = String(x ?? ""), safe = typeof x !== "number" && /^[=+\-@\t\r]/.test(s) ? "'" + s : s; return /[",\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe; };
+  const rows = past.hands.map(h => [new Date(h.at).toISOString(), proper(h.bot), h.place, h.players, h.hole, h.board, h.bb, h.pot, h.net ?? "", h.end, h.v.slice(0, 7), h.id]);
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([[columns, ...rows].map(r => r.map(cell).join(",")).join("\n") + "\n"], { type: "text/csv" }));
+  link.download = "svan-hands.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), MINUTE);
+});
+el("player").addEventListener("click", event => {
+  const name = event.target.closest("[data-with]")?.dataset.with;
+  if (name) { el("player").close(); lookFor({ player: name }); }
+});
+// Shows the hands that fit, from another page: `lookFor({ player: "bob" })`.
+function lookFor(what) {
+  el("sieve").reset();
+  for (const [name, value] of Object.entries(what)) el("sieve").elements[name].value = value;
+  past = { hands: [], more: false };
+  location.hash = "#hands";
+  search();
+  requestAnimationFrame(() => el("all").scrollIntoView({ block: "start" }));
+}
+
 /* ---- stats, for the owner ---- */
 const GROUPS = [
-  ["bot", "By bot", null], ["place", "By place at the table", ["BTN", "CO", "HJ", "UTG", "SB", "BB"]],
+  ["bot", "By bot", null], ["first", "By what we did before the flop", ["Raised first", "Reraised", "Called a raise", "Called a reraise", "Limped", "Checked the big blind", "Folded", "Won without acting"]], ["place", "By place at the table", ["BTN", "CO", "HJ", "UTG", "SB", "BB"]],
   ["until", "By how far we went", ["Before the flop", "Flop", "Turn", "River", "Showdown"]],
   ["stack", "By stack at stake, in big blinds", ["under 50", "50 to 100", "100 to 200", "over 200"]],
-  ["players", "By players at the table", null], ["day", "By day (UTC)", null], ["version", "By version", null],
+  ["players", "By players at the table", null], ["day", "By day (UTC)", null], ["hour", "By hour (UTC)", null], ["version", "By version", null],
 ];
 // Fewer hands than this say nothing yet.
 const THIN = 300;
-let stats = null, counted = 0;
+let stats = null, counted = 0, statsOf = "", lucky = true;
+el("statbots").addEventListener("click", event => { const bot = event.target.closest("[data-of]"); if (bot) { statsOf = bot.dataset.of; drawStats(); } });
+el("statluck").addEventListener("click", event => { const how = event.target.closest("[data-luck]"); if (how) { lucky = how.dataset.luck === "with"; drawStats(); } });
 async function askStats() {
   counted = Date.now();
   try {
@@ -1042,23 +1076,36 @@ function drawStats() {
   if (!state.owner) { draw(el("statnote"), "How we play is for the owner. “Show our cards” opens it with the key."); draw(el("statsub"), ""); draw(el("grids"), ""); return; }
   if (Date.now() - counted > 2 * 60 * SECOND) askStats();
   if (!stats) { draw(el("statnote"), "Counting..."); return; }
-  const all = stats.rows.find(r => r[0] === "all");
+  // With and without the luck of all-ins the rows look the same from here on.
+  const counts = lucky ? stats.rows : stats.rows.map(r => [r[0], r[1], r[2], r[7], r[8], r[9], r[6]]), all = counts.find(r => r[0] === "all");
   if (!all) { draw(el("statnote"), "No hands yet."); return; }
   draw(el("statsub"), `${count(all[2], "hand")}, ${n(gain(all[3]), colour(all[3]))} chips, ${n(gain(all[4]), colour(all[4]))} ± ${num(all[5])} bb/100`);
-  draw(el("statnote"), `Big blinds won per 100 hands, this season, from our own hand logs. ± is the 95% interval: when it crosses zero, luck alone can explain the number. Rows under ${THIN} hands are pale.${stats.undated + stats.unknown + stats.bad ? ` Left out: ${count(stats.undated, "hand")} saved without a time, which may be last season's, and ${num(stats.unknown + stats.bad)} the log can't settle.` : ""}`);
+  draw(el("statnote"), `Big blinds won per 100 hands, this season, from our own hand logs.${lucky ? "" : " An all-in counts as what it brings on average over the cards that could still have come."} ± is the 95% interval: when it crosses zero, luck alone can explain the number. Rows under ${THIN} hands are pale.${stats.undated + stats.unknown + stats.bad ? ` Left out: ${count(stats.undated, "hand")} saved without a time, which may be last season's, and ${num(stats.unknown + stats.bad)} the log can't settle.` : ""}`);
+  draw(el("statluck"), [["with", "Chips won"], ["without", "Without the luck of all-ins"]].map(([how, name]) => `<button data-luck="${how}" aria-pressed="${lucky === (how === "with")}">${name}</button>`).join(""));
+  draw(el("statbots"), ["", ...counts.filter(r => r[0] === "bot").map(r => r[1])].map(bot => `<button data-of="${esc(bot)}" aria-pressed="${bot === statsOf}">${bot ? esc(proper(bot)) : "All bots"}</button>`).join(""));
   draw(el("grids"), GROUPS.map(([group, title, order]) => {
-    const rows = stats.rows.filter(r => r[0] === group && r[2] > 0);
-    if (!rows.length) return "";
+    const rows = counts.filter(r => r[0] === (statsOf && group !== "bot" ? `${statsOf}/${group}` : group) && r[2] > 0);
+    if (!rows.length || group === "bot" && statsOf) return "";
     if (order) rows.sort((a, b) => order.indexOf(a[1]) - order.indexOf(b[1])); else if (group === "bot") rows.sort((a, b) => b[4] - a[4]); else if (group === "version") rows.sort((a, b) => b[6] - a[6]); else rows.reverse();
     // One scale per table, from the rows that say something.
     const sure = rows.filter(r => r[2] >= THIN), scale = sure.length ? sure : rows, low = Math.min(0, ...scale.map(r => r[4] - r[5])), high = Math.max(1, ...scale.map(r => r[4] + r[5]));
     const part = v => Math.max(0, Math.min(100, v)).toFixed(1) + "%", at = v => part(100 * (v - low) / (high - low)), back = v => part(100 * (high - v) / (high - low));
+    // Whether a version did better than the one before it, or whether it is too early to say.
+    const against = group === "version" ? versions(rows) : "";
     const label = name => group === "place" ? PLACE_NAME[name] ?? name : group === "bot" ? proper(name) : name;
     return `<section class="box" data-k="${group}"><header><h2>${title}</h2></header><table class="rates"><thead><tr><th></th><th>Hands</th><th>Chips</th><th>bb/100</th><th></th></tr></thead><tbody>${rows.map(([, name, hands, chips, rate, wide]) => {
       const tone = rate - wide > 0 ? "up" : rate + wide < 0 ? "down" : "";
       return `<tr class="${hands < THIN ? "thin" : ""}"><td>${esc(label(name))}</td><td class="n">${num(hands)}</td><td class="n ${colour(chips)}">${gain(chips)}</td><td class="n">${gain(rate)} <small>±${num(wide)}</small></td><td><span class="range ${tone}" style="--zero:${at(0)};--from:${at(rate - wide)};--to:${back(rate + wide)};--at:${at(rate)}"><i></i><b></b></span></td></tr>`;
-    }).join("")}</tbody></table></section>`;
+    }).join("")}</tbody></table>${against}</section>`;
   }).join(""));
+}
+// The newest version with enough hands against all hands of the versions before it.
+function versions(rows) {
+  const now = rows.find(r => r[2] >= THIN), past = rows.slice(rows.indexOf(now) + 1).filter(r => r[2] > 1);
+  if (!now || !past.length) return "";
+  const hands = past.reduce((all, r) => all + r[2], 0), rate = past.reduce((all, r) => all + r[4] * r[2], 0) / hands, wide = Math.sqrt(past.reduce((all, r) => all + (r[5] * r[2]) ** 2, 0)) / hands;
+  const gap = now[4] - rate, sure = Math.hypot(now[5], wide);
+  return `<p class="dim">${esc(now[1])} against all before it: ${gain(gap)} ± ${num(sure)} bb/100. ${gap > sure ? "It plays better." : gap < -sure ? "It plays worse." : "Too early to say which is better."}</p>`;
 }
 
 /* ---- health: owner only, counted by the keeper every two minutes ---- */
@@ -1123,7 +1170,24 @@ function drawHealth() {
     { name: "Broken lines", hint: "In the whole record, not only the last day", ...warn(5) },
     { name: "Last turn", get: b => b[6], show: b => b[6] ? before(b[6]) : "–" },
   ], health.bots, { key: b => b[0], none: "No records yet." });
+  draw(el("events"), health.events.map(([at, bot, log, hand, what]) => `<li><time class="n dim">${WHEN.format(at)}</time><span><b>${esc(proper(bot))}</b> ${what === "hand not saved" ? "a hand was not saved" : `played a turn safe: ${esc(what)}`}</span>${hand ? `<button data-log="${esc(log)}" data-hand="${esc(hand)}">See the hand</button>` : ""}</li>`).join("") || `<li>Nothing in the last day.</li>`);
+  const fit = health.fit;
+  draw(el("fitsub"), fit ? `${count(fit.hands, "hand")}, ${before(fit.at)}` : "");
+  draw(el("fitnote"), fit ? "What the bot expected the others to do, and what they did. The gap is in percentage points with its 95% interval." : "The daily look at this has not run yet.");
+  if (!fit) { draw(el("fits"), ""); return; }
+  const part = i => ({ get: h => h[i], show: h => `${h[i].toFixed(1)}%` });
+  table("fits", [
+    { name: "What a player does", left: true, show: h => upper(esc(h[0])) },
+    { name: "Times", get: h => h[5], show: h => num(h[5]) },
+    { name: "Expected", ...part(2) },
+    { name: "Seen", ...part(1) },
+    { name: "Gap", get: h => Math.abs(h[3]), show: h => n(`${h[3] > 0 ? "+" : ""}${h[3].toFixed(1)} ± ${h[4].toFixed(1)}`, Math.abs(h[3]) > Math.max(3, h[4]) ? "down" : "") },
+  ], fit.habits, { key: h => h[0] });
 }
+el("events").addEventListener("click", event => {
+  const at = event.target.closest("[data-hand]");
+  if (at) { location.hash = "#hands"; replay(at.dataset.log, at.dataset.hand); }
+});
 
 /* ---- updates ---- */
 // A version is one line: its id, then what it changes.
@@ -1162,7 +1226,13 @@ function calm(v) {
   const [lamp, title] = undone ? ["bad", "The last update was undone"] : v.ready ? ["wait", "An update is ready"] : ["good", "Up to date"];
   return `<h2><i class="lamp ${lamp}"></i>${title}</h2>${undone ? `<p class="dim">${esc(v.log[0].text)}</p>` : ""}${v.ready ? offer(v) : ""}`;
 }
+// What the bots won with a version, once its hands are counted. For the owner, as all statistics.
+function brought(id) {
+  const r = stats?.rows.find(r => r[0] === "version" && id.startsWith(r[1]));
+  return r ? ` <small>${count(r[2], "hand")}, ${r[2] >= THIN ? `${gain(r[4])} ± ${num(r[5])} bb/100` : "too few to say"}</small>` : "";
+}
 function drawUpdates() {
+  if (page === "updates" && state.owner && Date.now() - counted > 2 * MINUTE) askStats();
   const v = state.version, phase = step(v), busy = phase !== "idle", off = busy ? "disabled" : "";
   el("mark").hidden = !busy && !v.ready;
   el("notice").hidden = !busy && !v.ready;
@@ -1177,7 +1247,7 @@ function drawUpdates() {
   draw(el("totals"), tile(num(v.installed), "updates installed") + tile(num(v.undone), "undone by itself") + tile(num(v.refused), "refused before they went in") + tile(v.updated ? before(v.updated) : "–", "last good update"));
   draw(el("log"), v.log.map(e => {
     const sort = ["installed", "undone", "refused"].includes(e.kind) ? e.kind : "note";
-    return `<li><span class="sort ${sort}">${upper(sort)}</span><span>${sort === "installed" ? versionText(e.text.replace("Installed ", "")) : esc(e.text)}</span><small class="n">${date(e.at)}</small></li>`;
+    return `<li><span class="sort ${sort}">${upper(sort)}</span><span>${sort === "installed" ? versionText(e.text.replace("Installed ", "")) + brought(e.text.split(" ")[1] ?? "") : esc(e.text)}</span><small class="n">${date(e.at)}</small></li>`;
   }).join("") || "<li><span>Nothing yet.</span></li>");
   draw(el("auto"), `<div><h2 id="autoname">Update by itself</h2><p class="dim">${v.auto ? "New versions go in without asking. One that failed is not tried again." : "New versions wait for the owner."}</p></div>${state.owner ? `<button role="switch" aria-checked="${v.auto}" aria-labelledby="autoname" data-act="${v.auto ? "manual" : "auto"}" ${off}></button>` : `<b>${v.auto ? "On" : "Off"}</b>`}`);
   draw(el("kept"), v.kept.map(line => `<li><span>${versionText(line)}</span>${state.owner ? `<button data-act="back" data-id="${esc(idOf(line))}" aria-label="Go back to ${esc(idOf(line))}" ${off}>Go back</button>` : "<i></i>"}</li>`).join("") || "<li><span>None yet. From the next update on, the version before is kept.</span></li>");
@@ -1204,13 +1274,27 @@ document.addEventListener("click", async event => {
   sending = false;
 });
 
+document.addEventListener("click", async event => {
+  const button = event.target.closest("button[data-play]");
+  if (!button || sending) return;
+  const act = button.dataset.play;
+  if (act === "pause" && !confirm("Pause all bots? They finish their hands and leave the tables.")) return;
+  sending = true;
+  try {
+    const reply = await fetch("/play", { method: "POST", body: new URLSearchParams({ act }) });
+    tell(reply.ok ? "" : await reply.text());
+    if (reply.ok) { state.paused = act === "pause"; drawAll(); }
+  } catch { tell("The website did not answer. Please try again."); }
+  sending = false;
+});
+
 /* ---- pages and news ---- */
 const PAGES = Array.from(document.querySelectorAll("article"), a => a.id);
 const DRAW = {
   home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawFoes(); },
   table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, updates: drawUpdates,
 };
-let page = "home", asked = 0;
+let page = "home", asked = 0, linked = null;
 function drawAll() {
   asked = 0;
   if (!state) return;
@@ -1223,7 +1307,10 @@ function drawAll() {
 // However many changes arrive, one picture per frame is enough.
 const redraw = () => { asked ||= requestAnimationFrame(drawAll); };
 function openPage() {
-  page = PAGES.includes(location.hash.slice(1)) ? location.hash.slice(1) : "home";
+  // "#hands/Svanar/one-id" opens that hand.
+  const [name, log, id] = location.hash.slice(1).split("/").map(x => { try { return decodeURIComponent(x); } catch { return ""; } });
+  page = PAGES.includes(name) ? name : "home";
+  if (page === "hands" && log && id) { if (state) replay(log, id); else linked = [log, id]; }
   for (const id of PAGES) el(id).hidden = id !== page;
   for (const link of document.querySelectorAll("nav a")) {
     if (link.hash === `#${page}`) link.ariaCurrent = "page"; else link.ariaCurrent = null;
@@ -1257,6 +1344,7 @@ function news(next) {
     if (!old || resting(old)) watched = leader()?.bot ?? "";
   }
   redraw();
+  if (linked) { const [log, id] = linked; linked = null; replay(log, id); }
 }
 // The whole picture. Asked for at the start, after every gap, and in turns when the stream won't work.
 async function ask() {

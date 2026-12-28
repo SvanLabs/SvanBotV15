@@ -109,6 +109,22 @@ priv fn order(req: http.Request, owner: bool, up: Updates) -> http.Response need
     answer(202, "text/plain; charset=utf-8", "On its way.\n")
 }
 
+/// The owner's pause button: `act` is "pause" or "play". The bots look for the file it leaves (`svan.client.paused`)
+/// and stop when their hand is over, or start again.
+priv fn pause_or_play(req: http.Request, owner: bool, data: str, v: Version) -> http.Response needs { std.sys.Fs } {
+    if !owner { return answer(403, "text/plain; charset=utf-8", "Only the owner can pause the bots. Reload the page and sign in with the owner's key.\n") }
+    let act = http.Form.get_cloned(http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? ""), "act") ?? ""
+    let path = svan.client.pause_file(data)
+    if act == "pause" {
+        // The updater would take bots that rest for bots that don't come back.
+        if v.phase == "trial" || v.phase == "back" { return answer(409, "text/plain; charset=utf-8", "A new version is on trial. Pause once that is over, in a few minutes.\n") }
+        std.sys.Fs.write_atomic(path, "paused\n") ?? return answer(500, "text/plain; charset=utf-8", "The pause could not be saved: the bots play on.\n")
+    } else if act == "play" {
+        if std.sys.Fs.exists(path) ?? true { std.sys.Fs.remove(path) ?? return answer(500, "text/plain; charset=utf-8", "The pause could not be lifted: the bots rest on.\n") }
+    } else { return answer(400, "text/plain; charset=utf-8", "That is no order.\n") }
+    answer(202, "text/plain; charset=utf-8", "On its way.\n")
+}
+
 /// How one player plays: `/api/player?name=...`, for the owner.
 priv fn player(req: http.Request, owner: bool, data: str) -> http.Response needs { std.sys.Fs } {
     if !owner { return answer(403, "text/plain; charset=utf-8", "How others play is for the owner.\n") }
@@ -133,6 +149,7 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
         b.add(.Get, "/api/hand", 9)?
         b.add(.Get, "/api/stats", 10)?
         b.add(.Get, "/api/health", 11)?
+        b.add(.Post, "/play", 12)?
         for i in 0u64..files.pictures.len() { b.add(.Get, files.pictures[i].path, FIRST_PICTURE + i.to_u32())? }
     }
 
@@ -152,9 +169,10 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates): http.App needs 
             0 => answer(200, "text/html; charset=utf-8", files.html),
             1 => answer(200, "text/css; charset=utf-8", files.css),
             2 => answer(200, "text/javascript; charset=utf-8", files.js),
-            3 => answer(200, "application/json", state_json(live_files(data), load_known(data), now, until > 0, up.look(), until, until == 0 && !cookie_of(req).is_empty())),
+            3 => answer(200, "application/json", state_json(live_files(data), load_known(data), now, until > 0, up.look(), until, until == 0 && !cookie_of(req).is_empty(), svan.client.paused(data))),
             5 => order(req, until > 0, up),
             6 => answer(204, "text/plain; charset=utf-8", "").with_header("Set-Cookie", cookie("", 0)),
+            12 => pause_or_play(req, until > 0, data, up.look()),
             7 => player(req, until > 0, data),
             // They hold our cards and thoughts.
             8 | 9 | 10 | 11 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),

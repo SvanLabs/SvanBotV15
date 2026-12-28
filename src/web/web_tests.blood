@@ -173,6 +173,28 @@ priv fn signed_in() -> str needs { http.App } {
     "Cookie: ${cookie.split(";")[0]}"
 }
 
+test "only the owner pauses the bots, not during a trial, and pressing twice changes nothing" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        for dir in ["next", "desk", "web"] { std.sys.Fs.make_dir_all("$data/$dir")? }
+        std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(svan.update.Status { live: "aaaa Old" }))?
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }) } {
+            let here = "Host: svanbot\r\nOrigin: http://svanbot\r\n"
+            let mine = "$here${signed_in()}\r\n$FORM"
+            assert http.call(.Post, "/play", "$here$FORM", "act=pause").status == 403 && !svan.client.paused(data)
+            assert http.call(.Post, "/play", "Host: svanbot\r\nOrigin: http://evil.example\r\n${signed_in()}\r\n$FORM", "act=pause").status == 403 && !svan.client.paused(data)
+            for _ in 0..2 { assert http.call(.Post, "/play", mine, "act=pause").status == 202 && svan.client.paused(data) }
+            assert body(http.call(.Get, "/api/state", mine)).contains("\"paused\":true")
+            assert http.call(.Post, "/play", mine, "act=stop").status == 400 && svan.client.paused(data)
+            for _ in 0..2 { assert http.call(.Post, "/play", mine, "act=play").status == 202 && !svan.client.paused(data) }
+            std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(svan.update.Status { live: "aaaa Old", phase: "trial" }))?
+            assert http.call(.Post, "/play", mine, "act=pause").status == 409 && !svan.client.paused(data)
+        }
+    }
+}
+
 test "another website can't press the owner's buttons" {
     provide { std.sys.Host } {
         let fs = std.r#test.TempDir.with_prefix("web")?
@@ -263,14 +285,14 @@ test "a player's profile is for the owner, by any spelling of the name" {
 
 test "the stream tells only what changed, and guests nothing private" {
     let told = Told {}
-    let first = told.look([LIVE], 1_000_500, .Some((Known {}, Version { live: "v1" })))
+    let first = told.look([LIVE], 1_000_500, .Some((Known {}, Version { live: "v1" }, false)))
     assert first.len() == 4
     for n in first { if n.topic == "guest" { assert !n.text.contains("AhKs") && !n.text.contains("0.61") && !n.text.contains("s3cret") } }
     assert told.look([LIVE], 1_000_540, .None).is_empty()
     let next = told.look([LIVE.replace("\"pot\":120", "\"pot\":180")], 1_000_580, .None)
     assert next.len() == 2 && next[0].kind == "bot" && next[0].text.contains("\"pot\":180")
     // Nothing was written for a while: the page hears that the bot is gone.
-    let gone = told.look([LIVE.replace("\"pot\":120", "\"pot\":180")], 1_040_000, .Some((Known {}, Version { live: "v1" })))
+    let gone = told.look([LIVE.replace("\"pot\":120", "\"pot\":180")], 1_040_000, .Some((Known {}, Version { live: "v1" }, false)))
     assert gone.len() == 2 && gone[0].text.contains("offline")
 }
 

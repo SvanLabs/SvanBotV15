@@ -52,6 +52,13 @@ pub fn Crew.may_play(c: Crew, i: u64) -> bool {
 }
 
 const RESTING: str = "Resting: without Pro the venue lets one bot of an account play."
+const PAUSED: str = "Resting: paused by the owner on the website."
+
+/// Whether the owner has paused the bots: the website's button leaves this file and takes it away again.
+/// On disk, so a restart or an update changes nothing about it.
+pub fn paused(data: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(pause_file(data)) ?? false }
+pub fn pause_file(data: str) -> str { "$data/web/paused" }
+
 /// Ask again after this long.
 const SCOUT_S: u64 = 120
 

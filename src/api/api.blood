@@ -6,7 +6,7 @@
 namespace svan.api
 
 /// What a player did. `added` in `Act` says how many chips it cost.
-@derive(Copy, Eq, Show)
+@derive(std.Json, Copy, Eq, Show)
 pub enum Kind {
     Fold
     Check
@@ -15,7 +15,7 @@ pub enum Kind {
 }
 
 /// One action, in the order the table saw it. Blinds aren't actions: see `Player.post`.
-@derive(Copy, Eq, Show)
+@derive(std.Json, Copy, Eq, Show)
 pub struct Act {
     pub seat: u8
     /// 0 preflop, 1 flop, 2 turn, 3 river.

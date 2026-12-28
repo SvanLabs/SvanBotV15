@@ -34,6 +34,8 @@ pub struct Setup {
     pub port: u16 = 8015,
     /// Where the nightly copy leaves its note.
     pub saved: str = "/srv/svan/saved.json",
+    /// The daily look at how well the nets foresee the players.
+    pub fit: str = "/srv/svan/fit.json",
     /// Listen on every address, not only this machine's own.
     pub open: bool = false,
 }
@@ -100,7 +102,7 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
         try { read_ops(cfg.data, wall_ms(), mut seen_ops, mut recent, mut known.ops)? } catch { e => std.sys.Stdio.eprintln("decision logs: $e") }
         try {
             health.catch_up(cfg.data, wall_ms())?
-            let text = health.json(wall_ms(), std.sys.Fs.read_text(cfg.saved) ?? "", look_at_machine())
+            let text = health.json(wall_ms(), std.sys.Fs.read_text(cfg.saved) ?? "", look_at_machine(), std.sys.Fs.read_text(cfg.fit) ?? "")
             std.sys.Fs.write("${cfg.data}/web/health.json", std.bytes.of_str(text))?
         } catch { e => std.sys.Stdio.eprintln("health: $e") }
         known.meet(people.players, ours)

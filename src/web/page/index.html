@@ -46,7 +46,7 @@
   <section id="hero"><div id="scene" role="img"></div><div id="score"></div></section>
   <section class="box alarm" id="trouble" hidden></section>
   <section class="box ready" id="notice" hidden></section>
-  <section class="box" id="opsbox" hidden><header><h2>Operator panel</h2><p>How fast each bot answers, and what went wrong, over the last hour</p></header><div id="ops"></div></section>
+  <section class="box" id="opsbox" hidden><header><h2>Operator panel</h2><p>How fast each bot answers, and what went wrong, over the last hour</p></header><div id="ops"></div><div id="playing"></div></section>
   <dl class="tiles" id="tiles"></dl>
   <section class="box" id="moments" hidden><header><h2>Moments</h2><p>from each bot's last 20 hands</p></header><div id="highs"></div></section>
   <div class="halves">
@@ -103,14 +103,18 @@
       <label>Place<select name="place"><option value="">Any</option><option value="BTN">Button</option><option value="CO">Cutoff</option><option value="HJ">Hijack</option><option value="UTG">First to act</option><option value="SB">Small blind</option><option value="BB">Big blind</option></select></label>
       <label>Ended by<select name="end"><option value="">Any way</option><option value="show">Showdown</option><option value="won">Everyone folded</option><option value="fold">We folded</option></select></label>
       <label>Won or lost at least<input name="least" type="number" min="0" step="100" inputmode="numeric" placeholder="0"></label>
+      <label>Our cards<input name="cards" autocomplete="off" maxlength="4" placeholder="AKs, 77"></label>
+      <label>Day (UTC)<input name="day" type="date"></label>
+      <label>Version<input name="v" autocomplete="off" maxlength="12" placeholder="Any"></label>
+      <label>Order<select name="order"><option value="">Newest first</option><option value="most">Biggest first</option></select></label>
       <label>Player<input name="player" type="search" autocomplete="off" placeholder="Any"></label>
     </form>
-    <ol class="feed" id="past"></ol><p class="row"><button type="button" id="older" hidden>Older hands</button></p></section>
+    <ol class="feed" id="past"></ol><p class="row"><button type="button" id="older" hidden>Older hands</button> <button type="button" id="keep" hidden>Save this list as a table (CSV)</button></p></section>
 </article>
 
 <article id="stats" hidden>
   <h1 class="gone">Stats</h1>
-  <section class="box"><header><h2>Where the chips come from</h2><p id="statsub"></p></header><p class="dim" id="statnote"></p></section>
+  <section class="box"><header><h2>Where the chips come from</h2><p id="statsub"></p></header><p class="dim" id="statnote"></p><div class="picks" id="statluck" role="group" aria-label="Luck of all-ins"></div><div class="picks" id="statbots" role="group" aria-label="Bot"></div></section>
   <div class="grids" id="grids"></div>
 </article>
 
@@ -120,6 +124,8 @@
   <div id="healthmore" hidden>
     <section class="box"><header><h2>Thinking time</h2><p>over the last day</p></header><div id="times"></div></section>
     <section class="box"><header><h2>Each bot's records</h2><p>over the last day</p></header><div id="records"></div></section>
+    <section class="box"><header><h2>What went wrong</h2><p>the latest first</p></header><ul class="lines" id="events"></ul></section>
+    <section class="box"><header><h2>Does the bot foresee the others well?</h2><p id="fitsub"></p></header><p class="dim" id="fitnote"></p><div id="fits"></div></section>
   </div>
 </article>
 

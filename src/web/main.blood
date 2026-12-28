@@ -1,7 +1,7 @@
 /// Serves the website. Environment: `SVAN_DATA` (default `data`), `SVAN_PAGE` (the page's
 /// folder), `SVAN_WEB_PORT` (default 8015), `SVAN_WEB_OPEN` (set: listen on every address)
 /// `SVAN_NEXT` and `SVAN_DESK` (folders for updates over the web, see `update.blood`)
-/// `SVAN_SAVED` (the nightly copy's note, see `health.blood`) and `SVAN_API` to point at a stand-in venue.
+/// `SVAN_SAVED` and `SVAN_FIT` (notes of the nightly and the daily job, see `health.blood`) and `SVAN_API` to point at a stand-in venue.
 namespace svan.web
 
 pub fn main() -> u8 {
@@ -37,6 +37,7 @@ priv fn run()
         page: setting("SVAN_PAGE", defaults.page),
         api: setting("SVAN_API", defaults.api),
         saved: setting("SVAN_SAVED", defaults.saved),
+        fit: setting("SVAN_FIT", defaults.fit),
         port: (std.num.parse_u64(setting("SVAN_WEB_PORT", "")) ?? 8015).to_u16(),
         open: std.sys.Env.var("SVAN_WEB_OPEN") is .Some(_),
     }

@@ -44,6 +44,8 @@ const DEAD_NS: u64 = 75_000_000_000
 const EARLY_NS: u64 = 90_000_000_000
 /// How often to refresh the score shown on the website.
 const SCORE_NS: u64 = 120_000_000_000
+/// While resting we say so this often.
+const RESTED_S: u64 = 10
 
 /// Seconds to wait after the n-th refused key (n from 1): a passing fault clears in a few tries,
 /// a wrong key then waits an hour.
@@ -62,6 +64,8 @@ priv fn asked_to_stop(stop: std.sync.Atomic<bool>) -> bool { stop.load(std.sync.
 
 /// The state a bot keeps across connections.
 struct Player {
+    /// The newest table event the running hand on disk holds, -1 between hands.
+    kept_seq: i64 = 0,
     /// Our number in the crew.
     i: u64 = 0,
     bot: Bot,
@@ -109,6 +113,18 @@ fn Player.remember(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
     say(p.bot.name, "knows ${p.engine.known().1} players")
     // Nothing has been published yet, so this is still the last picture before the restart.
     p.session.recall(std.sys.Fs.read_text(p.view_path()) ?? "")
+    p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000)
+}
+
+priv fn Player.running_path(p: Player) -> str { "${p.cfg.data_dir}/running-${p.bot.name}.json" }
+
+/// Keeps the running hand on disk, when something in it is new.
+priv fn Player.keep_running(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let seq = if p.session.table.hand.is_none() { -1 } else { p.session.seat.seq }
+    if seq == p.kept_seq && seq < 0 { return }
+    p.kept_seq = seq
+    let text = p.session.running(std.sys.Clock.wall().ns / 1_000_000)
+    try { replace_private(p.running_path(), text, false)? } catch { e => say(p.bot.name, "running hand: $e") }
 }
 
 priv fn Player.view_path(p: Player) -> str { "${p.cfg.data_dir}/live/${p.bot.name}.json" }
@@ -164,12 +180,15 @@ pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<
     let backoff = FIRST_BACKOFF_S
     let refusals: u64 = 0
     while !asked_to_stop(stop) {
-        if !may_play(crew, i) {
+        if !may_play(crew, i) || paused(p.cfg.data_dir) {
             // Our chips still count on the website.
             if p.session.bank.is_none() { p.look_up_score() }
-            p.session.trouble = RESTING.clone()
-            p.publish(false)
-            while !asked_to_stop(stop) && !may_play(crew, i) { pause(1, stop) }
+            while !asked_to_stop(stop) && (!may_play(crew, i) || paused(p.cfg.data_dir)) {
+                p.session.trouble = if paused(p.cfg.data_dir) { PAUSED.clone() } else { RESTING.clone() }
+                // Said again and again, else the website takes us for switched off.
+                p.publish(false)
+                for _ in 0..RESTED_S { if !asked_to_stop(stop) && (!may_play(crew, i) || paused(p.cfg.data_dir)) { pause(1, stop) } }
+            }
             p.session.trouble = ""
             continue
         }
@@ -180,6 +199,8 @@ pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<
         p.publish(false)
         p.save()
         say(p.bot.name, "connection ended: $why")
+        // Rested on purpose, so back at once when it is over.
+        if why == "resting" { continue }
         if std.sys.Clock.now() - started > STABLE_NS {
             backoff = FIRST_BACKOFF_S
             refusals = 0
@@ -240,10 +261,11 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
         outs = []
         // After every message and timer, so at least every five seconds.
         p.publish(true)
+        p.keep_running()
         // The venue holds our seat for two minutes, so a restart carries on.
         if asked_to_stop(stop) { return "stopping" }
-        // Pro has run out. Not in the middle of a hand; the venue gives the chips back by itself.
-        if p.session.table.hand.is_none() && !may_play(crew, p.i) { return "resting" }
+        // Pro has run out, or the owner paused us. Not in the middle of a hand; the venue gives the chips back by itself.
+        if p.session.table.hand.is_none() && (!may_play(crew, p.i) || paused(p.cfg.data_dir)) { return "resting" }
         let now = std.sys.Clock.now()
         // Off the table no hand ends to remind us.
         if p.session.table.hand.is_none() && now - p.looked > SCORE_NS { p.look_up_score() }
