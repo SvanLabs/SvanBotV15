@@ -45,23 +45,37 @@ fn firing(mut h: [f32], mut on: [u8; 64]) -> u64 {
     count
 }
 
-/// The curves for one situation, laid out as `cell` says.
-pub fn Policy.run(net: Policy, x: [f32; 64], mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 128] {
-    let w = net.w.view_of()
-    let on: [u8; 64] = [0u8; 64]
+/// Lists non-zero entries of `x[0..IN]` into `on` and returns their count.
+@inline(always)
+fn active_inputs(x: [f32; 64], mut on: [u8; 64]) -> u64 {
     let count: u64 = 0
     for i in 0..IN {
         on[count & 63] = i.to_u8()
         count += if x[i] != 0.0 { 1u64 } else { 0u64 }
     }
-    rows64(w, PB1, 0, P1, x, on, count, mut h1, 0)
-    count = firing(mut h1, mut on)
+    count
+}
+
+/// The curves for one situation using pre-scanned active inputs, laid out as `cell` says.
+@inline
+pub fn Policy.run_on(net: Policy, x: [f32; 64], on0: [u8; 64], count0: u64, mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 128] {
+    let w = net.w.view_of()
+    let on: [u8; 64] = [0u8; 64]
+    rows64(w, PB1, 0, P1, x, on0, count0, mut h1, 0)
+    let count = firing(mut h1, mut on)
     rows48(w, PB2, PW2, P2, h1, on, count, mut h2, 0)
     count = firing(mut h2, mut on)
     let out: [f32; 128] = [0.0f32; 128]
     rows64(w, PB3, PW3, PO, h2, on, count, mut out, 0)
-    rows64(w, PB3, PW3, PO, h2, on, count, mut out, 64)
+    rows56(w, PB3, PW3, PO, h2, on, count, mut out, 64)
     out
+}
+
+/// The curves for one situation, laid out as `cell` says.
+pub fn Policy.run(net: Policy, x: [f32; 64], mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 128] {
+    let on: [u8; 64] = [0u8; 64]
+    let count = active_inputs(x, mut on)
+    net.run_on(x, on, count, mut h1, mut h2)
 }
 
 /// Adds the gradient of one situation. `d3` is the loss gradient at the curves.
@@ -69,21 +83,21 @@ pub fn Policy.learn(net: Policy, x: [f32; 64], h1: [f32; 64], h2: [f32; 48], d3:
     let w = net.w.view_of()
     let d2: [f32; 48] = [0.0f32; 48]
     let d1: [f32; 64] = [0.0f32; 64]
-    for k in 0..PO { g[PB3 + k] += d3[k] }
+    axpy(mut g, PB3, 1.0, d3, 0, PO)
     for i in 0..P2 {
         if h2[i] > 0.0 {
             axpy(mut g, PW3 + i * PO, h2[i], d3, 0, PO)
             d2[i] = dot(d3, w, PW3 + i * PO, PO)
         }
     }
-    for k in 0..P2 { g[PB2 + k] += d2[k] }
+    axpy(mut g, PB2, 1.0, d2, 0, P2)
     for i in 0..P1 {
         if h1[i] > 0.0 {
             axpy(mut g, PW2 + i * P2, h1[i], d2, 0, P2)
             d1[i] = dot(d2, w, PW2 + i * P2, P2)
         }
     }
-    for k in 0..P1 { g[PB1 + k] += d1[k] }
+    axpy(mut g, PB1, 1.0, d1, 0, P1)
     for i in 0..IN { if x[i] != 0.0 { axpy(mut g, i * P1, x[i], d1, 0, P1) } }
 }
 

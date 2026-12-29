@@ -200,7 +200,7 @@ pub fn usual(people: Map<str, Profile>, ours: Vec<str>) -> Profile {
 
 /// What we know about `name`. `None` when we never met and the leaderboard has no such player.
 fn dossier(data: str, name: str) -> Option<str> needs { std.sys.Fs } {
-    let people = try { std.json.decode<People>(std.sys.Fs.read_text("$data/web/players.json")?)? } catch { _ => return .None }
+    let people = try { std.json.decode<People>(std.sys.Fs.read_text("$data/web/players.json")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return .None }
     let key = std.text.lower(name)
     let rank = people.board.lookup(key)
     let profile = people.players.lookup(key)

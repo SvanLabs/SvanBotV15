@@ -128,6 +128,7 @@ test "sequential test decides a clear mean and stays undecided for a zero mean" 
 test "sequential test has no verdict on no data" {
     let s = Sequential.new(0.05, 2.0, 0.0)
     assert Sequential.verdict(mut s, Running.new()) == 0
+    assert s.looks == 0
 }
 
 /// The verdict's bound is symmetric: negating every value and the threshold negates the

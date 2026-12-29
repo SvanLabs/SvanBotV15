@@ -15,19 +15,22 @@ from collections import Counter, defaultdict
 
 OURS = {'svanbotv15', 'svanbotv14', 'sursvan', 'suragunnar', 'svanar', 'svanism'}
 KNOWN = {'at', 'v', 'hand', 'street', 'hole', 'board', 'call', 'players', 'ms', 'think'}
-THINK = {'move', 'win', 'samples', 'options'}
+THINK = {'move', 'win', 'samples', 'options', 'others'}
 rows = lambda p: [json.loads(l) for l in open(p)]
 pairs = lambda t: [t[i:i + 2] for i in range(0, len(t), 2)]
 
 def replay(h):
-    """Before each action: the street, who acts and what it costs him. The file has stacks after the blinds."""
+    """Before each action: the street, who acts, what it costs them, and whether anyone could answer a raise.
+    The file has stacks after the blinds."""
     stack = {s[0]: s[2] for s in h['deal']['seats']}; put = {s[0]: s[3] for s in h['deal']['seats']}
     # The big blind is owed in full, also when who posted it had less.
-    street, high, out = 0, max(max(put.values()), h['bb']), []
+    street, high, out, gone = 0, max(max(put.values()), h['bb']), [], set()
     for n, (seat, what, chips) in enumerate(h['a']):
         for _ in range(h['cuts'].count(n)): street += 1; put = dict.fromkeys(put, 0); high = 0
-        out.append((street, seat, min(high - put[seat], stack[seat]), what))
-        if what != 'f': put[seat] += chips; stack[seat] -= chips; high = max(high, put[seat])
+        answer = any(j != seat and j not in gone and stack[j] > 0 and put[j] + stack[j] > high for j in put)
+        out.append((street, seat, min(high - put[seat], stack[seat]), what, answer))
+        if what == 'f': gone.add(seat)
+        else: put[seat] += chips; stack[seat] -= chips; high = max(high, put[seat])
     return out
 
 def faults(h, ds):
@@ -42,7 +45,7 @@ def faults(h, ds):
 
 def against(h, seat, ds, turns):
     bad, before = [], 0
-    for d, (n, (street, _, call, what)) in zip(ds, turns):
+    for d, (n, (street, _, call, what, answer)) in zip(ds, turns):
         def wrong(x): bad.append(f'{x} at action {n}')
         if d['at'] > h['t']: wrong('made after the hand was over')
         if d['at'] < before: wrong('out of order')
@@ -54,6 +57,10 @@ def against(h, seat, ds, turns):
         if d['board'] != lay: wrong(f'saw the board {d["board"]}, there lay {lay}')
         if d['call'] != call: wrong(f'saw a price of {d["call"]}, it was {call}')
         if d['players'] != len(h['deal']['seats']): wrong('another number of players')
+        # What we thought the others held: an estimate for players in the hand, never for us.
+        for who, *rest in d['think'].get('others', []):
+            if who == seat or who not in [s[0] for s in h['deal']['seats']] or len(rest) != 2 or len(rest[1]) != 57:
+                wrong('a guess at the others that is not one')
         cards = pairs(d['hole'])
         if len(cards) != 2 or len(set(cards) | set(pairs(h['b']))) != 2 + len(h['b']) // 2: wrong('holds more than two cards, or one of the board')
         shown = h['sd'].get(str(seat))
@@ -61,7 +68,9 @@ def against(h, seat, ds, turns):
         names = [o[0] for o in d['think']['options']]; move = d['think']['move']
         if move not in names: wrong('a move that was no option')
         if any(len(o) != 3 or o[0].split()[0] not in ('fold', 'check', 'call', 'raise') for o in d['think']['options']): wrong('an option of an unknown kind')
-        if {'f': 'fold', 'x': 'check', 'c': 'call', 'r': 'raise'}[what] != move.split()[0]: wrong(f'chose {move}, but played {what}')
+        played, chose = {'f': 'fold', 'x': 'check', 'c': 'call', 'r': 'raise'}[what], move.split()[0]
+        # A raise nobody can answer is a call: the venue takes it as one.
+        if played != chose and not (chose == 'raise' and played == 'call' and not answer): wrong(f'chose {move}, but played {what}')
     return bad
 
 def look(hands, decisions):

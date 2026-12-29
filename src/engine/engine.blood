@@ -111,8 +111,16 @@ pub fn Engine.samples(e: Engine) -> u64 {
 
 /// The hand so far as a `Track`. `None` if it can't have gone that way.
 fn Engine.follow(e: Engine, spot: svan.api.Spot) -> Option<Track> {
-    // One or two cards are no board. The client never lets them through; here they would stop all bots.
-    if spot.board.len() == 1 || spot.board.len() == 2 { return .None }
+    // One, two or >5 cards are no board; every card must be in range and distinct from the others and our hole.
+    if spot.board.len() == 1 || spot.board.len() == 2 || spot.board.len() > 5 { return .None }
+    let board_mask: u64 = 0
+    for c in spot.board {
+        if c > 51 { return .None }
+        let b = svan.poker.card_bit(c)
+        if board_mask & b != 0 { return .None }
+        board_mask |= b
+    }
+    if board_mask & svan.poker.set_of(spot.hole.view_of()) != 0 { return .None }
     let .Some(r) = Replay.start(spot.players, spot.button, spot.big_blind) else { return .None }
     let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
     for i in 0..spot.players.len() { looks[i] = e.book.get(spot.players[i].name).look() }
@@ -131,12 +139,21 @@ fn Engine.follow(e: Engine, spot: svan.api.Spot) -> Option<Track> {
         }
         if x == spot.acts.len() { break }
         let a = spot.acts[x]
-        if a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != k.g.t.actor || k.g.t.street != street { return .None }
-        let to = k.g.t.street_in[k.g.t.actor] + a.added.to_i32()
+        if a.seat > 15 || a.added < 0 || a.added > 500_000_000 || r.at[a.seat.to_u64()].to_u64() != k.g.t.actor || k.g.t.street != street { return .None }
+        let to = std.num.min(k.g.t.street_in[k.g.t.actor].to_i64() + a.added, k.g.t.max_to().to_i64()).to_i32()
         let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
         k.act(e.brain, did, to)
     }
-    if spot.hero > 15 || r.at[spot.hero.to_u64()].to_u64() != k.g.t.actor || k.g.t.actor >= k.g.t.n { return .None }
+    if spot.hero > 15 { return .None }
+    let us = r.at[spot.hero.to_u64()].to_u64()
+    // The venue can ask us before it has told of the action just before ours. Those still to act in
+    // between are taken to have checked or called: our price then matches, unless one of them raised.
+    let unheard = false
+    while k.g.t.actor != us && k.g.t.actor < k.g.t.n {
+        k.act(e.brain, 1, k.g.t.high)
+        unheard = true
+    }
+    if k.g.t.actor != us || us >= k.g.t.n || (unheard && k.g.t.to_call().to_i64() != spot.call) { return .None }
     .Some(k)
 }
 

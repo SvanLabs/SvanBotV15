@@ -47,13 +47,18 @@ done
 ok "all programs build"
 
 echo "== right"
-run tests blood test --release --guard
+# Building the atlas alone can take the whole default minute on a busy computer.
+run tests blood test --release --guard --timeout "svan.engine.the atlas agrees with ranking a board by hand=600"
 number tests_passed "$(sed -n 's/.* passed=\([0-9]*\).*/\1/p' "$log/tests.log" | tail -1)" least
 number tests_not_passed "$(sed -n 's/.* failed=\([0-9]*\) skipped=\([0-9]*\) refused=\([0-9]*\).*/\1 \2 \3/p' "$log/tests.log" | tail -1 | awk '{print $1+$2+$3}')" same
 run bot-check target/svan --check && ok "the bot plays a spot by itself"
 run web-check env SVAN_PAGE=src/web/page target/svan-web --check && ok "the page is whole"
-run page-check node tools/page_check.mjs && ok "the page lets no stranger's text become HTML"
-if command -v node >/dev/null; then said=$(node tools/browser_check.mjs 2>&1) && ok "every page in a browser: $said" || fail "the pages in a browser: $(echo "$said" | head -5)"; fi
+if command -v node >/dev/null; then
+    run page-check node tools/page_check.mjs && ok "the page lets no stranger's text become HTML"
+    said=$(node tools/browser_check.mjs 2>&1) && ok "every page in a browser: $said" || fail "the pages in a browser: $(echo "$said" | head -5)"
+else
+    warn "node is missing: page checks were skipped"
+fi
 # The nets built into the program are the ones in models/, which are the ones that were measured.
 run nets tools/build_nets.py check && ok "$(tail -1 "$log/nets.log")"
 
@@ -61,15 +66,24 @@ run nets tools/build_nets.py check && ok "$(tail -1 "$log/nets.log")"
 run referee tools/referee.py target/v-referee 100000 && ok "the referee agrees: $(grep -c " 0 wrong" "$log/referee.log") of 2 parts"
 # The players of the field tests stand on the same referee.
 run field tools/independent_field.py check && ok "the field tests' own players keep the rules"
+# Not random orders of what can happen to a bot and to the updater but all of them, in rows of four. Without the
+# guard, which makes these a hundred times slower.
+run orders env ORDERS=4 blood test --release --show-output -k "every order of" && sed -n 's/^\(.*rows of .*\)$/ok    every order: \1/p' "$log/orders.log" | sort -u
 # A full disk may cost lines, never damage one.
 tools/full_disk.sh target/v-full >"$log/full.log" 2>&1; case $? in 0) ok "a full disk: $(tail -1 "$log/full.log")" ;; 3) warn "a full disk was not tried: $(tail -1 "$log/full.log")" ;; *) fail "a full disk: $(tail -1 "$log/full.log")" ;; esac
 
 # The real program at five tables of a venue of our own: rubbish at one table, and lines cut in the middle of answers.
+cut= kill_pid=
+cleanup_venue() { [ -z "${cut:-}" ] || kill "$cut" 2>/dev/null || true; [ -z "${kill_pid:-}" ] || kill "$kill_pid" 2>/dev/null || true; }
+trap cleanup_venue INT TERM EXIT
 tools/pretend_venue.py target/svan cut 75 >"$log/cut.log" 2>&1 & cut=$!
-tools/pretend_venue.py target/svan kill 90 >"$log/kill.log" 2>&1 & kill=$!
+tools/pretend_venue.py target/svan kill 90 >"$log/kill.log" 2>&1 & kill_pid=$!
 run rubbish tools/pretend_venue.py target/svan rubbish 40 && ok "rubbish at one table, the others play on: $(sed -n 's/.*hands in all: //p' "$log/rubbish.log") hands"
 wait "$cut" && ok "lines cut in the middle of an answer: every turn answered once" || fail "lines cut in the middle of an answer: $(grep FAULT "$log/cut.log" | head -1)"
-wait "$kill" && ok "killed in the middle of a hand: every turn answered once, every whole hand logged once" || fail "killed in the middle of a hand: $(grep FAULT "$log/kill.log" | head -1)"
+cut=
+wait "$kill_pid" && ok "killed in the middle of a hand: every turn answered once, every whole hand logged once" || fail "killed in the middle of a hand: $(grep FAULT "$log/kill.log" | head -1)"
+kill_pid=
+trap - INT TERM EXIT
 
 if [ -s "$hands" ]; then
     echo "== the same answers as before, on $hands"

@@ -5,7 +5,9 @@
 set -eu
 [ "$(id -u)" = 0 ] || { echo "Run it with sudo." >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
-home=$(getent passwd bots | cut -d: -f6)/svanbot-v15
+bots_home=$(getent passwd bots | cut -d: -f6)
+[ -n "$bots_home" ] || { echo "User bots does not exist." >&2; exit 1; }
+home=$bots_home/svanbot-v15
 next=/srv/svan/next
 [ -x "$next/svan-update" ] || { echo "Nothing to install in $next: run tools/ship.sh first." >&2; exit 1; }
 install -d -o bots -g bots -m 700 "$home" /var/lib/svan-update

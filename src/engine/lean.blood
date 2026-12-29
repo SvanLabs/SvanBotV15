@@ -39,7 +39,10 @@ pub fn Lean.evidence(l: Lean) -> f32 {
 pub fn Lean.save(l: Lean) -> str {
     let out: str = "lean"
     for i in 0..LEANS {
-        for x in [l.base[i], l.grow[i], l.base_sure[i], l.grow_sure[i]] { out.push(" ${std.f32.round(x * 1000.0).to_i64()}") }
+        for x in [l.base[i], l.grow[i], l.base_sure[i], l.grow_sure[i]] {
+            let safe: f32 = if std.f32.is_finite(x) { std.f32.clamp(x * 1000.0, -1.0e6, 1.0e6) } else { 0.0 }
+            out.push(" ${std.f32.round(safe).to_i64()}")
+        }
     }
     out
 }
@@ -52,8 +55,11 @@ pub fn Lean.load(words: [str]) -> Option<Lean> {
         let v: [f32; 4] = [0.0f32; 4]
         for k in 0..4u64 {
             let x = std.num.parse_f64(words[1 + i * 4 + k]) ?? std.f64.NAN
-            if x.is_nan() { return .None }
-            v[k] = (x * 0.001).to_f32()
+            let f = (x * 0.001).to_f32()
+            if !std.f32.is_finite(f) { return .None }
+            if k < 2 && f.abs() > 100.0 { return .None }
+            if k >= 2 && f < 0.0 { return .None }
+            v[k] = f
         }
         l.base[i] = v[0]
         l.grow[i] = v[1]
@@ -215,6 +221,7 @@ pub fn Brain.meet(b: Brain, mut l: Lean, deeds: [Deed], place: [f32], dead: u64,
             stay += w * p[1]
             high += weight[h] * place[at]
         }
+        if !(hit > 0.0) { return }
         said.likely[s] = hit / all
         said.fold[s] = fold / all
         said.raise[s] = 1.0 - (fold + stay) / all
@@ -240,6 +247,14 @@ pub fn Brain.meet(b: Brain, mut l: Lean, deeds: [Deed], place: [f32], dead: u64,
 pub fn Brain.meet_all(b: Brain, mut book: Book, h: svan.api.Record) {
     let .Some(r) = Replay.start(h.players, h.button, h.big_blind) else { return }
     let g = Game.new(r.t)
+    if h.board.len() > 5 { return }
+    let board_mask: u64 = 0
+    for c in h.board {
+        if c > 51 { return }
+        let m = svan.poker.card_bit(c)
+        if board_mask & m != 0 { return }
+        board_mask |= m
+    }
     let deeds: [Vec<Deed>; 6] = [[], [], [], [], [], []]
     let place: Vec<f32> = Vec.filled(COMBOS * 2, 0.0f32)
     b.combos.before.shares(mut place[0..COMBOS])
@@ -249,7 +264,7 @@ pub fn Brain.meet_all(b: Brain, mut book: Book, h: svan.api.Record) {
     let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
     for i in 0..h.players.len() { looks[i] = book.get(h.players[i].name).look() }
     for a in h.acts {
-        while g.t.street < a.street.to_u64() && g.t.actor == g.t.n && !g.t.won_early() && h.board.len() >= g.t.street + 3 {
+        while g.t.street < a.street.to_u64() && g.t.street < 3 && g.t.actor == g.t.n && !g.t.won_early() && h.board.len() >= g.t.street + 3 {
             g.next_street()
             let board = h.board.view_of()[0..g.t.street + 2]
             view = board_view(board)
@@ -264,8 +279,8 @@ pub fn Brain.meet_all(b: Brain, mut book: Book, h: svan.api.Record) {
             }
         }
         let i = g.t.actor
-        if i >= g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i || g.t.street != a.street.to_u64() { break }
-        let to = g.t.street_in[i] + a.added.to_i32()
+        if i >= g.t.n || a.seat > 15 || a.added < 0 || a.added > 500_000_000 || r.at[a.seat.to_u64()].to_u64() != i || g.t.street != a.street.to_u64() { break }
+        let to = std.num.min(g.t.street_in[i].to_i64() + a.added, g.t.max_to().to_i64()).to_i32()
         let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
         if !a.forced {
             deeds[i].push(Deed {
@@ -279,9 +294,9 @@ pub fn Brain.meet_all(b: Brain, mut book: Book, h: svan.api.Record) {
     for i in 0..h.players.len() {
         if deeds[i].len() == 0 { continue }
         let hand = COMBOS
-        for s in h.shown { if s.seat == h.players[i].seat && s.cards.len() == 2 && s.cards[0] != s.cards[1] { hand = b.combos.of(s.cards[0], s.cards[1]) } }
+        for s in h.shown { if s.seat == h.players[i].seat && s.cards.len() == 2 && s.cards[0] <= 51 && s.cards[1] <= 51 && s.cards[0] != s.cards[1] { hand = b.combos.of(s.cards[0], s.cards[1]) } }
         let last = deeds[i][deeds[i].len() - 1].street
-        let dead: u64 = if last > 0 { svan.poker.set_of(h.board.view_of()[0..last + 2]) } else { 0 }
+        let dead: u64 = if last > 0 && h.board.len() >= last + 2 { svan.poker.set_of(h.board.view_of()[0..last + 2]) } else { 0 }
         let l = book.lean(h.players[i].name)
         let said = Foreseen.new()
         b.meet(mut l, deeds[i], place, dead, hand, mut said)

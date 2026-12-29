@@ -38,3 +38,10 @@ test "an all-in that only calls is no raise" {
     assert Offer { can_call: true, call: 460, all_in: 500 }.range(40) == (0, 0)
     assert Offer { can_call: true, call: 459, all_in: 500 }.range(40) == (500, 500)
 }
+
+test "calling when only fold and all_in are offered sends all_in instead of folding" {
+    let o = Offer { all_in: 500 }
+    assert o.wire(svan.api.Move.Call).action == "all_in"
+    assert o.wire(svan.api.Move.Fold).action == "fold"
+    assert o.wire(svan.api.Move.Check).action == "fold"
+}

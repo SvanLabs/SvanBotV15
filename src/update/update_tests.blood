@@ -5,11 +5,12 @@ namespace svan.update
 /// A computer in a folder. `pids` holds the two process numbers.
 layer Pretend(home: str): Machine needs { std.sys.Fs } {
     fn pid(unit: str) -> u64 { std.num.parse_u64(first_line("$home/pid-$unit")) ?? 0 }
+    fn halted(unit: str) -> bool { std.sys.Fs.exists("$home/halted-$unit") ?? false }
     fn stop(pid: u64, _hard: bool) {
         for unit in [BOTS, SITE] {
             if first_line("$home/pid-$unit") != "$pid" { continue }
             // systemd starts whatever `current` is now.
-            try { std.sys.Fs.write_atomic("$home/pid-$unit", "${pid + 10}")? } catch { _ => {} }
+            try { std.sys.Fs.write_atomic("$home/pid-$unit", "${pid + 10}")? } catch { std.sys.IoError { .. } => () }
         }
     }
     fn site_answers() -> bool { !first_line("$home/current/page/index.html").contains("broken") }
@@ -43,18 +44,19 @@ priv fn offer_files(next: str, line: str, svan: str, page: str) needs { std.sys.
 /// Lets the bots draw their tables, as the version that runs does.
 priv fn bots_draw(home: str, now: i64, state: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let good = first_line("$home/current/svan").starts_with("plays")
+    let offline_state = "offline"
     for name in ["a", "b"] {
-        put("$home/data/live/$name.json", "{\"at\":$now,\"state\":\"${if good || name == "a" { state.clone() } else { "offline" }}\",\"x\":1}")?
+        put("$home/data/live/$name.json", "{\"at\":$now,\"state\":\"${if good || name == "a" { state.clone() } else { offline_state }}\",\"x\":1}")?
     }
 }
 
-priv fn places(home: str) -> Places { Places { home: home.clone(), data: "$home/data", next: "$home/next", desk: "$home/desk" } }
+priv fn places(home: str) -> Places { Places { home: home.clone(), data: "$home/data", next: "$home/next", desk: "$home/desk", signer: "$home/signer" } }
 
 /// A computer that runs version aaaa.
 priv fn ready(home: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     std.sys.Fs.make_dir_all("$home/desk")?
     offer("$home/next", "aaaa First", "plays")?
-    let _ = fetch("$home/next", home, "aaaa")?
+    let _ = fetch("$home/next", home, "aaaa", "")?
     point_at(home, "aaaa")?
     put("$home/pid-svan-bot", "101")?
     put("$home/pid-svan-web", "202")?
@@ -232,8 +234,8 @@ test "only what the bots do not use may differ, and what we can't read or don't 
         let sum = hex(std.crypto.sha256([1u8]))
         let other = hex(std.crypto.sha256([2u8]))
         let base = "$sum  ./models/a.net\n$sum  ./svan\n"
-        put("$home/releases/aaaa/SUMS", "$base$sum  ./page/x.js\n$sum  ./svan-update\n$sum  ./svan-web\n$sum  ./version\n")?
-        put("$home/releases/bbbb/SUMS", "$base$other  ./page/y.js\n$other  ./svan-update\n$other  ./svan-web\n$other  ./version\n")?
+        put("$home/releases/aaaa/SUMS", "$base$sum  ./page/x.js\n$sum  ./svan-update\n$sum  ./svan-web\n$sum  ./version\n$sum  ./RELEASE\n")?
+        put("$home/releases/bbbb/SUMS", "$base$other  ./page/y.js\n$other  ./svan-update\n$other  ./svan-web\n$other  ./version\n$other  ./RELEASE\n")?
         assert same_bots(home, "aaaa", "bbbb")
         for list in ["$other  ./models/a.net\n$sum  ./svan\n", "$sum  ./models/a.net\n$other  ./svan\n", "$base$sum  ./tables.bin\n", "", "damaged\n"] {
             put("$home/releases/cccc/SUMS", list)?
@@ -301,6 +303,152 @@ test "an order with an empty or crooked name deletes nothing, now or later" {
             let s = run_for(home, 2_000_000, 200, "seated")?
             assert s.phase == "idle" && s.live == "bbbb Second" && s.kept.len() == 2
             assert first_line("$home/precious/book") == "what the bots know"
+        }
+    }
+}
+
+test "where a signer is named, only what they signed goes in, and going back needs nobody" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let seed: [u8; 32] = [7u8; 32]
+        let sign = [9u8; 32]
+        let next = "$home/next"
+        provide { Pretend(home) } {
+            ready(home)?
+            put("$home/signer", "${hex(std.crypto.ed25519_public(seed))}\n")?
+            ask(home, "auto", "")?
+            // Whole, but signed by nobody; then by somebody else; then with the mark of another version.
+            let marks: Vec<str> = ["", marked(sign, "$next/SUMS")?, marked(seed, "$home/releases/aaaa/SUMS")?, "zz"]
+            for i in 0..marks.len() {
+                let id = "bbb$i"
+                offer(next, "$id Not ours", "plays")?
+                put("$next/SIGNATURE", marks[i])?
+                let s = run_for(home, 1_000_000 + i.to_i64() * 100_000, 20, "seated")?
+                assert running(home) == "aaaa" && s.refused == i + 1 && s.log[0].text.starts_with("$id was not installed: ")
+            }
+            // Signed as it should be, and a file changed afterwards.
+            offer(next, "cccc Ours", "plays")?
+            put("$next/SIGNATURE", marked(seed, "$next/SUMS")?)?
+            put("$next/svan", "plays since somebody changed it")?
+            assert run_for(home, 2_000_000, 20, "seated")?.log[0].text.contains("svan is damaged") && running(home) == "aaaa"
+            offer(next, "dddd Ours", "plays")?
+            put("$next/SIGNATURE", marked(seed, "$next/SUMS")?)?
+            let s = run_for(home, 3_000_000, 200, "seated")?
+            assert running(home) == "dddd" && s.log[0].text == "Installed dddd Ours"
+            // The one before is here already and was signed when it came.
+            ask(home, "back", "aaaa")?
+            let _ = run_for(home, 4_000_000, 200, "seated")?
+            assert running(home) == "aaaa"
+            // A key that can't be read lets nothing in.
+            put("$home/signer", "\n")?
+            offer(next, "eeee Ours", "plays")?
+            put("$next/SIGNATURE", marked(seed, "$next/SUMS")?)?
+            assert run_for(home, 5_000_000, 20, "seated")?.log[0].text.contains("can't be read") && running(home) == "aaaa"
+        }
+    }
+}
+
+/// The mark of whoever has `seed` under a list of files.
+priv fn marked(seed: [u8; 32], path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for b in std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(std.sys.Fs.read_text(path)?).view_of()) { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// Blood calls its signatures unaudited. The mark here was made by OpenSSL, as in `tools/ship.sh`.
+test "a mark that OpenSSL made is taken, and no altered one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let next = dir.path()
+        let signer = "$next/signer"
+        let half = "01dd7caa104b372075cbc410714d053e8e72446cf548ff12fc6ec240927c8b51"
+        let rest = "2749a83c36a4830c030cf6ad03eeac5209f4b04c1aca74e4d7fbe07cc820c005"
+        put(signer, "55c2faedcd04572d425c1ebdfea78c0ac272ca7d512b0cec11821ab5586c3cba\n")?
+        put("$next/SIGNATURE", "$half$rest")?
+        assert distrust("a list of files\n", next, signer) == ""
+        assert distrust("a list of files", next, signer) == "its signature is not the right one"
+        // The same number counted once around the curve more: another mark for the same list, which nobody made.
+        let around = "141d9e9950079664d9a8ed50e2e78b6709f4b04c1aca74e4d7fbe07cc820c015"
+        for mark in ["$half$around", "$rest$half", "${"0".repeat(128)}", "$half${rest.replace("27", "28")}"] {
+            put("$next/SIGNATURE", mark)?
+            assert distrust("a list of files\n", next, signer) == "its signature is not the right one"
+        }
+    }
+}
+
+test "multi-byte UTF-8 in SIGNATURE, signer and SUMS is refused without panicking" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("utf8up")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let next = "$home/next"
+        let signer = "$home/signer"
+        // 32 two-byte UTF-8 chars = 64 bytes; 64 two-byte UTF-8 chars = 128 bytes.
+        let utf8_64 = "é".repeat(32)
+        let utf8_128 = "é".repeat(64)
+        put(signer, "$utf8_64\n")?
+        put("$next/SIGNATURE", "$utf8_128\n")?
+        assert distrust("a list of files\n", next, signer) == "the key it should be signed with can't be read"
+        let seed: [u8; 32] = [7u8; 32]
+        put(signer, "${hex(std.crypto.ed25519_public(seed))}\n")?
+        assert distrust("a list of files\n", next, signer) == "nobody has signed it"
+        offer(next, "bbbb Utf8", "plays")?
+        put("$next/SUMS", "${"é".repeat(35)}  ./svan\n")?
+        let got: Option<str> = try { fetch(next, home, "bbbb", "")? }
+        assert got.is_none()
+        put("$home/releases/badutf/SUMS", "${"é".repeat(35)}  ./svan\n")?
+        assert !intact(home, "badutf")
+        assert !same_bots(home, "badutf", "badutf")
+    }
+}
+
+test "watch ignores stale live files before a new bot process is seen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Stale", "plays")?
+            let _ = fetch("$home/next", home, "bbbb", "")?
+            point_at(home, "bbbb")?
+            // Old bots wrote fresh live files, then the new process has not started yet (pid = 0).
+            bots_draw(home, 5_000_000, "seated")?
+            put("$home/pid-svan-bot", "0")?
+            let u = Updater.open(places(home))?
+            u.s.phase = "trial"
+            u.s.from = "aaaa"
+            u.s.to = "bbbb"
+            u.s.before = 2
+            u.s.since = 5_000_000
+            u.s.looked = 5_000_000
+            u.s.seen = 0
+            u.s.seen_at = 0
+            u.s.reached = 0
+            u.save()?
+            u.step(5_002_000)?
+            assert u.s.reached == 0
+        }
+    }
+}
+
+test "empty offer install and crooked ids are refused without poisoning bad list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            std.sys.Fs.remove_tree("$home/next")?
+            ask(home, "install", "")?
+            let s = run_for(home, 1_000_000, 4, "seated")?
+            assert s.log[0].text.contains("not offered any more") && s.bad.is_empty()
+            ask(home, "back", "abcd /../foo")?
+            let s = run_for(home, 1_010_000, 4, "seated")?
+            assert s.log[0].text.contains("not a valid version") && s.bad.is_empty()
         }
     }
 }

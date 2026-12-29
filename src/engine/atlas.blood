@@ -199,6 +199,8 @@ const BLOCK: u64 = 2048
 /// Which boards they are for follows from their order.
 pub fn Atlas.write(a: Atlas, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let next = "$path.tmp"
+    // On a full disk a piece left behind would keep it full for good.
+    errdefer { std.sys.Fs.remove(next) ?? () }
     {
         let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), std.sys.OpenHow.Truncate, 420)?
         defer std.sys.Fs.close_quiet(move fd)

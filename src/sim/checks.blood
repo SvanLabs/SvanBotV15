@@ -156,7 +156,6 @@ fn score(b: svan.engine.Brain, book: svan.engine.Book, h: svan.api.Record, mut o
         k.act(b, did, to)
         last = a.street.to_u64()
     }
-    let board = svan.poker.set_of(h.board)
     for s in h.shown {
         if s.seat > 15 || s.cards.len() != 2 || svan.sim.train.ours(h.players[r.at[s.seat.to_u64()].to_u64()].name) { continue }
         let i = r.at[s.seat.to_u64()].to_u64()

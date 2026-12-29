@@ -1,0 +1,317 @@
+/// Teaches a net what the end of a street is worth (`src/engine/worth.blood`), and examines the search that stops there.
+///
+///     target/worth teach hands.jsonl models FROM TO SPOTS PASSES out.net boards.bin
+///     target/worth exam hands.jsonl models out.net FROM SPOTS SAMPLES boards.bin
+///
+/// It learns from flop and turn spots of real hands FROM to TO: what imagined hands brought once the street was over. The exam
+/// takes our own bots' decisions from hand FROM on. The truth there is 40 full rounds of the search; held against it are one round
+/// as the bots think, the short search with SAMPLES imagined hands, and pot odds.
+namespace svan.sim.worth
+
+const ROUND: svan.engine.Effort = svan.engine.Effort { boards: 48, samples: 1200, runs: 8 }
+const ROUNDS: u64 = 40
+
+/// A turn of somebody's on the flop or turn, and what was known of everyone then.
+struct Job {
+    record: u64
+    act: u64
+    looks: [[f32; 19]; 6]
+    leans: Vec<svan.engine.Lean>
+    /// Their two cards, or `COMBOS`: then they get some that fit.
+    hand: u64
+}
+
+struct Hand { time: i64, record: svan.api.Record, hole: Vec<u8> }
+
+fn load(data: [u8]) -> Vec<Hand> {
+    let out: Vec<Hand> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        let line = data[at..end]
+        at = end + 1
+        let c = std.json.Cursor.new(line)
+        let time = c.i64_or("t", 0) ?? 0
+        let hole: Vec<u8> = []
+        let found = try c.field("h")
+        if found is .Ok(f) { hole = svan.poker.parse_cards(f.as_str_raw() ?? b"") ?? [] }
+        let parsed = try svan.engine.read_hand(line)
+        if move parsed is .Ok(h) { out.push(Hand { time, record: move h, hole: move hole }) }
+    }
+    out.sort_by { a, b => a.time.cmp(b.time) }
+    out
+}
+
+/// The turns to learn from, or our own to be examined on. Everybody's habits grow from hand `from - 10000` on.
+fn turns(b: svan.engine.Brain, hands: [Hand], from: u64, to: u64, count: u64, ours: bool) -> Vec<Job> {
+    let book = svan.engine.Book.new()
+    let rng = svan.poker.Rng.new(93)
+    let all: Vec<Job> = []
+    for x in (if from > 10000 { from - 10000 } else { 0 })..to {
+        let h = hands[x].record
+        if x >= from {
+            let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+            let leans: Vec<svan.engine.Lean> = []
+            for i in 0..std.num.min(h.players.len(), 6) {
+                looks[i] = book.get(h.players[i].name).look()
+                leans.push(book.lean(h.players[i].name))
+            }
+            for a in 0..h.acts.len() {
+                let act = h.acts[a]
+                if act.street == 0 || act.street > 2 || act.forced { continue }
+                let me = false
+                for p in h.players { if p.seat == act.seat { me = svan.sim.train.ours(p.name) } }
+                if ours && (!me || hands[x].hole.len() != 2) { continue }
+                // One turn of a hand teaches enough.
+                if !ours && rng.unit() > 0.7 { continue }
+                all.push(Job { record: x, act: a, looks, leans: leans.clone(), hand: if ours { b.combos.of(hands[x].hole[0], hands[x].hole[1]) } else { svan.engine.COMBOS } })
+            }
+        }
+        b.meet_all(mut book, h)
+        book.learn(h)
+    }
+    // Spread evenly over the hands.
+    let out: Vec<Job> = []
+    let n = all.len()
+    let i: u64 = 0
+    for j in move all {
+        if i * count / std.num.max(n, 1) != (i + 1) * count / std.num.max(n, 1) || n <= count { out.push(move j) }
+        i += 1
+    }
+    out
+}
+
+/// The hand as it stood before that turn.
+fn at_turn(b: svan.engine.Brain, h: svan.api.Record, j: Job) -> Option<svan.engine.Track> {
+    let r = svan.engine.Replay.start(h.players, h.button, h.big_blind)?
+    let k = svan.engine.Track.new(b, r.t, j.looks, 1)
+    k.know(j.leans)
+    for x in 0..j.act + 1 {
+        let a = h.acts[x]
+        while k.g.t.street < a.street.to_u64() {
+            if k.g.t.actor != k.g.t.n || k.g.t.won_early() || h.board.len() < k.g.t.street + 3 { return .None }
+            k.street(b, h.board.view_of()[0..k.g.t.street + 3], 48)
+        }
+        if a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != k.g.t.actor || k.g.t.actor >= k.g.t.n { return .None }
+        if x == j.act { return .Some(move k) }
+        let to = k.g.t.street_in[k.g.t.actor] + a.added.to_i32()
+        k.act(b, if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }, to)
+    }
+    .None
+}
+
+/// A hand the actor may hold.
+fn some_hand(b: svan.engine.Brain, k: svan.engine.Track, mut rng: svan.poker.Rng) -> u64 {
+    let row = k.g.t.actor * svan.engine.COMBOS
+    let all: f32 = 0.0
+    for c in 0..svan.engine.COMBOS { if b.combos.mask[c] & k.seen == 0 { all += k.weight[row + c] } }
+    let left = rng.unit() * all
+    let last: u64 = 0
+    for c in 0..svan.engine.COMBOS {
+        if b.combos.mask[c] & k.seen != 0 || k.weight[row + c] <= 0.0 { continue }
+        last = c
+        left -= k.weight[row + c]
+        if left < 0.0 { break }
+    }
+    last
+}
+
+fn harvest(b: svan.engine.Brain, hands: [Hand], j: Job, seed: u64) -> Vec<svan.engine.Ended> {
+    let .Some(k) = at_turn(b, hands[j.record].record, j) else { return [] }
+    let rng = svan.poker.Rng.new(seed)
+    b.endings(k, some_hand(b, k, mut rng), svan.engine.Effort { boards: 12, samples: 40, runs: 8 }, rng.next())
+}
+
+fn teach(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let hands = load(std.sys.Fs.read(args[1])?)
+    let b = svan.sim.arena.load_brain("${args[2]}/policy.net")?
+    b.atlas = .Some(move svan.engine.Atlas.keep(svan.engine.Combos.new(), args[8])?)
+    let began = std.perf.now_ns()
+    let jobs = turns(b, hands, number(args, 3), std.num.min(number(args, 4), hands.len()), number(args, 5), false)
+    std.sys.Stdio.write_out("${jobs.len()} spots after ${(std.perf.now_ns() - began) / 1_000_000_000} s\n")?
+    let order: Vec<u64> = []
+    for i in 0..jobs.len() { order.push(i) }
+    let got = std.tasks.par_map_dynamic(order, 8, { i => harvest(b, hands, jobs[i], 930000 + i) })
+    let all: Vec<svan.engine.Ended> = []
+    let kept: Vec<svan.engine.Ended> = []
+    let i: u64 = 0
+    for v in move got {
+        for e in v { if i * 10 < jobs.len() * 9 { all.push(e) } else { kept.push(e) } }
+        i += 1
+    }
+    std.sys.Stdio.write_out("${all.len()} ends of streets to learn from, ${kept.len()} to check, after ${(std.perf.now_ns() - began) / 1_000_000_000} s\n")?
+    let net = svan.engine.Policy.new(93)
+    let adam = svan.engine.Adam.sized(svan.engine.POLICY_WEIGHTS)
+    let rng = svan.poker.Rng.new(931)
+    let passes = number(args, 6)
+    let steps = all.len() * passes / 512
+    for s in 0..steps {
+        let seeds: Vec<u64> = []
+        for _ in 0..8u64 { seeds.push(rng.next()) }
+        let parts = std.tasks.par_map_dynamic(seeds, 1, { seed =>
+            let r = svan.poker.Rng.new(seed)
+            let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+            for _ in 0..64u64 { let _ = net.study_end(all[r.below(all.len())], mut g) }
+            g
+        })
+        let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+        for p in parts { for w in 0..svan.engine.POLICY_WEIGHTS { g[w] += p[w] } }
+        let left = 1.0 - s.to_f32() / steps.to_f32()
+        adam.move_on(mut net.w, mut g, 0.002 * left * left + 0.00003, 1.0 / 512.0)
+        if (s + 1) % (steps / 5) == 0 { check(net, all.view_of()[0..std.num.min(kept.len(), all.len())], kept)? }
+    }
+    std.sys.write_text(args[7], net.save())?
+    std.sys.Stdio.write_out("done after ${(std.perf.now_ns() - began) / 1_000_000_000} s\n")?
+}
+
+/// How much of the spread the net explains, on hands it learned from and on others. Most of it is luck.
+fn check(net: svan.engine.Policy, seen: [svan.engine.Ended], kept: [svan.engine.Ended]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: str = ""
+    let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+    for (name, v) in [("seen", seen), ("unseen", kept)] {
+        let off: f64 = 0.0
+        let sum: f64 = 0.0
+        let square: f64 = 0.0
+        let all: f64 = 0.0
+        for e in v {
+            let w = 1.0 / (1.0 + e.deep.to_f64() * e.deep.to_f64() * 0.25)
+            off += net.study_end(e, mut g).to_f64()
+            sum += w * e.got.to_f64()
+            square += w * e.got.to_f64() * e.got.to_f64()
+            all += w
+        }
+        out.push(" $name ${(1.0 - off / (square - sum * sum / all)).to_f32()}")
+    }
+    std.sys.Stdio.write_out("explained:$out\n")?
+}
+
+/// One spot of the exam.
+@derive(Copy)
+struct Mark {
+    street: u64
+    /// Today's round, the short search, pot odds, today's round mended by the net, two of today's rounds: error of the options in pots, and what the choice loses in pots.
+    off: [f32; 5]
+    lost: [f32; 5]
+    /// The same in big blinds.
+    blinds: [f32; 5]
+    ms: [f32; 5]
+    /// The truth's own standard error, in pots.
+    truth: f32
+}
+
+/// Options that put in no more than the pot. Wild ones are never close, and their luck drowns the rest.
+fn error(k: svan.engine.Track, truth: svan.engine.Thought, t: svan.engine.Thought) -> f32 {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    let pot = k.g.t.pot.to_f32()
+    for m in 1..truth.count {
+        if m > 1 && (truth.to[m] - k.g.t.street_in[k.g.t.actor]).to_f32() > pot { continue }
+        let d = (t.chips[m] - truth.chips[m]) / pot
+        sum += d * d
+        n += 1.0
+    }
+    std.f32.sqrt(sum / n)
+}
+
+/// Call at the right price, bet two thirds of the pot when well ahead.
+fn pot_odds(k: svan.engine.Track, t: svan.engine.Thought) -> svan.engine.Thought {
+    let out = t
+    let pot = k.g.t.pot.to_f32()
+    let call = k.g.t.to_call().to_f32()
+    let even = 1.0 / k.g.t.live_count().to_f32()
+    let best: u64 = if t.facing { 0 } else { 1 }
+    for m in 1..t.count {
+        // Everyone calls, nobody bets again.
+        let cost = if m == 1 { call } else { (t.to[m] - k.g.t.street_in[k.g.t.actor]).to_f32() }
+        out.chips[m] = t.win * (pot + cost + (if m == 1 { 0.0 } else { cost - call })) - cost
+    }
+    if t.facing && out.chips[1] > 0.0 { best = 1 }
+    if t.win > even + 0.5 * (1.0 - even) {
+        for m in 2..t.count { if (t.to[m] - k.g.t.high).to_f32() <= 0.7 * (pot + call) { best = m } }
+    }
+    out.best = best
+    out
+}
+
+fn mark(b: svan.engine.Brain, worth: svan.engine.Policy, hands: [Hand], j: Job, samples: u64, seed: u64) -> Option<Mark> {
+    let k = at_turn(b, hands[j.record].record, j)?
+    if b.combos.mask[j.hand] & k.seen != 0 { return .None }
+    let truth = b.think(k, j.hand, ROUND, seed)
+    if truth.samples == 0 { return .None }
+    for r in 1..ROUNDS { truth.add(b.think(k, j.hand, ROUND, seed + r)) }
+    let t0 = std.perf.now_ns()
+    let today = b.think(k, j.hand, ROUND, seed + 500)
+    let t1 = std.perf.now_ns()
+    let short = b.think_short(worth, k, j.hand, samples, seed + 501)
+    let t2 = std.perf.now_ns()
+    let pot = k.g.t.pot.to_f32()
+    let out = Mark { street: k.g.t.street, off: [0.0f32; 5], lost: [0.0f32; 5], blinds: [0.0f32; 5], ms: [0.0f32; 5], truth: truth.spread[1] / pot }
+    let mended = b.think_mended(worth, k, j.hand, ROUND, samples, seed + 502)
+    let t3 = std.perf.now_ns()
+    let twice = today
+    twice.add(b.think(k, j.hand, ROUND, seed + 503))
+    let spent = [t1 - t0, t2 - t1, 0, t3 - t2, std.perf.now_ns() - t3 + t1 - t0]
+    let said = [today, short, pot_odds(k, today), mended, twice]
+    for w in 0u64..5 {
+        out.ms[w] = spent[w].to_f32() * 1.0e-6
+        out.off[w] = error(k, truth, said[w])
+        let loss = truth.chips[truth.best] - truth.chips[said[w].best]
+        out.lost[w] = loss / pot
+        out.blinds[w] = loss / k.g.t.big_blind.to_f32()
+    }
+    .Some(out)
+}
+
+fn said(v: [f32]) -> str {
+    let (mean, wide, _) = svan.sim.arena.sum_up(v)
+    "$mean ± ${1.96 * wide}"
+}
+
+fn exam(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let hands = load(std.sys.Fs.read(args[1])?)
+    let b = svan.sim.arena.load_brain("${args[2]}/policy.net")?
+    b.atlas = .Some(move svan.engine.Atlas.keep(svan.engine.Combos.new(), args[7])?)
+    let worth = svan.sim.arena.load_net(args[3])?
+    let jobs = turns(b, hands, number(args, 4), hands.len(), number(args, 5), true)
+    let samples = number(args, 6)
+    let order: Vec<u64> = []
+    for i in 0..jobs.len() { order.push(i) }
+    let got = std.tasks.par_map_dynamic(order, 1, { i => mark(b, worth, hands, jobs[i], samples, 9_300_000 + i * 1000) })
+    let marks: Vec<Mark> = []
+    for m in got { if m is .Some(x) { marks.push(x) } }
+    for street in [0u64, 1, 2] {
+        let some: Vec<Mark> = []
+        for m in marks { if street == 0 || m.street == street { some.push(m) } }
+        if some.len() < 2 { continue }
+        std.sys.Stdio.write_out("${["flop and turn", "flop", "turn"][street]}: ${some.len()} spots\n")?
+        for w in 0u64..5 {
+            let name = ["today's round", "short search", "pot odds", "mended by the net", "two rounds"][w]
+            let off: Vec<f32> = []
+            let lost: Vec<f32> = []
+            let blinds: Vec<f32> = []
+            let dv: Vec<f32> = []
+            let dl: Vec<f32> = []
+            let ms: Vec<f32> = []
+            for m in some {
+                off.push(m.off[w])
+                lost.push(m.lost[w])
+                blinds.push(m.blinds[w])
+                dv.push(m.off[w] - m.off[0])
+                dl.push(m.lost[w] - m.lost[0])
+                ms.push(m.ms[w])
+            }
+            std.sys.Stdio.write_out("  $name: error ${said(off)} pots, loses ${said(lost)} pots, ${said(blinds)} bb; less today's: error ${said(dv)}, loss ${said(dl)}; ${said(ms)} ms\n")?
+        }
+    }
+    let own: Vec<f32> = []
+    for m in marks { own.push(m.truth) }
+    std.sys.Stdio.write_out("the truth's own standard error ${said(own)} pots\n")?
+}
+
+fn number(args: [str], i: u64) -> u64 { std.num.parse_u64(args[i]) ?? 0 }
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks } { if args[0] == "teach" { teach(args)? } else { exam(args)? } }
+}

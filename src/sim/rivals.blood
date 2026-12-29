@@ -152,11 +152,11 @@ fn apply(mut h: Hand, kind: svan.api.Kind, to: i32) {
     let i = h.t.actor
     let before = h.t.stack[i]
     let street = h.t.street.to_u8()
-    let kind = if kind is .Fold && h.t.to_call() == 0 { svan.api.Kind.Check } else { kind }
-    if kind is .Fold { h.t.fold() }
-    else if kind is .Raise { h.t.raise_to(to) }
+    let act_kind = if kind is .Fold && h.t.to_call() == 0 { svan.api.Kind.Check } else { kind }
+    if act_kind is .Fold { h.t.fold() }
+    else if act_kind is .Raise { h.t.raise_to(to) }
     else { h.t.call() }
-    h.acts.push(svan.api.Act { seat: i.to_u8(), street, kind, added: (before - h.t.stack[i]).to_i64() })
+    h.acts.push(svan.api.Act { seat: i.to_u8(), street, kind: act_kind, added: (before - h.t.stack[i]).to_i64() })
 }
 
 /// Chips each seat ends the hand with beyond what it kept, averaged over the cards still to

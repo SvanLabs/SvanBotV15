@@ -1,0 +1,233 @@
+/// Native Blood decision EV report, matching `tools/decision_ev.py`.
+/// Usage: `blood run --release svan.sim.ev.main -- <data-dir> [bot ...]`.
+/// Gross chips (no rake), engine estimates per group with Welford mean and 95% interval via
+/// `svan.stats.Running`. Read-only; never modifies logs or live bots.
+namespace svan.sim.ev
+
+struct HandInfo {
+    btn: i64
+    seats: Vec<(i64, str)>
+}
+
+struct Group {
+    chosen: svan.stats.Running
+    margin: svan.stats.Running
+    close: u64 = 0
+}
+
+priv fn Group.new() -> Group {
+    Group { chosen: svan.stats.Running.new(), margin: svan.stats.Running.new() }
+}
+
+priv fn Group.add(mut g: Group, chosen: f64, margin: f64, is_close: bool) {
+    svan.stats.Running.add(mut g.chosen, chosen)
+    svan.stats.Running.add(mut g.margin, margin)
+    if is_close { g.close += 1 }
+}
+
+priv fn add_group(mut groups: Map<str, Group>, key: str, chosen: f64, margin: f64, is_close: bool) {
+    let g = groups.lookup(key) ?? Group.new()
+    g.add(chosen, margin, is_close)
+    groups.insert(key.clone(), g)
+}
+
+priv fn bot_alias(name: str) -> str {
+    let low = std.text.lower(name)
+    if low == "svanbotv14" { "svanbotv15" } else { low }
+}
+
+priv fn load_hands(data_dir: str) -> Map<str, HandInfo> needs { std.sys.Fs } {
+    let out = Map.new<str, HandInfo>()
+    let entries = try { std.sys.Fs.list(data_dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
+        let text = try { std.sys.Fs.read_text("$data_dir/${e.name}")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        for line in text.lines() {
+            let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+            let .Some(hid_v) = v.get_view("id") else { continue }
+            let .Some(hid) = hid_v.as_str() else { continue }
+            let .Some(deal) = v.get_view("deal") else { continue }
+            let .Some(btn_v) = deal.get_view("btn") else { continue }
+            let .Some(btn) = btn_v.as_i64() else { continue }
+            let seats: Vec<(i64, str)> = []
+            if deal.get_view("seats") is .Some(arr) {
+                for i in 0..arr.len() {
+                    let .Some(row) = arr.at_view(i) else { continue }
+                    let seat = if row.at_view(0) is .Some(s) { s.as_i64() ?? -1 } else { -1 }
+                    let who = if row.at_view(1) is .Some(n) { std.text.lower(n.as_str() ?? "") } else { "" }
+                    if seat >= 0 { seats.push((seat, who)) }
+                }
+            }
+            out.insert(hid, HandInfo { btn, seats })
+        }
+    }
+    out
+}
+
+priv fn position(info: HandInfo, bot: str) -> str {
+    let n = info.seats.len()
+    if n < 2 { return "unknown" }
+    let target = std.text.lower(bot)
+    let alias = bot_alias(bot)
+    let hero_seat: i64 = -1
+    let order: Vec<i64> = []
+    for (seat, name) in info.seats {
+        order.push(seat)
+        if name == target || name == alias { hero_seat = seat }
+    }
+    if hero_seat < 0 { return "unknown" }
+    order.sort()
+    let hero_idx: i64 = -1
+    let btn_idx: i64 = -1
+    for i in 0..order.len() {
+        if order[i] == hero_seat { hero_idx = i.to_i64() }
+        if order[i] == info.btn { btn_idx = i.to_i64() }
+    }
+    if hero_idx < 0 || btn_idx < 0 { return "unknown" }
+    let ni = n.to_i64()
+    let rel = (hero_idx - btn_idx + ni) % ni
+    if n == 2 { return if rel == 0 { "BTN" } else { "BB" } }
+    if rel == 0 { return "BTN" }
+    if rel == 1 { return "SB" }
+    if rel == 2 { return "BB" }
+    let idx = ni - 1 - rel
+    if idx == 0 { "CO" } else if idx == 1 { "HJ" } else if idx == 2 { "UTG" } else { "UTG+$idx" }
+}
+
+priv fn hand_class(hole: str) -> str {
+    if hole.len() < 4 { return "unknown" }
+    let b = std.bytes.of_str(hole).view_of()
+    if b[0] == b[2] { return "pair" }
+    if b[1] == b[3] { "suited" } else { "offsuit" }
+}
+
+priv fn move_kind(label: str) -> str {
+    let parts = label.split(" ")
+    if parts.is_empty() || parts[0].is_empty() { "unknown" } else { parts[0].clone() }
+}
+
+priv fn size_bucket(label: str) -> str {
+    let parts = label.split(" ")
+    if parts.len() < 2 { return "-" }
+    let size = std.num.parse_i64(parts[1]) ?? return "unknown"
+    if size >= 1000 { "huge" } else if size < 60 { "small" } else if size < 150 { "medium" } else { "large" }
+}
+
+priv fn margin_of(think: std.json.Value, mv: str) -> Option<(f64, f64, bool)> {
+    let .Some(opts) = think.get_view("options") else { return .None }
+    let found = false
+    let chosen: f64 = 0.0
+    let err: f64 = 0.0
+    let has_other = false
+    let best_other: f64 = 0.0
+    for i in 0..opts.len() {
+        let .Some(row) = opts.at_view(i) else { continue }
+        let label = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+        let val = if row.at_view(1) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+        let e = if row.at_view(2) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 }
+        if label == mv {
+            found = true
+            chosen = val
+            err = e
+        } else if !has_other || val > best_other {
+            has_other = true
+            best_other = val
+        }
+    }
+    if !found || !has_other { return .None }
+    let margin = chosen - best_other
+    .Some((chosen, margin, margin < err))
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn fmt_fixed1(x: f64, width: u64) -> str {
+    let scaled = std.f64.round(x * 10.0).to_i64()
+    let neg = scaled < 0
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 10
+    let frac = abs_s % 10
+    let raw = "${if neg { "-" } else { "" }}$whole.$frac"
+    let out = ""
+    while out.len() + raw.len() < width { out.push(" ") }
+    out.push(raw)
+    out
+}
+
+priv fn fmt_row(key: str, g: Group) -> str {
+    let parts = key.split("\t")
+    let dim = if parts.len() > 0 { parts[0] } else { "" }
+    let val = if parts.len() > 1 { parts[1] } else { "" }
+    let ci_c = svan.stats.Running.ci95(g.chosen)
+    let ci_m = svan.stats.Running.ci95(g.margin)
+    let close_pct = if g.chosen.n == 0 { 0 } else { (g.close * 100 + g.chosen.n / 2) / g.chosen.n }
+    "${pad_right(dim, 9)} ${pad_right(val, 10)} n=${g.chosen.n}  chosen ${fmt_fixed1(g.chosen.mean, 8)} [${fmt_fixed1(g.chosen.mean - ci_c, 0)}, ${fmt_fixed1(g.chosen.mean + ci_c, 0)}]  margin ${fmt_fixed1(g.margin.mean, 7)} [${fmt_fixed1(g.margin.mean - ci_m, 0)}, ${fmt_fixed1(g.margin.mean + ci_m, 0)}]  inside error $close_pct%"
+}
+
+priv fn list_bots(data_dir: str, chosen: [str]) -> Vec<str> needs { std.sys.Fs } {
+    if chosen.len > 0 {
+        let out: Vec<str> = []
+        for b in chosen { out.push(b.clone()) }
+        return out
+    }
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(data_dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.name.starts_with("decisions-") && e.name.ends_with(".jsonl") {
+            out.push(e.name["decisions-".len()..e.name.len() - ".jsonl".len()].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn build_ev(data_dir: str, requested: [str]) -> str needs { std.sys.Fs } {
+    let bots = list_bots(data_dir, requested)
+    let hands = load_hands(data_dir)
+    let groups = Map.new<str, Group>()
+    for bot in bots {
+        let text = try { std.sys.Fs.read_text("$data_dir/decisions-$bot.jsonl")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        for line in text.lines() {
+            let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+            let .Some(think) = v.get_view("think") else { continue }
+            let mv = if think.get_view("move") is .Some(m) { m.as_str() ?? "" } else { "" }
+            let .Some((chosen, margin, is_close)) = margin_of(think, mv) else { continue }
+            let street = if v.get_view("street") is .Some(s) { s.as_i64() ?? 0 } else { 0 }
+            let hole = if v.get_view("hole") is .Some(h) { h.as_str() ?? "" } else { "" }
+            let hid = if v.get_view("hand") is .Some(h) { h.as_str() ?? "" } else { "" }
+            let pos: str = if !hid.is_empty() && hands.lookup(hid) is .Some(info) { position(info, bot) } else { "unknown" }
+            let hc = if street == 0 { hand_class(hole) } else { "postflop" }
+            add_group(mut groups, "action\t${move_kind(mv)}", chosen, margin, is_close)
+            add_group(mut groups, "hand\t$hc", chosen, margin, is_close)
+            add_group(mut groups, "position\t$pos", chosen, margin, is_close)
+            add_group(mut groups, "size\t${size_bucket(mv)}", chosen, margin, is_close)
+            add_group(mut groups, "street\t$street", chosen, margin, is_close)
+        }
+    }
+    let rows: Vec<(str, Group)> = []
+    for (k, g) in groups.entries() { rows.push((k.clone(), g)) }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out = "Decision report (gross chips, no rake; engine estimates, not outcomes)\n"
+    out.push("margin = chosen minus the best other option; 'inside error' = share of decisions whose margin is smaller than the chosen option's estimate error\n")
+    out.push("bots: ${std.text.join(bots, ", ")}\n")
+    for (k, g) in rows {
+        out.push("${fmt_row(k, g)}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: svan.sim.ev.main -- <data-dir> [bot ...]")
+        return 2
+    }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    try { std.sys.Stdio.write_out(build_ev(args[0], rest.view_of()))? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}

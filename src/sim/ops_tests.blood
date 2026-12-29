@@ -1,0 +1,29 @@
+namespace svan.sim.ops
+
+test "percentile uses nearest-rank ordering" {
+    assert percentile([], 50).is_none()
+    let v: Vec<i64> = [10, 20, 30, 40, 50]
+    assert percentile(v.view_of(), 50) == .Some(30)
+    assert percentile(v.view_of(), 95) == .Some(50)
+    assert percentile(v.view_of(), 99) == .Some(50)
+}
+
+test "scan_bot counts decisions, safe reasons, and skips malformed lines" {
+    let log = "{\"at\":1000,\"ms\":20,\"v\":\"abc\"}\n{\"at\":2000,\"ms\":60,\"v\":\"abc\"}\n{\"at\":2500,\"safe\":\"no cards\",\"v\":\"abc\"}\n{broken\n{\"at\":100,\"ms\":999}\n"
+    let p = scan_bot(log, 500, 3000)
+    assert p.decisions == 2 && p.safe_turns == 1
+    assert p.p50 == .Some(20) && p.p95 == .Some(60) && p.p99 == .Some(60)
+    assert p.last_decision_at == 2500 && p.version == "abc"
+    assert p.safe_reasons == [("no cards", 1)]
+}
+
+test "build_report matches expected JSON schema" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ops")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/decisions-Alpha.jsonl", "{\"at\":10000,\"ms\":42,\"v\":\"v1\"}\n{\"at\":12000,\"safe\":\"lag\",\"v\":\"v1\"}\n")?
+        let out = build_report(dir.path(), 60, .None)
+        assert out.contains("\"now_ms\":12000") && out.contains("\"window_min\":60")
+        assert out.contains("\"Alpha\":{\"decisions\":1,\"last_decision_at\":12000,\"latency_ms\":{\"p50\":42,\"p95\":42,\"p99\":42},\"safe_reasons\":{\"lag\":1},\"safe_turns\":1,\"version\":\"v1\"}")
+    }
+}

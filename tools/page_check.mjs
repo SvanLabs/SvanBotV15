@@ -8,7 +8,7 @@ const EVIL = `"'><img src=x onerror=alert(1)>`;
 const made = [];
 // Stands for any element: takes every call, and gives itself back.
 function fake() {
-  const own = { dataset: {}, classList: { contains: () => false, toggle() {} }, childNodes: [], children: [], attributes: [], clientWidth: 1200, clientHeight: 500, value: "", hidden: false, style: {} };
+  const own = { dataset: {}, classList: { contains: () => false, toggle() {} }, childNodes: [], children: [], attributes: [], clientWidth: 1200, clientHeight: 500, value: "", hidden: false, style: { setProperty() {} } };
   const node = new Proxy(function () {}, {
     get: (_, key) => key in own ? own[key] : key === "firstChild" || key === "then" ? null : key === Symbol.toPrimitive ? () => "" : node,
     set: (_, key, value) => { if (key === "innerHTML") made.push(value); own[key] = value; return true; },
@@ -17,7 +17,7 @@ function fake() {
   return node;
 }
 const nodes = new Map();
-const PAGES = ["home", "table", "players", "hands", "stats", "health", "lab", "help", "about", "updates"];
+const PAGES = ["home", "table", "players", "hands", "stats", "health", "lab", "command", "help", "about", "updates"];
 const document = {
   hidden: true, title: "", addEventListener() {}, createElement: fake, querySelector: fake,
   getElementById: id => nodes.get(id) ?? nodes.set(id, fake()).get(id),
@@ -25,11 +25,15 @@ const document = {
 };
 const page = vm.createContext({
   document, Intl, Date, location: { hash: "" }, localStorage: { getItem: () => null, setItem() {} },
-  matchMedia: () => ({ matches: false }), ResizeObserver: class { observe() {} },
+  matchMedia: () => ({ matches: false, addEventListener() {} }), structuredClone, ResizeObserver: class { observe() {} },
   addEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, scrollTo() {},
   requestAnimationFrame: () => 1, performance, URLSearchParams,
+  // The scene draws light, no words; what it says of the table comes back as an attack too.
+  Core: { start() {}, tell() {}, set() {}, facts: () => ({ pairs: 1326, open: 1000, weighed: true, focus: EVIL, tables: 1, drawn: "WebGL2" }) },
+  look_: { now: { theme: "night", scene: "auto", motion: "auto", table: "space", sound: "off" }, set() {}, reset() {}, volume: () => .5 },
+  Space: { begin: () => true, show() {} }, Sound: { hear() {}, sample() {} },
 });
-vm.runInContext(readFileSync(new URL("../src/web/page/page.js", import.meta.url), "utf8"), page);
+for (const file of ["views.js", "page.js", "palette.js"]) vm.runInContext(readFileSync(new URL(`../src/web/page/${file}`, import.meta.url), "utf8"), page);
 
 const now = Date.now(), read = { hands: 50, plays: 20, raises: 9, faced: 30, folds: 9 };
 const bot = (name, more) => ({
@@ -65,7 +69,9 @@ vm.runInContext(`
   trend = [1, 2, 3, 4].map(i => ({ at: i * 6e5, turns: 5, safe: 5, usual: 5, slow: 5, slowest: 5, hands: 5, used: 5, free: 5, logs: i, busy: 5, bots: 5 }));
   entries = { since: 5, doors: [{ at: 5, what: evil.text, by: evil.text }, { at: 5, what: "in", by: evil.text }], incidents: [{ kind: evil.text, what: evil.text, from: 5, until: 0 }, { kind: "slow", what: evil.text, from: 5, until: 9, seen: true }] };
   lab = { at: 5, nets: [[evil.text, evil.text, evil.text, evil.text, evil.text, evil.text, evil.text]], experiments: [{ date: evil.text, name: evil.text, idea: evil.text, test: evil.text, result: evil.text, verdict: evil.text, note: evil.text }], gates: [{ name: evil.text, state: evil.text, why: evil.text }] }; asked_lab = Date.now();
-  drawLab(); drawHealth(); drawLight(); drawDays(); drawChoices(); el("seekfor").value = evil.rivals[0].name.slice(0, 3); look();
+  drawLab(); drawHealth(); drawLight(); drawDays(); drawChoices(); el("seekfor").value = evil.rivals[0].name.slice(0, 3); find_(); el("seekfor").value = "biggest losses against " + evil.text; find_(); lately = [evil.text]; el("seekfor").value = ""; find_();
+  Pulse.note(state.bots, 5); Pulse.note(state.bots.map(b => ({ ...b, hand: b.hand + 1 })), 9); el("pulse").innerHTML = Pulse.picture(state.bots, 10); mapWay = "space"; tellRoom({ name: evil.text, x: 1, z: 1, net: 5, read: { raises: 5, hands: 9 } });
+  for (const two of [-1, 0]) { matrix = { minds: state.bots[0].think.others, names: [evil.text, evil.text], title: evil.text, one: 1, two, show: "" }; drawMatrix(); }
   const line = { deal: { btn: 1, seats: [[0, "a" + evil.text, 980, 20], [1, evil.text, 990, 10]] }, bb: 20, b: "Td2s6d", a: [[1, "c", 10], [0, "x", 0], [1, "r", 40], [0, "f", 0]], cuts: [2], sd: { 1: evil.text }, won: [1], t: 5, id: evil.text, v: evil.text, h: "AhKs" };
   once = { hand: line, bot: "a" + evil.text, net: 5, at: 0, thinks: [{ hole: "AhKs", think: state.bots[0].think }, { hole: "AhKs", think: state.bots[0].think }] };
   for (once.at = 0; once.at <= 5; once.at++) drawOnce();

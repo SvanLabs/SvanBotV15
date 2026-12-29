@@ -124,3 +124,41 @@ test "a log that became shorter is not read twice, and other files are left alon
         assert marks_of("hands-One.jsonl\tread x\nhands-One.jsonl\tread -4\nann\tread 5\n").len() == 0
     }
 }
+
+test "a long log is learned a piece at a time, each hand once, and nothing is saved before the end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log: str = ""
+        for i in 0..200u64 { log.push(hand_line("h$i", ["one", "ann", "bo", "cy", "di", "ed"])) }
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", log)?
+        let p = bot_of("One", dir.path())
+        // Time that has passed already: one hand, and it says there is more.
+        let marks = Map.new<str, u64>()
+        assert learn_logs(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"], 1)? == (1, false)
+        assert learn_logs(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"])? == (199, true)
+        assert hands_of(p, "ann") == 200.0
+        let q = bot_of("One", dir.path())
+        q.behind = true
+        q.save()
+        assert !std.sys.Fs.exists("${dir.path()}/players-One.book")?
+        for _ in 0..10_000 { if q.behind { q.catch_up() } }
+        assert !q.behind && hands_of(q, "ann") == 200.0
+        q.save()
+        assert std.sys.Fs.exists("${dir.path()}/players-One.book")?
+    }
+}
+
+test "a corrupted line over BITE bytes is skipped instead of stalling catch_up" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svanbig")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pad = "x".repeat(BITE + 64)
+        let good = hand_line("h_after", ["one", "ann", "bo", "cy", "di", "ed"])
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", "$pad\n$good")?
+        let p = bot_of("One", dir.path())
+        let marks = Map.new<str, u64>()
+        assert learn_logs(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"])? == (1, true)
+        assert hands_of(p, "ann") == 1.0
+    }
+}

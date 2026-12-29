@@ -1,0 +1,30 @@
+namespace svan.sim.ev
+
+test "position maps seats including alias and tables larger than 6" {
+    let info6 = HandInfo { btn: 0, seats: [(0, "a"), (1, "b"), (2, "svanbotv15"), (3, "d"), (4, "e"), (5, "f")] }
+    assert position(info6, "SvanBotV14") == "BB"
+    let info2 = HandInfo { btn: 2, seats: [(2, "me"), (5, "foe")] }
+    assert position(info2, "me") == "BTN" && position(info2, "foe") == "BB"
+    let info7 = HandInfo { btn: 0, seats: [(0, "a"), (1, "b"), (2, "c"), (3, "hero"), (4, "e"), (5, "f"), (6, "g")] }
+    assert position(info7, "hero") == "UTG+3"
+}
+
+test "hand_class, move_kind, and size_bucket classify properly" {
+    assert hand_class("AsAh") == "pair" && hand_class("AsKs") == "suited" && hand_class("AsKh") == "offsuit"
+    assert move_kind("raise 85") == "raise" && move_kind("call") == "call"
+    assert size_bucket("call") == "-" && size_bucket("raise 40") == "small" && size_bucket("raise 100") == "medium"
+    assert size_bucket("raise 400") == "large" && size_bucket("raise 1500") == "huge"
+}
+
+test "build_ev summarizes decisions with Welford intervals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ev")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"id\":\"h1\",\"deal\":{\"btn\":0,\"seats\":[[0,\"me\",1000,0],[1,\"foe\",1000,10]]}}\n")?
+        std.sys.write_text("${dir.path()}/decisions-Me.jsonl", "{\"hand\":\"h1\",\"street\":0,\"hole\":\"AsKs\",\"think\":{\"move\":\"raise 80\",\"options\":[[\"fold\",0,0],[\"raise 80\",120,30],[\"call\",100,20]]}}\n")?
+        let out = build_ev(dir.path(), [])
+        assert out.contains("action    raise      n=1") && out.contains("hand      suited     n=1")
+        assert out.contains("position  BTN        n=1") && out.contains("size      medium     n=1")
+        assert out.contains("inside error 100%")
+    }
+}

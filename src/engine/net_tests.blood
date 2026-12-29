@@ -73,7 +73,9 @@ test "reading a net in blocks gives the very same numbers as row by row" {
         let three: [f32; 128] = [0.0f32; 128]
         for k in 0..PO { three[k] = w[PB3 + k] }
         for i in 0..P2 { axpy(mut three, 0, two[i], w, PW3 + i * PO, PO) }
-        assert three == out
+        // Only the first 120 lanes (ACTIONS * TRAITS) are live outputs; 120..128 are unused padding left at 0.
+        assert three[0..ACTIONS * TRAITS] == out[0..ACTIONS * TRAITS]
+        for k in (ACTIONS * TRAITS)..PO { assert out[k] == 0.0 }
     }
 }
 

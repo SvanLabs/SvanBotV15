@@ -1,0 +1,272 @@
+/// Every order of what can happen around an update, not a random few (TKT-0098): all rows of orders from the
+/// website, pauses, stops by hand, crashes, a computer that is off for an hour, and time that passes, up to a
+/// length. After every step of the updater these must hold:
+///
+///   1. what `current` points to is a whole version;
+///   2. a version that plays is never called bad, whatever the owner did to the bots meanwhile;
+///   3. from everywhere the updater comes to rest, with a version that plays, and takes the next order.
+///
+/// The updater starts anew from its journal at every step, as after a crash.
+namespace svan.update
+
+/// The clock of a real day. One that starts at 0 hides faults with "never" and "long ago".
+const O_START: i64 = 1_798_450_000_000
+
+@derive(Copy, Eq, Show)
+enum Turned {
+    /// The owner presses a button on the website: install what is offered, or go back to aaaa.
+    Install(u8),
+    Back,
+    Pause,
+    /// systemctl stop, or start when it is stopped.
+    Switch,
+    Crash,
+    /// A hand begins or ends.
+    Hand,
+    /// The computer is off for an hour.
+    Off,
+    Seconds(i64),
+}
+
+/// All that counts, to go back to it later.
+struct Shot {
+    journal: str = "",
+    order: str = "",
+    link: str = "aaaa",
+    releases: Vec<str> = [],
+    bots: u64 = 101,
+    site: u64 = 202,
+    now: i64 = O_START,
+    /// When the bots' process started.
+    born: i64 = 0,
+    offer: str = "bbbb",
+    paused: bool = false,
+    halted: bool = false,
+    playing: bool = false,
+    crashes: u64 = 0,
+    /// The bots' last picture of the table. It stays when they are stopped.
+    picture: str = "",
+    drawn: i64 = 0,
+    /// The deaf version was tried while nobody could tell.
+    excused: bool = false,
+    way: str = "",
+}
+
+const ALL: [str; 4] = ["aaaa", "bbbb", "cccc", "dddd"]
+
+priv fn o_places(home: str, offer: str) -> Places { Places { next: "$home/shelf/$offer", ..places(home) } }
+
+/// Four versions on the shelf, the first of them running. The bots of cccc never connect, and dddd is aaaa with
+/// another website.
+priv fn o_ready(home: str) -> Shot needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    ready(home)?
+    for id in ALL {
+        let line = if id == "aaaa" { "aaaa First" } else { "$id Version" }
+        if id == "dddd" { offer_site("$home/shelf/$id", line, "new")? } else { offer("$home/shelf/$id", line, if id == "cccc" { "deaf" } else { "plays" })? }
+        if id != "aaaa" { let _ = fetch("$home/shelf/$id", home, id, "")? }
+    }
+    std.sys.Fs.make_dir_all("$home/data/web")?
+    std.sys.Fs.make_dir_all("$home/data/live")?
+    Shot { releases: ["aaaa"] }
+}
+
+/// Puts the computer into the state of `s`.
+priv fn Shot.put(s: Shot, home: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    o_file("$home/desk/status.json", s.journal)?
+    o_file("$home/desk/order.json", s.order)?
+    o_file("$home/data/web/paused", if s.paused { "paused" } else { "" })?
+    for id in ALL {
+        let has = std.sys.Fs.exists("$home/releases/$id")?
+        if has && !s.releases.contains(id) { std.sys.Fs.remove_tree("$home/releases/$id")? }
+        if !has && s.releases.contains(id) { let _ = fetch("$home/shelf/$id", home, id, "")? }
+    }
+    if running(home) != s.link { point_at(home, s.link)? }
+    for name in ["a", "b"] { o_file("$home/data/live/$name.json", s.picture)? }
+    s.processes(home)?
+}
+
+priv fn Shot.processes(s: Shot, home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$home/pid-svan-bot", "${s.bots}")?
+    o_file("$home/halted-svan-bot", if s.halted { "yes" } else { "" })?
+    std.sys.Fs.write_atomic("$home/pid-svan-web", "${s.site}")?
+}
+
+/// An empty text means no file.
+priv fn o_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !text.is_empty() { return std.sys.Fs.write_atomic(path, text)? }
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+/// The bots draw their tables, the updater takes a step, and systemd starts what was stopped.
+priv fn Shot.step(mut s: Shot, home: str) -> str needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    if s.bots != 0 {
+        let on = !s.paused && s.link != "cccc" && s.now - s.born > 10_000
+        let state: str = if !on { "offline" } else if s.playing { "playing" } else { "seated" }
+        s.picture = "{\"at\":${s.now},\"state\":\"$state\"}"
+        s.drawn = s.now
+        for name in ["a", "b"] { o_file("$home/data/live/$name.json", s.picture)? }
+    }
+    let u = Updater.open(o_places(home, s.offer))?
+    let trial = u.s.phase == "trial" && s.link == "cccc"
+    u.step(s.now)?
+    if trial && (s.paused || s.halted) { s.excused = true }
+    s.journal = std.sys.Fs.read_text("$home/desk/status.json") ?? ""
+    s.order = std.sys.Fs.read_text("$home/desk/order.json") ?? ""
+    let link = running(home)
+    if link != s.link && link == "cccc" { s.excused = false }
+    let bots = std.num.parse_u64(first_line("$home/pid-svan-bot")) ?? 0
+    if bots != s.bots { s.born = s.now }
+    s.bots = bots
+    s.site = std.num.parse_u64(first_line("$home/pid-svan-web")) ?? 0
+    let there: Vec<str> = []
+    for id in ALL { if std.sys.Fs.exists("$home/releases/$id")? { there.push(id.clone()) } }
+    let same = there == s.releases && link == s.link
+    s.releases = there
+    // Reading a whole version takes longer than everything else here.
+    if !same && !intact(home, link) { return "$link is not whole" }
+    s.link = link.clone()
+    if s.crashes < 3 { for id in u.s.bad { if id != "cccc" { return "$id was called bad: ${u.s.log[0].text}" } } }
+    ""
+}
+
+priv fn Shot.pass(mut s: Shot, home: str, seconds: i64, every: i64) -> str needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let until = s.now + seconds * 1000
+    while s.now < until {
+        s.now += every * 1000
+        let wrong = s.step(home)?
+        if !wrong.is_empty() { return wrong }
+    }
+    ""
+}
+
+priv fn Shot.meet(mut s: Shot, home: str, what: Turned) -> str needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    match what {
+        .Install(n) => {
+            s.offer = ALL[n.to_u64()].clone()
+            s.order = std.json.encode(Order { act: "install", id: s.offer.clone() })
+        },
+        .Back => { s.order = std.json.encode(Order { act: "back", id: "aaaa" }) },
+        .Pause => { s.paused = !s.paused },
+        .Switch => {
+            s.halted = !s.halted
+            s.bots = if s.halted { 0 } else { (s.now / 1000).to_u64() }
+            s.born = s.now
+        },
+        .Crash => {
+            if s.bots != 0 { s.bots += 1; s.born = s.now; s.crashes += 1 }
+        },
+        .Hand => { s.playing = !s.playing },
+        .Off => {
+            s.now += 3_600_000
+            if s.bots != 0 { s.bots += 1000; s.born = s.now }
+            s.site += 1000
+        },
+        .Seconds(n) => return s.pass(home, n, 5)?,
+    }
+    o_file("$home/desk/order.json", s.order)?
+    o_file("$home/data/web/paused", if s.paused { "paused" } else { "" })?
+    s.processes(home)?
+    s.pass(home, 5, 5)?
+}
+
+/// All that later steps can depend on, with times counted from now.
+priv fn Shot.key(s: Shot) -> str {
+    let u = std.json.decode<Status>(s.journal) ?? Status {}
+    let out = "${s.order}|${s.link}|${std.text.join(s.releases, ",")}|${s.bots == 0} ${s.offer} ${s.paused} ${s.halted} ${s.playing} ${std.num.min(s.crashes, 3)} ${s.excused} ${std.num.min(s.now - s.born, 20_000)}"
+    if s.bots == 0 && s.now - s.drawn < 20_000 { out.push(" ${s.now - s.drawn} ${s.picture.contains("offline")}") }
+    out.push("|${u.phase} ${u.live} ${u.bots} ${u.auto} ${std.text.join(u.bad, ",")} ${std.text.join(u.kept, ",")}")
+    if u.phase == "idle" { return out }
+    out.push("|${u.from} ${u.to} ${std.num.min(s.now - u.since, 700_000)} ${s.now - u.looked} ${u.before} ${u.reached} ${u.crashes}")
+    out.push(" ${u.old_bots == 0} ${u.old_bots == s.bots} ${u.old_site == s.site} ${u.seen == 0} ${u.seen == s.bots} ${std.num.min(s.now - u.seen_at, 700_000)}")
+    out
+}
+
+/// Nobody touches anything any more and the bots may play. Returns what is wrong then. `known` holds the states
+/// from which this was tried before.
+priv fn Shot.settles(s: Shot, home: str, mut known: Set<str>) -> str needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    let s = s.clone()
+    s.paused = false
+    o_file("$home/data/web/paused", "")?
+    if s.halted {
+        let wrong = s.meet(home, .Switch)?
+        if !wrong.is_empty() { return wrong }
+    }
+    s.playing = false
+    for round in 0..2u64 {
+        let steps: u64 = 0
+        while steps == 0 || !s.order.is_empty() || !s.journal.contains("\"phase\":\"idle\"") {
+            let wrong = s.pass(home, 9, 9)?
+            if !wrong.is_empty() { return wrong }
+            let key = "$round ${s.key()}"
+            if known.contains(key) { return "" }
+            known.insert(key)
+            steps += 1
+            if steps > 200 { return "not at rest after half an hour, in round $round" }
+        }
+        if s.link == "cccc" && !s.excused { return "the deaf version stays: ${s.journal}" }
+        if round == 0 && s.link == "bbbb" { return "" }
+        if round == 1 { return if s.link == "bbbb" || s.crashes > 2 { "" } else { "a good version is not installed any more" } }
+        let wrong = s.meet(home, .Install(1))?
+        if !wrong.is_empty() { return wrong }
+    }
+    ""
+}
+
+/// What was seen of all rows so far.
+struct Seen {
+    states: Set<str> = Set.new<str>(),
+    settled: Set<str> = Set.new<str>(),
+    steps: u64 = 0,
+    wrong: str = "",
+}
+
+const TURNS: [Turned; 12] = [.Install(1), .Install(2), .Install(3), .Back, .Pause, .Switch, .Crash, .Hand, .Off, .Seconds(10), .Seconds(70), .Seconds(400)]
+
+/// Tries everything that can happen in state `s`. Returns the states not seen before.
+priv fn Seen.follow(mut all: Seen, home: str, s: Shot, last: bool) -> Vec<Shot> needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError, Refused } {
+    let next: Vec<Shot> = []
+    s.put(home)?
+    let wrong = s.settles(home, mut all.settled)?
+    if !wrong.is_empty() { all.wrong = "$wrong, in the end, after${s.way}" }
+    if last || !wrong.is_empty() { return next }
+    for what in TURNS {
+        let n = s.clone()
+        n.way = "${s.way}, $what"
+        n.put(home)?
+        all.steps += 1
+        let wrong = n.meet(home, what)?
+        if !wrong.is_empty() {
+            all.wrong = "$wrong, after${n.way}"
+            return next
+        }
+        let key = n.key()
+        if all.states.contains(key) { continue }
+        all.states.insert(key)
+        next.push(move n)
+    }
+    next
+}
+
+@timeout(ms: 600000)
+test "every order of updates, pauses, stops, crashes and time ends with a whole version that plays" {
+    provide { std.sys.Host } {
+        // See `o_long` in the client's `orders_tests.blood`.
+        let long = std.num.parse_u64(std.sys.Env.var("ORDERS") ?? "") ?? 2
+        let all = Seen {}
+        let edge: Vec<Shot> = []
+        provide { std.sys.MemFs } { edge.push(o_ready("/home")?) }
+        for d in 0..=long {
+            let next: Vec<Shot> = []
+            for s in edge {
+                // A folder in memory gets slower with every file that was ever in it, so each state has its own.
+                provide { std.sys.MemFs, Pretend("/home"), std.sys.Stdio.Null } {
+                    let _ = o_ready("/home")?
+                    next.append_move(all.follow("/home", s, d == long)?)
+                }
+                assert all.wrong == ""
+            }
+            edge = next
+        }
+        std.sys.Stdio.eprintln("the updater: rows of $long, ${all.steps} steps, ${all.states.len()} states")
+    }
+}

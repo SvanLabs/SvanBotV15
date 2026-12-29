@@ -1,0 +1,46 @@
+namespace svan.sim.plain
+
+/// A free bet on the flop by someone who bets when input 12 says so.
+fn moves(n: u64) -> Vec<svan.sim.teach.Move> {
+    let rng = svan.poker.Rng.new(3)
+    let out: Vec<svan.sim.teach.Move> = []
+    for _ in 0..n {
+        let x: [f32; 64] = [0.0f32; 64]
+        x[12] = rng.unit()
+        out.push(svan.sim.teach.Move { x, did: if x[12] > 0.5 { 4 } else { 1 }, can_fold: false, can_raise: true, street: 1, row: 0 })
+    }
+    out
+}
+
+test "baselines give chances of what is allowed, and the line finds what depends on an input" {
+    let all = moves(4000)
+    let p = Plain.of(all, 60)
+    let m = all[0]
+    m.x[12] = 0.95
+    let say = p.say(m, 20.0)
+    for q in say {
+        let sum: f32 = 0.0
+        for x in q { sum += x }
+        assert std.f32.abs(sum - 1.0) < 1.0e-4
+        assert q[0] == 0.0
+    }
+    // Counting sees half bets, half checks. The line knows better here.
+    assert std.f32.abs(say[1][4] - 0.5) < 0.05
+    assert say[2][4] > 0.9
+}
+
+test "a person who does a thing oftener than expected is expected to do it more" {
+    let seen: [f32; 80] = [0.0f32; 80]
+    let hoped = seen
+    seen[1] = 10.0
+    hoped[1] = 20.0
+    seen[2] = 30.0
+    hoped[2] = 20.0
+    let p: [f32; 10] = [0.0f32; 10]
+    p[1] = 0.5
+    p[2] = 0.5
+    let q = bent(p, seen, hoped, 0, 5.0)
+    assert q[2] > 0.65 && q[1] < 0.35
+    // In another kind of spot nothing is known of them yet.
+    assert bent(p, seen, hoped, 1, 5.0)[2] == 0.5
+}

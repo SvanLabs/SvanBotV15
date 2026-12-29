@@ -12,4 +12,6 @@ new=$(git rev-parse --short=12 origin/main)
 old=$(cut -d' ' -f1 /srv/svan/next/version 2>/dev/null || true)
 if [ -n "$old" ] && git diff --quiet "$old" origin/main -- src models package.blood package.lock 2>/dev/null; then exit 0; fi
 git checkout -q --detach origin/main
+# What is on main has passed tools/validate.sh, so it gets our signature. See docs/running.md.
+[ ! -r ~/.config/svan-sign/key.pem ] || export SVAN_SIGN_KEY=~/.config/svan-sign/key.pem
 tools/ship.sh || { echo "$new" > .git/svan-failed; exit 1; }

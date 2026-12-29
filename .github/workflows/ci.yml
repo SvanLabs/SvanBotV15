@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -35,6 +39,14 @@ jobs:
 
       - name: Check
         run: blood check
+
+      - name: Lint
+        run: |
+          out=$(blood lint 2>&1 || true)
+          printf '%s\n' "$out"
+          count=$(printf '%s\n' "$out" | grep -c 'warning lint\[' || true)
+          echo "lint_warnings=$count"
+          test "$count" -le 22
 
       - name: Test
         run: blood test --release --guard

@@ -76,7 +76,7 @@ priv fn dying_step(home: str, left: std.sync.Atomic<i64>, now: i64) -> bool need
         try {
             let u = Updater.open(places(home))?
             u.step(now)?
-        } catch { _ => {} }
+        } catch { std.sys.IoError { .. } => () }
     }
     left.load(std.sync.Ordering.Relaxed) >= 0
 }
@@ -104,7 +104,7 @@ priv fn settle(home: str, from: i64) -> Status needs { std.sys.Fs, std.sys.Stdio
 
 /// Lets the power go at every single change to the disk of an update to `how`, one after the other, and `off`
 /// milliseconds later the computer starts again. Returns what was wrong, and how many moments there were.
-priv fn cut_everywhere(how: str, off: i64) -> (str, i64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Refused } {
+priv fn cut_everywhere(how: str, off: i64) -> (str, i64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Refused } {
     let moments: i64 = 0
     loop {
         // In memory where there is such a place: thousands of flushes to a real disk take minutes.
@@ -282,13 +282,13 @@ test "a list of files is taken only whole, and only for files inside" {
             ("$sum  ./models/./a.net", "outside its folder"), ("$sum  ./models//a.net", "outside its folder"), ("$sum  ./../next/models/a.net", "outside its folder")] {
             put("$next/SUMS", "$sums$line\n")?
             let why = ""
-            try { let _ = fetch(next, home, "bbbb")? } catch { Refused { why: w } => { why = w }, std.sys.IoError { .. } => { why = "disk" } }
+            try { let _ = fetch(next, home, "bbbb", "")? } catch { Refused { why: w } => { why = w }, std.sys.IoError { .. } => { why = "disk" } }
             assert why.contains(want)
         }
         // A name of one letter is a name. Programs run, everything else is only read.
         put("$next/x", "1")?
         put("$next/SUMS", "$sums$sum  ./x\n")?
-        let dir = fetch(next, home, "bbbb")?
+        let dir = fetch(next, home, "bbbb", "")?
         assert first_line("$dir/x") == "1"
         assert std.sys.Fs.stat("$dir/svan")?.mode & 511 == 448 && std.sys.Fs.stat("$dir/x")?.mode & 511 == 384
         assert std.sys.Fs.stat("$dir/models/a.net")?.mode & 511 == 384

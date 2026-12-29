@@ -1,0 +1,409 @@
+/// Where do the bots gain and lose? Every decision with its kind of spot, what the chosen option was said to bring
+/// and what came from then on, without the luck of all-ins:
+/// `target/knowledge <folder with hands-*.jsonl and decisions-*.jsonl> OUT NAME [NAME...]` writes `OUT.json` for the
+/// Lab page and `OUT.jsonl`, one line a decision, and prints the kinds that stand out.
+///
+/// A kind is a leak when it brought clearly less than folding would have, or clearly less than was said. With some
+/// fifty kinds looked at every day, "clearly" allows for all of them together: one false leak in 20 reports.
+/// What a fold gave up can't be seen in results, so folds are only counted.
+namespace svan.sim.knowledge
+
+/// Fewer cases than this say nothing: a few big pots decide such a row.
+const FEW: u64 = 60
+/// What counts as the last days.
+const RECENT_MS: i64 = 3 * 86_400_000
+/// The chance of one false leak or more in a report without any.
+const CRY_WOLF: f64 = 0.05
+
+/// One decision and what became of it. Chips from the decision on; folding brings 0.
+pub struct Known {
+    pub id: str
+    /// When the hand ended, in ms since 1970.
+    pub at: i64
+    pub bot: str
+    pub version: str
+    /// Who made the last raise before us. Empty when nobody did.
+    pub against: str
+    /// What `spot` makes of it, the plainest first.
+    pub kinds: Vec<str>
+    pub place: str
+    pub street: u64
+    /// 0 fold, 1 check, 2 call, 3 raise.
+    pub did: u64
+    pub players: u64
+    /// Chips in big blinds that can still be won from the largest stack against us.
+    pub deep: f64
+    pub pot: i64
+    /// To call, and what we put in.
+    pub price: i64
+    pub added: i64
+    pub win: f64
+    pub said: f64
+    pub got: f64
+    /// By how much a raise and the best other move differed. Below 0: there was no choice.
+    pub lead: f64
+}
+
+/// What happened before a decision.
+@derive(Copy)
+struct Before {
+    /// Raises on this street, and calls since the last one.
+    raises: u64 = 0
+    calls: u64 = 0
+    /// Seats: who raised last on this street and on the ones before, 255 for nobody.
+    last: u64 = 255
+    lead: u64 = 255
+    /// On this street: did we raise, did we check?
+    raised: bool = false
+    checked: bool = false
+    /// Did we bet or raise on the street before, could we have, and did anybody?
+    fired: bool = false
+    passed: bool = false
+    quiet: bool = false
+}
+
+const PLACES: [str; 6] = ["button", "small blind", "big blind", "first", "middle", "cutoff"]
+
+/// The place at the table of player `i` of `n`, the button being player `button`.
+pub fn place(i: u64, button: u64, n: u64) -> str {
+    let after = (i + n - button) % n
+    // With two players the button posts the small blind.
+    if n == 2 { return if after == 0 { PLACES[1] } else { PLACES[2] } }
+    if after < 3 { return PLACES[after] }
+    if after == n - 1 { return PLACES[5] }
+    if after == 3 { PLACES[3] } else { PLACES[4] }
+}
+
+/// The flop, turn or river in a word: what most changes how a hand is played.
+pub fn texture(board: [u8]) -> str {
+    let suits: [u64; 4] = [0; 4]
+    let ranks: [u64; 13] = [0; 13]
+    for c in board {
+        suits[(c & 3).to_u64()] += 1
+        ranks[(c >> 2).to_u64()] += 1
+    }
+    for s in suits { if s >= 3 { return "three of a suit" } }
+    for r in ranks { if r >= 2 { return "paired" } }
+    // Three ranks within five: a straight is possible.
+    for low in 0u64..9u64 {
+        let there: u64 = 0
+        for r in low..low + 5 { if ranks[r] > 0 { there += 1 } }
+        if there >= 3 { return "connected" }
+    }
+    "dry"
+}
+
+priv fn verb(did: u64) -> str {
+    match did {
+        0 => "fold",
+        1 => "check",
+        2 => "call",
+        _ => "raise",
+    }
+}
+
+/// The kinds a decision belongs to.
+priv fn spot(b: Before, street: u64, did: u64, me: u64, where: str, players: u64, size: f64, win: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let act = verb(did)
+    let blind = where == "small blind" || where == "big blind"
+    if street == 0 {
+        if b.raises == 0 {
+            if did == 3 { out.push(if b.calls > 0 { "raise over limpers" } else { "open, $where" }) }
+            if did == 2 { out.push("limp") }
+        } else if b.raises == 1 {
+            if did == 3 { out.push(if b.calls > 0 { "squeeze" } else { "3-bet" }) }
+            if did == 2 && !blind { out.push("cold call") }
+            if blind { out.push("blind against a raise, $act") }
+        } else if b.raises == 2 {
+            out.push(if b.raised { "against a 3-bet, $act" } else { "cold against a 3-bet, $act" })
+        } else { out.push("against a 4-bet or more, $act") }
+        return out
+    }
+    let ours = b.lead == me
+    let streets: [str; 4] = ["", "flop", "turn", "river"]
+    let now = streets[street]
+    if b.raises == 0 {
+        let bet = did == 3
+        if ours {
+            if street == 1 { out.push(if bet { "continuation bet" } else { "no continuation bet" }) }
+            else if b.fired { out.push(if bet { "$now, bets again" } else { "$now, gives up after a bet" }) }
+            else if b.passed { out.push(if bet { "$now, delayed bet" } else { "$now, checks again" }) }
+        } else if bet { out.push(if b.quiet || b.lead == 255 { "$now, probe bet" } else { "$now, bets into the raiser" }) }
+        if street == 3 && bet { out.push(if win >= 0.65 { "river, value bet" } else if win >= 0.35 { "river, thin bet" } else { "river, bluff" }) }
+    } else {
+        if did == 3 { out.push(if b.checked { "$now, check-raise" } else { "$now, raises a bet" }) }
+        else { out.push("$now against a bet, $act") }
+        if street == 3 && did == 2 && win < 0.5 { out.push("river, bluff catch") }
+    }
+    if did == 3 && size > 1.0 { out.push("$now, more than the pot") }
+    if did == 3 && size <= 0.4 { out.push("$now, small bet") }
+    out
+}
+
+/// The decisions of one bot, from its own two logs.
+pub fn known(hands: str, decisions: str, names: Vec<str>) -> Vec<Known> {
+    let thoughts = svan.sim.truth.thoughts(decisions)
+    let out: Vec<Known> = []
+    for line in hands.lines() {
+        let parsed = try svan.engine.read_hand(line)
+        let .Ok(h) = parsed else { continue }
+        let c = std.json.Cursor.new(line)
+        let id = c.str_or("id", "") ?? ""
+        let version = c.str_or("v", "") ?? ""
+        let ended = std.json.Cursor.new(line).i64_or("t", 0) ?? 0
+        let .Some(list) = thoughts.lookup(id) else { continue }
+        let n = h.players.len()
+        let me: u64 = 255
+        let button: u64 = 0
+        let at: [u64; 256] = [255; 256]
+        for i in 0..n {
+            at[h.players[i].seat.to_u64()] = i
+            if names.contains(std.text.lower(h.players[i].name)) { me = i }
+            if h.players[i].seat == h.button { button = i }
+        }
+        if me == 255 { continue }
+        let turns: u64 = 0
+        for a in h.acts { if at[a.seat.to_u64()] == me && !a.forced { turns += 1 } }
+        if turns != list.len() { continue }
+        let .Some(fair) = svan.sim.results.fair_of(h, me) else { continue }
+        let bot = std.text.lower(h.players[me].name)
+        let where = place(me, button, n)
+        let street_in: Vec<i64> = []
+        let left: Vec<i64> = []
+        let in_: Vec<bool> = []
+        let pot: i64 = 0
+        for p in h.players {
+            street_in.push(p.post)
+            left.push(p.stack - p.post)
+            in_.push(true)
+            pot += p.post
+        }
+        let paid = h.players[me].post
+        let b = Before {}
+        let street: u64 = 0
+        let turn: u64 = 0
+        for a in h.acts {
+            let i = at[a.seat.to_u64()]
+            if i == 255 { break }
+            if a.street.to_u64() != street {
+                b = Before {
+                    lead: if b.last != 255 { b.last } else { b.lead },
+                    fired: b.raised, passed: b.checked && b.raises == 0, quiet: b.raises == 0 && street > 0,
+                }
+                street = a.street.to_u64()
+                for k in 0..n { street_in[k] = 0 }
+            }
+            let high: i64 = 0
+            for x in street_in { high = std.num.max(high, x) }
+            let price = std.num.min(high - street_in[i], left[i])
+            let raise = a.kind is .Raise
+            if i == me && !a.forced {
+                let s = list[turn]
+                turn += 1
+                let did: u64 = if s.move_ == "fold" { 0 } else if s.move_ == "check" { 1 } else if s.move_ == "call" { 2 } else { 3 }
+                let live: u64 = 0
+                let most: i64 = 0
+                for k in 0..n { if in_[k] {
+                    live += 1
+                    if k != me { most = std.num.max(most, left[k] + street_in[k]) }
+                } }
+                let deep = std.num.min(most, left[me] + street_in[me]).to_f64() / std.num.max(h.big_blind, 1).to_f64()
+                let size = (a.added - price).to_f64() / std.num.max(pot + price, 1).to_f64()
+                out.push(Known {
+                    id: id.clone(), at: ended, bot: bot.clone(), version: version.clone(),
+                    against: if b.last != 255 && b.last != me { std.text.lower(h.players[b.last].name) } else { "" },
+                    kinds: spot(b, street, did, me, where, live, size, s.win), place: where.clone(), street, did, players: live, deep, pot, price,
+                    added: a.added, win: s.win, said: if did == 0 { 0.0 } else { s.chips },
+                    got: if did == 0 { 0.0 } else { fair + paid.to_f64() }, lead: s.lead,
+                })
+                let last = out.len() - 1
+                if street > 0 {
+                    let cards: u64 = street + 2
+                    if h.board.len() >= cards { out[last].kinds.push("${texture(h.board[0..cards])} board, ${verb(did)}") }
+                    if live > 2 { out[last].kinds.push("three or more after the flop, ${verb(did)}") }
+                }
+                if deep < 50.0 { out[last].kinds.push("under 50 big blinds, ${verb(did)}") }
+                if deep >= 300.0 { out[last].kinds.push("300 big blinds and more, ${verb(did)}") }
+            }
+            if raise {
+                b.raises += 1
+                b.calls = 0
+                b.last = i
+                if i == me { b.raised = true }
+            } else if a.kind is .Call { b.calls += 1 }
+            else if a.kind is .Check { if i == me { b.checked = true } }
+            else { in_[i] = false }
+            street_in[i] += a.added
+            left[i] -= a.added
+            pot += a.added
+            if i == me { paid += a.added }
+        }
+    }
+    out
+}
+
+/// How far from the middle a normal value lies with chance `p` or less beyond it. Good to 0.0005.
+pub fn far(p: f64) -> f64 {
+    let t = std.f64.sqrt(-2.0 * std.f64.ln(p))
+    t - (2.515517 + 0.802853 * t + 0.010328 * t * t) / (1.0 + 1.432788 * t + 0.189269 * t * t + 0.001308 * t * t * t)
+}
+
+/// A kind of spot over all its cases, in chips a decision.
+pub struct Row {
+    pub kind: str
+    pub count: u64
+    pub hands: u64
+    pub said: f64
+    pub got: f64
+    /// Standard errors of what came, and of what came less what was said.
+    pub got_error: f64
+    pub gap_error: f64
+    /// By how much the choice between a raise and the rest was said to matter, on average. 0 without such choices.
+    pub lead: f64
+    /// "", "worse than folding" or "less than said".
+    pub leak: str = ""
+}
+
+struct Tally {
+    count: u64
+    said: f64
+    got: f64
+    /// Choices between a raise and something else, and their leads.
+    choices: u64 = 0
+    lead: f64 = 0.0
+    /// Sums by hand: decisions of one hand share its end, so they are one piece of evidence.
+    hands: Map<str, (f64, f64, f64)>
+}
+
+/// Every kind with what it said and brought, the most frequent first.
+pub fn rows(all: Vec<Known>) -> Vec<Row> {
+    let by = Map.new<str, u64>()
+    let order: Vec<str> = []
+    let sums: Vec<Tally> = []
+    for k in all { for name in k.kinds {
+        let at = by.lookup(name) ?? sums.len()
+        if at == sums.len() {
+            by.insert(name.clone(), at)
+            order.push(name.clone())
+            sums.push(Tally { count: 0, said: 0.0, got: 0.0, hands: Map.new<str, (f64, f64, f64)>() })
+        }
+        sums[at].count += 1
+        sums[at].said += k.said
+        sums[at].got += k.got
+        if k.lead >= 0.0 {
+            sums[at].choices += 1
+            sums[at].lead += k.lead
+        }
+        // Two of our bots can sit in one hand.
+        let key = "${k.id} ${k.bot}"
+        let h = sums[at].hands.lookup(key) ?? (0.0, 0.0, 0.0)
+        sums[at].hands.insert(key, (h.0 + 1.0, h.1 + k.said, h.2 + k.got))
+    } }
+    let out: Vec<Row> = []
+    let tested: u64 = 0
+    for i in 0..order.len() {
+        let name = order[i]
+        let t = sums[i]
+        let n = t.count.to_f64()
+        let said = t.said / n
+        let got = t.got / n
+        let a = 0.0
+        let b = 0.0
+        for h in t.hands.values_view() {
+            let x = h.2 - got * h.0
+            let y = h.2 - h.1 - (got - said) * h.0
+            a += x * x
+            b += y * y
+        }
+        let m = t.hands.len().to_f64()
+        // The usual allowance for few hands.
+        let fix = if m > 1.0 { m / (m - 1.0) } else { 0.0 }
+        if t.hands.len() >= FEW && !name.ends_with("fold") { tested += 1 }
+        out.push(Row { kind: name.clone(), count: t.count, hands: t.hands.len(), said, got, got_error: std.f64.sqrt(a * fix) / n, gap_error: std.f64.sqrt(b * fix) / n, lead: t.lead / std.num.max(t.choices, 1).to_f64() })
+    }
+    // Two questions a row, each asked to one side.
+    let sure = far(CRY_WOLF / std.num.max(tested * 2, 1).to_f64())
+    for r in mut out {
+        if r.hands < FEW || r.kind.ends_with("fold") { continue }
+        // Checking is free: it can't be worse than folding.
+        if r.got + sure * r.got_error < 0.0 { r.leak = "worse than folding" }
+        else if r.got - r.said + sure * r.gap_error < 0.0 { r.leak = "less than said" }
+    }
+    out.sort_by({ x, y => y.count.cmp(x.count) })
+    out
+}
+
+priv fn tenths(x: f64) -> str { svan.sim.results.tenths(x) }
+
+pub fn report(all: Vec<Known>, list: Vec<Row>) -> str {
+    let out = "${all.len()} decisions, ${list.len()} kinds of spots. Chips a decision from then on, without the luck of all-ins; ± is 95% for one row alone.\n"
+    let leaks: u64 = 0
+    for r in list { if !r.leak.is_empty() {
+        leaks += 1
+        out.push("LEAK ${r.kind}: ${r.leak}. ${r.count} times, said ${tenths(r.said)}, came ${tenths(r.got)} ± ${tenths(r.got_error * 1.96)}, gap ${tenths(r.got - r.said)} ± ${tenths(r.gap_error * 1.96)}\n")
+    } }
+    if leaks == 0 { out.push("No kind of spot is a leak beyond luck.\n") }
+    out.push("\n")
+    for r in list {
+        if r.kind.ends_with("fold") { out.push("${r.kind}: ${r.count} times\n") }
+        else { out.push("${r.kind}: ${r.count} times, said ${tenths(r.said)}, came ${tenths(r.got)} ± ${tenths(r.got_error * 1.96)}, gap ${tenths(r.got - r.said)} ± ${tenths(r.gap_error * 1.96)}\n") }
+    }
+    out
+}
+
+priv fn row_json(r: Row) -> str {
+    "[${std.json.encode(r.kind)},${r.count},${r.hands},${tenths(r.said)},${tenths(r.got)},${tenths(r.got_error * 1.96)},${tenths(r.gap_error * 1.96)},${tenths(r.lead)},${std.json.encode(r.leak)}]"
+}
+
+priv fn rows_json(list: Vec<Row>) -> str {
+    let parts: Vec<str> = []
+    for r in list { parts.push(row_json(r)) }
+    std.text.join(parts, ",")
+}
+
+/// One decision for the table: everything a later question may need.
+priv fn line(k: Known) -> str {
+    let kinds: Vec<str> = []
+    for x in k.kinds { kinds.push(std.json.encode(x)) }
+    "{\"hand\":${std.json.encode(k.id)},\"at\":${k.at},\"bot\":${std.json.encode(k.bot)},\"v\":${std.json.encode(k.version)},\"against\":${std.json.encode(k.against)},\"street\":${k.street},\"did\":\"${verb(k.did)}\",\"place\":\"${k.place}\",\"players\":${k.players},\"deep\":${tenths(k.deep)},\"pot\":${k.pot},\"price\":${k.price},\"added\":${k.added},\"win\":${k.win},\"said\":${tenths(k.said)},\"got\":${tenths(k.got)},\"lead\":${tenths(k.lead)},\"kinds\":[${std.text.join(kinds, ",")}]}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: svan.sim.knowledge.main -- <folder with the logs> <out> <name> [<name>...]")
+        return 2
+    }
+    let names: Vec<str> = []
+    for i in 2..args.len() { names.push(std.text.lower(args[i])) }
+    try {
+        let all: Vec<Known> = []
+        let table = ""
+        for e in std.sys.Fs.list(args[0])? {
+            if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
+            let thoughts = std.sys.Fs.read_text("${args[0]}/decisions-${e.name[6..]}") ?? continue
+            for k in known(std.sys.Fs.read_text("${args[0]}/${e.name}")?, thoughts, names) {
+                table.push(line(k))
+                all.push(k.clone())
+            }
+        }
+        let list = rows(all)
+        // A leak that was cured stays in the season's numbers; the last days show it gone.
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let fresh: Vec<Known> = []
+        for k in all { if k.at > now - RECENT_MS { fresh.push(k.clone()) } }
+        let new_list = rows(fresh)
+        let made = "{\"at\":$now,\"decisions\":${all.len()},\"rows\":[${rows_json(list)}],\"recent\":{\"days\":${RECENT_MS / 86_400_000},\"decisions\":${fresh.len()},\"rows\":[${rows_json(new_list)}]}}"
+        std.sys.Fs.write_atomic("${args[1]}.jsonl", std.bytes.of_str(table).view_of())?
+        std.sys.Fs.write_atomic("${args[1]}.json", std.bytes.of_str(made).view_of())?
+        std.sys.Stdio.write_out(report(all, list))?
+        std.sys.Stdio.write_out("\nThe last ${RECENT_MS / 86_400_000} days alone\n${report(fresh, new_list)}")?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot read the logs or write the result")
+            return 1
+        },
+    }
+    0
+}

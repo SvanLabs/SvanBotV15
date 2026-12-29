@@ -73,7 +73,7 @@ pub fn read(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.
                 row = places.row(j.record, g.t.street)
             }
             let i = g.t.actor
-            if i >= g.t.n || h.board.len() + 1 < g.t.street + 2 && g.t.street > 0 || r.at[a.seat.to_u64()].to_u64() != i { break }
+            if i >= g.t.n || a.seat > 15 || h.board.len() + 1 < g.t.street + 2 && g.t.street > 0 || r.at[a.seat.to_u64()].to_u64() != i { break }
             let to = g.t.street_in[i] + a.added.to_i32()
             let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
             if !a.forced && !svan.sim.train.ours(h.players[i].name) {
@@ -94,7 +94,10 @@ pub fn read(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.
             // The board as far as this player saw it.
             let dead: u64 = 0
             let last = p.moves[p.moves.len() - 1].street
-            if last > 0 { dead = svan.poker.set_of(h.board.view_of()[0..last + 2]) }
+            if last > 0 {
+                if h.board.len() < last + 2 { continue }
+                dead = svan.poker.set_of(h.board.view_of()[0..last + 2])
+            }
             p.lines.push(Line { from, to: p.moves.len(), dead, hand, who: j.record * 8 + i })
         }
     }

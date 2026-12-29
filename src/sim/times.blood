@@ -24,7 +24,7 @@ pub fn read(text: str) -> Times {
     for line in text.lines() {
         // Turns played without thinking have no time.
         if line.trim().is_empty() || line.contains("\"safe\":") { continue }
-        if decision(line.clone()) is .Some(d) { streets[d.0].push(d.1) } else { bad += 1 }
+        if decision(line) is .Some(d) { streets[d.0].push(d.1) } else { bad += 1 }
     }
     Times { streets, bad }
 }
@@ -67,6 +67,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             return 1
         },
     }
-    try { std.sys.Stdio.write_out(report(read(text)))? } catch { _ => return 1 }
+    try { std.sys.Stdio.write_out(report(read(text)))? } catch { std.sys.IoError { .. } => return 1 }
     0
 }

@@ -3,7 +3,7 @@
 namespace svan.web
 
 /// Sent with every answer: the browser runs and loads only what this server sends.
-const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 const COOKIE: str = "svan15"
 /// The browser keeps the cookie for a year, longer than it is good for, so the page can say that
 /// a sign-in has ended instead of quietly showing less.
@@ -19,19 +19,24 @@ pub struct Assets {
     pub pictures: Vec<Picture> = [],
 }
 
-/// A font or picture: never changes while the site runs, so browsers may keep it.
+/// A font, a picture, or one more style sheet or script. Fonts and pictures don't change, so browsers may keep them; the
+/// others go with the page and are asked for each time.
 pub struct Picture {
     pub path: str,
     pub kind: str,
     pub bytes: Vec<u8>,
 }
 
-const PICTURES: [str; 6] = ["barlow-condensed-700.woff2", "familjen-grotesk.woff2", "icon-192.png", "wood.webp", "leather.webp", "cloth.webp"]
+const PICTURES: [str; 13] = ["saira.woff2", "familjen-grotesk.woff2", "martian-mono.woff2", "icon-192.png", "tokens.css", "look.js", "light.js", "core.js", "views.js", "space.js", "sound.js", "palette.js", "app.webmanifest"]
 /// Route numbers from here on are places in `Assets.pictures`.
 const FIRST_PICTURE: u32 = 100
 
 priv fn kind_of(name: str) -> str {
-    if name.ends_with(".woff2") { "font/woff2" } else if name.ends_with(".webp") { "image/webp" } else { "image/png" }
+    if name.ends_with(".woff2") { "font/woff2" }
+    else if name.ends_with(".js") { "text/javascript; charset=utf-8" }
+    else if name.ends_with(".css") { "text/css; charset=utf-8" }
+    else if name.ends_with(".webmanifest") { "application/manifest+json" }
+    else { "image/png" }
 }
 
 pub fn Assets.load(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -53,14 +58,21 @@ priv fn answer(status: u16, kind: str, body: str) -> http.Response {
         .with_header("Content-Security-Policy", POLICY)
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cross-Origin-Opener-Policy", "same-origin")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         .with_header("Cache-Control", "no-store")
 }
 
 priv fn picture(p: Picture) -> http.Response {
+    let cache = if p.kind.starts_with("text/") { "no-store" }
+        else if p.kind == "font/woff2" { "public, max-age=604800, immutable" }
+        else { "public, max-age=86400" }
     http.Response.bytes(200, p.bytes.clone())
         .with_content_type(p.kind)
         .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Cache-Control", "public, max-age=86400")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("Cache-Control", cache)
 }
 
 priv fn cookie_of(req: http.Request) -> str { http.Cookie.get(req.header("cookie") ?? "", COOKIE) ?? "" }
@@ -225,7 +237,14 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.
             10 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/stats.json") ?? "{\"at\":0,\"unknown\":0,\"bad\":0,\"undated\":0,\"rows\":[]}"),
             11 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/health.json") ?? "null"),
             13 => answer(200, "application/json", std.sys.Fs.read_text("$data/web/trend.json") ?? "{\"points\":[]}"),
-            14 => answer(200, "application/json", "{\"doors\":${std.json.encode(doors(data))},\"since\":${signed_out_at(data)},\"incidents\":${std.json.encode(Incidents.open(data).list)}}"),
+            14 => {
+                let inc = Incidents.open(data)
+                let seen_at = std.num.parse_i64((std.sys.Fs.read_text("$data/web/incidents-seen") ?? "").trim()) ?? 0
+                if seen_at > 0 {
+                    for x in mut inc.list { if x.from <= seen_at { x.seen = true } }
+                }
+                answer(200, "application/json", "{\"doors\":${std.json.encode(doors(data))},\"since\":${signed_out_at(data)},\"incidents\":${std.json.encode(inc.list)}}")
+            },
             17 => answer(200, "application/json", whole_json(std.sys.Fs.read_text(lab) ?? "")),
             15 => out_everywhere(req, until > 0, data, now),
             16 => seen(until > 0, data, now),
