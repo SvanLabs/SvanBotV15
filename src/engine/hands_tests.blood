@@ -9,3 +9,33 @@ test "a real hand replays to the pot the venue reported" {
     for a in h.acts { assert r.act(a) }
     assert r.t.pot == 3038 && r.t.street == 3 && r.t.actor == r.t.n
 }
+
+test "Replay.start and Replay.act reject invalid blinds, stacks, seats, and huge adds" {
+    let p = [
+        svan.api.Player { seat: 0, name: "a", stack: 1000, post: 10 },
+        svan.api.Player { seat: 1, name: "b", stack: 1000, post: 20 },
+    ]
+    assert Replay.start(p, 0, 0).is_none()
+    assert Replay.start(p, 0, 300_000_000).is_none()
+    let dup = [
+        svan.api.Player { seat: 0, name: "a", stack: 1000, post: 10 },
+        svan.api.Player { seat: 0, name: "b", stack: 1000, post: 20 },
+    ]
+    assert Replay.start(dup, 0, 20).is_none()
+    let over = [
+        svan.api.Player { seat: 0, name: "a", stack: 400_000_000, post: 0 },
+        svan.api.Player { seat: 1, name: "b", stack: 400_000_000, post: 0 },
+    ]
+    assert Replay.start(over, 0, 20).is_none()
+    let .Some(r) = Replay.start(p, 0, 20) else { fail std.NotFound {} }
+    assert !r.act(svan.api.Act { seat: 0, street: 0, kind: .Call, added: -1, forced: false })
+    assert !r.act(svan.api.Act { seat: 0, street: 0, kind: .Raise, added: 600_000_000, forced: false })
+}
+
+test "read_hand rejects non-digit showdown keys and out-of-range stacks" {
+    let bad_sd = r#"{"a":[],"b":"","bb":20,"cuts":[],"deal":{"btn":0,"seats":[[0,"a",1000,10],[1,"b",1000,20]]},"pot":30,"sd":{"x":"KhAc"},"won":[1]}"#
+    let h = read_hand(bad_sd)?
+    assert h.shown.is_empty()
+    let bad_stack = r#"{"a":[],"b":"","bb":20,"cuts":[],"deal":{"btn":0,"seats":[[0,"a",600000000,10],[1,"b",1000,20]]},"pot":30,"sd":{},"won":[1]}"#
+    assert (try read_hand(bad_stack)) is .Err(_)
+}

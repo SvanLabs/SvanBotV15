@@ -100,6 +100,8 @@ priv fn venue(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.
     // Which legal answer is the engine's business.
     if !(action.contains(r#""action":"fold""#) || action.contains(r#""action":"call""#)) || !action.contains(r#""turn_token":"k1""#) { return "bad action: $action" }
     p.say(r#"{"type":"hand_result","hand_id":"h1","winners":[{"seat":0,"amount":80}],"final_stacks":{"0":2020,"1":1980}}"#)?
+    // One opponent with a small stack is a poor table.
+    if !p.read()?.contains("leave_table") { return "stayed at a poor table" }
     p.say(r#"{"type":"error","code":"insufficient_funds","message":"low"}"#)?
     let asked = balance_request(listener)?
     if !asked.contains("GET /api/season/me") || !asked.contains("Bearer test-key") { return "bad balance request: $asked" }
@@ -250,7 +252,7 @@ priv fn probe_venue(listener: std.os.Fd, size: u64) -> str needs { std.sys.Net }
     ""
 }
 
-priv fn probe_client(base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } fails { http.WsConnError } {
+priv fn probe_client(base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError } {
     let ws = http.WsConn.connect("ws://$base/ws", [("Authorization", "Bearer x")], .None, dial_config(true))?
     defer http.WsConn.abort(move ws)
     try {

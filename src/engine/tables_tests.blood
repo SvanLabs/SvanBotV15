@@ -1,0 +1,30 @@
+namespace svan.engine
+
+fn sat(name: str, stack: i64) -> svan.api.Player { svan.api.Player { seat: 0, name: name.clone(), stack } }
+
+test "a table is worth what the fit says" {
+    let e = Engine.new()
+    let five: Vec<svan.api.Player> = []
+    for n in ["a", "b", "c", "d", "e"] { five.push(sat(n, 5000)) }
+    // Worked out by the program that made the fit.
+    assert std.f32.abs(e.table_worth(five, 5000) - 192.2) < 0.2
+    assert std.f32.abs(e.table_worth([sat("a", 500), sat("b", 8000)], 3000) - 60.76) < 0.2
+    assert e.table_worth([], 5000) == 0.0
+    // More than we can win does not count, and nothing is too small to be read.
+    assert e.table_worth(five, 1000) < e.table_worth(five, 5000)
+    assert std.f32.abs(e.table_worth([sat("a", 0)], 0)) < 1000.0
+}
+
+test "habits we have seen count, more so the longer we have watched" {
+    let e = Engine.new()
+    let s = Stats.new()
+    // Goes to showdown every time.
+    for _ in 0..10u64 { s.count(SHOWDOWN, 1.0) }
+    s.hands = 10.0
+    e.book.put("new", s)
+    s.hands = 200.0
+    e.book.put("known", s)
+    let of: Vec<f32> = []
+    for name in ["known", "new", "stranger"] { of.push(e.table_worth([sat(name, 5000), sat("x", 5000), sat("y", 5000)], 5000)) }
+    assert of[0] > of[1] && of[1] > of[2]
+}

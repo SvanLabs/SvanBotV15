@@ -42,6 +42,26 @@ one weight a line, so its size says nothing about memory: a net takes 53 KB ther
 | `own.net` | Simulator, 36,000 tables, against the one before | +9.9 chips a table (0.3 to 19.5) |
 | | Again on 72,000 fresh tables | +4.5 (-2.1 to 11.0), not confirmed. It stays |
 
+## Against plain counting
+
+`svan.sim.plain`, 28 December 2026: baselines that learned from the same 62,339 hands (594,706 actions) as the six nets, all examined
+on 7,863 hands of season 20 played after the last of those. Nats a hand, all opponents' actions together; a smaller loss is better.
+The baselines' settings were chosen on 5,030 other hands.
+
+| What foresees | Loss a hand | The nets by habits lead by | Knowing the person they lead by |
+|---|---|---|---|
+| The six nets, knowing the person | 7.32 | | |
+| The six nets, by habits alone | 7.59 | | |
+| A straight line on the net's inputs, corrected by each person's own counts | 8.24 | 0.65 ± 0.04 | 0.91 ± 0.03 |
+| The same without own counts | 8.70 | 1.11 ± 0.04 | 1.37 ± 0.04 |
+| A table by street, raises, price and two habits, corrected by own counts | 8.84 | 1.26 ± 0.05 | 1.52 ± 0.04 |
+| The same without own counts | 9.74 | 2.15 ± 0.05 | 2.41 ± 0.05 |
+| Always the average of what is allowed | 11.53 | 3.95 ± 0.11 | 4.21 ± 0.11 |
+
+They lead in every kind of spot. Part of it is that the nets go by the cards a player may hold, given what they did earlier in the
+hand; the baselines only see the spot. The intervals take hands as independent, though a table's hands hang together a little.
+This is about foreseeing, not about chips: better forecasts did not always win more.
+
 ## Tried and not used
 
 | What | Result |

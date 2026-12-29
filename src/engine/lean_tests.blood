@@ -4,3 +4,17 @@ test "Lean.new starts with zero evidence" {
     let l = Lean.new()
     assert l.evidence() == 0.0
 }
+
+test "Lean.load rejects non-finite, huge, and negative variance values" {
+    let base = Lean.new().save().split(" ")
+    assert Lean.load(base.view_of()).is_some()
+    let nan_words = base.clone()
+    nan_words[1] = "NaN"
+    assert Lean.load(nan_words.view_of()).is_none()
+    let huge_words = base.clone()
+    huge_words[1] = "200000"
+    assert Lean.load(huge_words.view_of()).is_none()
+    let neg_words = base.clone()
+    neg_words[3] = "-10"
+    assert Lean.load(neg_words.view_of()).is_none()
+}

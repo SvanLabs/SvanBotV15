@@ -77,3 +77,18 @@ test "a restarted bot whose answer was already taken does not go on answering" {
         assert c_feed(mut again, C_BLIND_TURN).is_empty()
     }
 }
+
+test "a file that does not fit on the disk leaves no piece behind, and the old one stays" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let book = "${dir.path()}/players-me.book"
+        replace_private(book, "old", true)?
+        // Every byte written to this device fails as on a full disk.
+        std.sys.Fs.symlink("/dev/full", "$book.tmp")?
+        let full = false
+        try { replace_private(book, "new", true)? } catch { std.sys.IoError { .. } => { full = true } }
+        assert full && std.sys.Fs.read_text(book)? == "old" && std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}

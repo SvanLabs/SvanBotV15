@@ -98,7 +98,8 @@ fn Memory.slot(mut m: Memory, name: str) -> u64 {
 fn Memory.settle(mut m: Memory, name: str) -> u64 {
     let i = m.slot(name)
     let t = m.all[i]
-    t.scale(fade_of(m.clock - t.at))
+    let gap = if m.clock > t.at { m.clock - t.at } else { 0 }
+    t.scale(fade_of(gap))
     t.at = m.clock
     m.all[i] = t
     i
@@ -158,7 +159,8 @@ pub fn Memory.read(m: Memory, name: str) -> Reading {
     let found: Option<u64> = m.index.lookup(name)
     if found is .Some(i) {
         t = m.all[i]
-        t.scale(fade_of(m.clock - t.at))
+        let gap = if m.clock > t.at { m.clock - t.at } else { 0 }
+        t.scale(fade_of(gap))
     }
     // Evidence for each field group, in log2 units.
     let logp: [f32; 4] = [0.0f32; 4]
@@ -232,6 +234,7 @@ fn bern_log(hit: f32, had: f32, p: f32) -> f32 {
 pub fn Memory.save(m: Memory) -> str {
     let out: str = "svan book 2 ${m.clock}\n"
     m.index.for_each { name, i =>
+        if name.contains("\t") || name.contains("\n") || name.contains("\r") { return }
         let t = m.all[i]
         out.push(name)
         out.push("\t${t.at}\t")
@@ -256,7 +259,7 @@ pub fn Memory.load(text: str) -> Memory {
         if parts.len() != 3 { continue }
         let nums = parts[2].split(" ")
         if nums.len() < SAVED_NUMBERS { continue }
-        let t = Tally.new(std.num.parse_u64(parts[1]) ?? 0)
+        let t = Tally.new(std.num.min(std.num.parse_u64(parts[1]) ?? 0, m.clock))
         let p: u64 = 0
         for k in 0..12 {
             t.face_had[k] = num_at(nums, p)
@@ -282,5 +285,6 @@ pub fn Memory.load(text: str) -> Memory {
 }
 
 fn num_at(nums: Vec<str>, i: u64) -> f32 {
-    (std.num.parse_f64(nums[i]) ?? 0.0).to_f32()
+    let v = (std.num.parse_f64(nums[i]) ?? 0.0).to_f32()
+    if std.f32.is_finite(v) && v >= 0.0 { v } else { 0.0 }
 }

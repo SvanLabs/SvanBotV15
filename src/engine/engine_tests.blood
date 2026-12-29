@@ -31,6 +31,16 @@ test "a hand that can't have happened gets a safe answer" {
     assert e.options().len() == 0
 }
 
+test "a turn that arrives before the last player's action is still thought about" {
+    let e = Engine.new()
+    // We are asked, and have not heard that the small blind completed.
+    let _ = e.decide(spot_of("AsAh", "", [], 0, 40, 2000))
+    assert e.options().len() > 0
+    // A price the venue can't ask after a mere call: a raise is missing, and its size is unknown.
+    assert e.decide(spot_of("AsAh", "", [], 100, 200, 2000)) == svan.api.Move.Fold
+    assert e.options().len() == 0
+}
+
 test "the answer stays inside what the venue offers" {
     let e = Engine.new()
     let limp = svan.api.Act { seat: 1, street: 0, kind: .Call, added: 10 }
@@ -144,6 +154,16 @@ test "a board of one or two cards gets a safe answer" {
     assert e.decide(spot_of("AsAh", "2c3d", [], 100, 200, 2000)) == svan.api.Move.Fold
 }
 
+test "invalid boards (too long, duplicate, overlapping hole, out-of-range card) are rejected" {
+    let e = Engine.new()
+    assert e.follow(spot_of("AsAh", "2c3d4h5s6c7d", [], 0, 200, 2000)).is_none()
+    assert e.follow(spot_of("AsAh", "2c2c4h", [], 0, 200, 2000)).is_none()
+    assert e.follow(spot_of("AsAh", "As3d4h", [], 0, 200, 2000)).is_none()
+    let bad = spot_of("AsAh", "", [], 0, 200, 2000)
+    bad.board = [0u8, 1u8, 52u8]
+    assert e.follow(bad).is_none()
+}
+
 test "a name with a tab or a line break is left out, and no other player is made up from it" {
     let e = Engine.new()
     for name in ["ok", "a\nb", "c\td", "e\rf"] {
@@ -173,6 +193,10 @@ test "an opponent who can hold no cards at all gets us a safe answer, not a gues
     for h in 0..COMBOS { k.weight[row + h] = 0.0 }
     let t = e.brain.think(k, c, ROUND, 1)
     assert t.samples == 0 && t.best == 0
+    // NaN weights also abort safely instead of hanging or picking garbage.
+    k.weight[row] = 0.0 / 0.0
+    let t2 = e.brain.think(k, c, ROUND, 1)
+    assert t2.samples == 0 && t2.best == 0
 }
 
 test "no cards are ruled out by what a player does, however odd it is for them" {
@@ -194,4 +218,14 @@ test "the bots learn what sets a person apart, and keep it" {
     let h = svan.engine.read_hand(LINE)?
     for _ in 0..3 { e.learn(h) }
     assert e.known() == (3, 6) && e.save().contains("\tlean")
+}
+
+test "no raise is weighed that nobody could answer" {
+    let cases: Vec<(i32, bool)> = [(1500, true), (900, false)]
+    for (third, raises) in cases {
+        let t = svan.poker.Table.deal([1000, 90000, third], [0, 10, 20], 0, 20)
+        t.raise_to(1000)
+        let thought = Thought.open(t, 0, 0)
+        assert (thought.count > 2) == raises && thought.facing
+    }
 }

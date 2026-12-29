@@ -108,7 +108,7 @@ priv fn lost_chips(a: svan.api.Act) -> bool {
 }
 
 priv fn with_chips(r: svan.engine.Replay, a: svan.api.Act) -> svan.api.Act {
-    let out = a.clone()
+    let out = a
     if !lost_chips(a) || a.seat > 15 { return out }
     let i = r.at[a.seat.to_u64()].to_u64()
     if i < 6 { out.added = r.t.stack[i].to_i64() }
@@ -210,6 +210,7 @@ pub fn thoughts(text: str) -> Map<str, u64> {
         let .Some(think) = v.get_view("think") else { continue }
         if think.get_view("move") is .None { continue }
         let key = id.as_str() ?? ""
+        if key.is_empty() { continue }
         out.insert(key.clone(), (out.lookup(key) ?? 0) + 1)
     }
     out
@@ -319,6 +320,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     let names: Vec<str> = []
     for i in 2..args.len() { names.push(std.text.lower(args[i])) }
-    try { std.sys.Stdio.write_out("${report(read(texts[0], names), thoughts(texts[1]))}${excuses(texts[1])}")? } catch { _ => return 1 }
+    try { std.sys.Stdio.write_out("${report(read(texts[0], names), thoughts(texts[1]))}${excuses(texts[1])}")? } catch { std.sys.IoError { .. } => return 1 }
     0
 }

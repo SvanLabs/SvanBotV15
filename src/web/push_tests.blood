@@ -4,3 +4,33 @@ test "told due after slow ms" {
     let t = Told {}
     assert t.due(1000)
 }
+
+test "Told.look truncates cached bots when file list shrinks" {
+    let t = Told {}
+    let one = std.json.encode(Bot { bot: "A", at: 1000, state: "playing" })
+    let two = std.json.encode(Bot { bot: "B", at: 1000, state: "playing" })
+    let _ = t.look([one.clone(), two], 1000, .None)
+    assert t.bots[0].len() == 2 && t.bots[1].len() == 2
+    let _ = t.look([one], 1100, .None)
+    assert t.bots[0].len() == 1 && t.bots[1].len() == 1
+}
+
+test "active_owner_topics drops expired expiry-day buckets and keeps current ones" {
+    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}) } {
+        let now = wall_ms()
+        let day = now / OWNER_BUCKET_MS
+        let expired = owner_topic("/nowhere", day - 1)
+        let active = owner_topic("/nowhere", day + 30)
+        assert expired != active
+        assert active_owner_topics("/nowhere", now).is_empty()
+        // An owner signing in today lands in an unexpired bucket found by active_owner_topics.
+        let cookie = http.Cookie.sign(std.bytes.of_str(KEY), "owner ${now + SIGNED_MS}")
+        provide { Site("/nowhere", KEY, assets(), Updates {}, "/nowhere/lab.json"), Live(KEY, "/nowhere") } {
+            let r = http.call_exchange(http.TestReq.get("/api/stream").header("Cookie", "$COOKIE=$cookie"))
+            assert r.status == 200
+            let topics = active_owner_topics("/nowhere", now)
+            assert topics.len() == 1 && topics[0] == active
+            assert active_owner_topics("/nowhere", now + 31 * OWNER_BUCKET_MS).is_empty()
+        }
+    }
+}

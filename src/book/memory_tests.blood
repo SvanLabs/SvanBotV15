@@ -121,3 +121,27 @@ test "any book survives save and load" (seed: u64) {
         assert Memory.load(back.save()).save() == back.save()
     }
 }
+
+test "save skips tab/newline names, load clamps future at and rejects NaN or negative counts" {
+    let m = Memory.new()
+    m.face("ok", 0, 0, 0)
+    m.face("bad\tname", 0, 0, 0)
+    m.face("bad\nname", 0, 0, 0)
+    let saved = m.save()
+    let back = Memory.load(saved)
+    assert back.len() == 1
+    assert back.read("bad\tname").effective == 0.0
+    // Future `at` and bad numbers in serialized book.
+    let nums = ""
+    for k in 0..SAVED_NUMBERS {
+        if k == 0 { nums.push("NaN ") }
+        else if k == 1 { nums.push("-5 ") }
+        else { nums.push("1 ") }
+    }
+    let tricky = Memory.load("svan book 2 10\neve\t9999\t$nums\n")
+    assert tricky.len() == 1
+    let r = tricky.read("eve")
+    assert std.f32.is_finite(r.effective) && r.effective >= 0.0
+    tricky.face("eve", 0, 0, 0)
+    assert std.f32.is_finite(tricky.read("eve").effective)
+}

@@ -18,9 +18,11 @@ fi
 if ! blood --version 2>/dev/null | grep -qF "$blood_version"; then
     echo "== Blood $blood_version"
     tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
     git clone --quiet --depth 1 https://github.com/anomalyco/blood "$tmp/blood"
     sh "$tmp/blood/tools/install/install.sh" --version "$blood_version"
     rm -rf "$tmp"
+    trap - EXIT
 fi
 echo "== packages"
 blood pkg fetch

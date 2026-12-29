@@ -10,6 +10,8 @@ is written and no engine code is touched.
 
 Usage: python3 tools/decision_ev.py <data-dir> [bot ...]
 
+Native Blood equivalent: `blood run --release svan.sim.ev.main -- <data-dir> [bot ...]`.
+
 Limits (stated in the output too):
 - The venue takes no rake (2,355 hands checked), so gross and rake-adjusted are the same.
 - Option values are the engine's own estimates, not outcomes.
@@ -59,7 +61,9 @@ def position(btn, seats, bot):
     rel = (order.index(hero[0]) - order.index(btn)) % n
     if n == 2:
         return ("BTN", "BB")[rel]
-    return ("BTN", "SB", "BB")[rel] if rel < 3 else ("CO", "HJ", "UTG")[n - 1 - rel]
+    late = ("CO", "HJ", "UTG")
+    idx = n - 1 - rel
+    return ("BTN", "SB", "BB")[rel] if rel < 3 else (late[idx] if 0 <= idx < len(late) else f"UTG+{idx}")
 
 
 def hand_class(hole):

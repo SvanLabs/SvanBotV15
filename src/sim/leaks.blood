@@ -69,7 +69,9 @@ pub fn holes(text: str) -> Map<str, str> {
         let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
         let .Some(id) = v.get_view("hand") else { continue }
         let .Some(cards) = v.get_view("hole") else { continue }
-        out.insert(id.as_str() ?? "", cards.as_str() ?? "")
+        let key = id.as_str() ?? ""
+        if key.is_empty() { continue }
+        out.insert(key, cards.as_str() ?? "")
     }
     out
 }
@@ -86,6 +88,7 @@ fn load(data: [u8], who: str, last: u64, old: svan.engine.Book, known: Map<str, 
             from = i + 1
         }
     }
+    if from < data.len() { lines.push((from, data.len())) }
     let out: Vec<Case> = []
     for n in 0..lines.len() {
         let text = data[lines[n].0..lines[n].1]
@@ -103,7 +106,9 @@ fn load(data: [u8], who: str, last: u64, old: svan.engine.Book, known: Map<str, 
                 let own = try std.json.Cursor.new(text).field("h")
                 if own is .Ok(f) { hole = svan.poker.parse_cards(f.as_str_raw() ?? b"") ?? [] }
                 let id = std.json.Cursor.new(text).str_or("id", "") ?? ""
-                if known.lookup(id) is .Some(cards) { hole = svan.poker.parse_cards(cards) ?? [] }
+                if !id.is_empty() {
+                    if known.lookup(id) is .Some(cards) { hole = svan.poker.parse_cards(cards) ?? [] }
+                }
                 if seat != 255 && hole.len() == 2 { out.push(Case { record: h.clone(), hole: move hole, looks, seat, line: n }) }
             }
             book.learn(h)
@@ -132,6 +137,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.eprintln("usage: svan.sim.leaks.main -- <hands> <name> <models> <last> [<decisions>]")
+        return
+    }
     let known = if args.len() > 4 { holes(std.sys.Fs.read_text(args[4])?) } else { Map.new<str, str>() }
     let book = svan.engine.Book.load(std.sys.Fs.read_text("${args[2]}/players.book")?)
     let cases = load(std.sys.Fs.read(args[0])?, args[1], std.num.parse_u64(args[3]) ?? 1000, book, known)

@@ -33,11 +33,11 @@ pub struct Case {
 }
 
 /// What the log says about one turn: the option chosen, its worth, our chance.
-struct Said {
-    move_: str
-    chips: f64
-    win: f64
-    lead: f64
+pub struct Said {
+    pub move_: str
+    pub chips: f64
+    pub win: f64
+    pub lead: f64
 }
 
 priv fn said(think: std.json.Value) -> Option<Said> {
@@ -63,7 +63,7 @@ priv fn said(think: std.json.Value) -> Option<Said> {
 }
 
 /// The thoughts of every hand, in order.
-priv fn thoughts(text: str) -> Map<str, Vec<Said>> {
+pub fn thoughts(text: str) -> Map<str, Vec<Said>> {
     let out = Map.new<str, Vec<Said>>()
     for line in text.lines() {
         let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }

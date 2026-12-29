@@ -14,7 +14,7 @@ test "a point every ten minutes, with what happened since, and it survives a res
         let was = Machine { started: 7, ticks: 1000, idle: 800, own: 100 }
         let m = Machine { started: 7, used: 2_500_000_000, free: 9_000_000, ticks: 2000, idle: 1300, own: 350 }
         assert t.add(h, m, was, NOW)
-        assert t.points[0] == Point { at: NOW, turns: 4, safe: 1, usual: 40, slow: 700, slowest: 700, hands: 1, used: 2500, free: 9, logs: 5, busy: 50, bots: 25 }
+        assert t.points[0] == Point { at: NOW, turns: 4, safe: 1, usual: 40, slow: 700, slowest: 700, hands: 1, used: 2500, free: 9, logs: 5, busy: 50, bots: 25, since: 7 }
         // Too early for the next one, but not with a clock that was set back.
         assert !t.add(h, m, m, NOW + STEP_MS - 1) && t.add(h, m, m, NOW - 1)
         // A restart of the bots or of the computer: the counters say nothing then.
@@ -33,4 +33,42 @@ test "a point every ten minutes, with what happened since, and it survives a res
 test "processor time is read from the first line, idle and waiting apart" {
     assert spent("cpu  10 5 20 100 7 1 2 0 50 60\ncpu0 1 1 1 1\n") == (145, 107)
     assert spent("") == (0, 0) && stat_field("77 (a b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13", 14) == 11
+}
+
+/// Points of one run of the bots, `n` of them, made by `each`.
+priv fn season(n: u64, each: fn(u64) -> Point) -> Trend {
+    let t = Trend {}
+    for i in 0..n { t.points.push(each(i)) }
+    t
+}
+
+priv fn kinds(t: Trend) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in t.wrong() { out.push(w.0.clone()) }
+    out
+}
+
+test "thinking at half the speed, or answers twice as long, are named" {
+    let even: fn(u64) -> Point = |_i| Point { turns: 50, usual: 180, speed: 36_000, used: 3000, since: 1 }
+    assert kinds(season(30, even)).is_empty()
+    let lazy = season(30, |i| Point { turns: 50, usual: 190, speed: if i < 24 { 36_000 } else { 17_000 }, used: 3000, since: 1 })
+    assert lazy.wrong()[0] == ("slower", "Thinking is slower than it was: 17000 deals looked at in a second, usually 36000")
+    let waits = season(30, |i| Point { turns: 50, usual: if i < 24 { 180 } else { 400 }, speed: 36_000, used: 3000, since: 1 })
+    assert waits.wrong()[0] == ("slower", "Answers take longer than they did: usually 400 ms in the last hour, before that 180 ms")
+    // One bad point, a busy hour that is less than twice, too little to hold against, and points with no turns say nothing.
+    assert kinds(season(30, |i| Point { turns: 50, usual: if i == 29 { 900 } else { 180 }, speed: 36_000 })).is_empty()
+    assert kinds(season(30, |i| Point { turns: 50, usual: if i < 24 { 180 } else { 330 }, speed: if i < 24 { 36_000 } else { 20_000 } })).is_empty()
+    assert kinds(season(17, |i| Point { turns: 50, usual: 180, speed: if i < 11 { 36_000 } else { 9_000 } })).is_empty()
+    assert kinds(season(30, |i| Point { turns: if i < 24 { 50 } else { 3 }, usual: 180, speed: if i < 24 { 36_000 } else { 9_000 } })).is_empty()
+}
+
+test "memory that keeps growing is named, what a run rightly adds is not" {
+    // The live bots: 3266 to 3322 MB in two hours, after the first hour of reading.
+    assert kinds(season(40, |i| Point { used: 3200 + i.to_i64() * 4, since: 1 })).is_empty()
+    let leak = season(40, |i| Point { used: 3200 + i.to_i64() * 20, since: 1 })
+    assert leak.wrong()[0] == ("leak", "The bots' memory keeps growing: from 3360 MB to 3920 MB since they started")
+    // The warm-up, a run that is too short, and a restart say nothing.
+    assert kinds(season(30, |i| Point { used: if i < 6 { 500 } else { 3300 }, since: 1 })).is_empty()
+    assert kinds(season(23, |i| Point { used: 3000 + i.to_i64() * 100, since: 1 })).is_empty()
+    assert kinds(season(40, |i| Point { used: if i < 20 { 2000 } else { 3300 }, since: if i < 20 { 1 } else { 2 } })).is_empty()
 }

@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -35,6 +39,9 @@ jobs:
 
       - name: Check
         run: blood check
+
+      - name: Lint
+        run: blood lint
 
       - name: Test
         run: blood test --release --guard

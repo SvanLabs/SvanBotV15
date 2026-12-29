@@ -22,3 +22,22 @@ test "size_to kind 7 is max_to" {
     let t = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
     assert size_to(t, 7) == t.max_to()
 }
+
+test "Game.act rejects negative and overflowing added amounts" {
+    let t = svan.poker.Table.deal([1000i32, 1000i32], [10i32, 20i32], 0, 20)
+    let g = Game.new(t)
+    let at: [u8; 16] = [0u8; 16]
+    at[1] = 1
+    assert !g.act(at, svan.api.Act { seat: 0, street: 0, kind: .Call, added: -5, forced: false })
+    assert !g.act(at, svan.api.Act { seat: 0, street: 0, kind: .Raise, added: 600_000_000, forced: false })
+}
+
+test "observe clamps bet size share safely" {
+    let t = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
+    let g = Game.new(t)
+    g.t.street = 1
+    g.t.pot = 0
+    let s = Stats.new()
+    observe(g, mut s, .Raise, 0)
+    assert std.f32.is_finite(s.hit[BET_SIZE]) && s.hit[BET_SIZE] >= 0.0 && s.hit[BET_SIZE] <= 1.0
+}

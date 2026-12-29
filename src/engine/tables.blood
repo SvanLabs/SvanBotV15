@@ -1,0 +1,43 @@
+/// What a table is worth to us, in chips a hand, from who sits there and how deep the stacks are.
+///
+/// The numbers were fitted (ridge) to 3,000 line-ups of season 19, each played 200 times in the
+/// simulator. On 14,081 later line-ups the tables it calls poorest brought 72 chips a hand and
+/// the best 197. Leaving the poor ones earned 7.6% more chips an hour there (docs/plan/gaps.md).
+namespace svan.engine
+
+/// Habits of the people our bots met, as `Stats.look` gives them. Someone we don't know counts as these.
+const MET: [f32; 18] = [
+    -0.128, 0.049, -0.048, 0.002, -0.017, 0.04, 0.03, 0.01, -0.025,
+    -0.034, -0.079, -0.02, 0.01, -0.093, -0.038, -0.183, -0.06, 0.058,
+]
+/// Hands after which what we saw of a player counts as much as what is usual.
+const HALF_KNOWN: f32 = 20.0
+
+/// Chips a hand by the number of others, two or fewer first.
+const BY_COUNT: [f32; 4] = [87.88, 124.97, 128.83, 128.54]
+/// For each of the others, over five: the stack's doublings from 2,000, the stack in 5,000s, and
+/// a stack under 600.
+const DEEP: f32 = 72.49
+const LONG: f32 = -32.17
+const TINY: f32 = -10.49
+/// And what each habit adds.
+const HABIT: [f32; 18] = [
+    -17.75, 19.38, 4.9, -41.39, -28.11, -72.41, -27.74, -42.94, 3.14,
+    38.04, -37.27, -9.42, 47.75, -76.98, 19.03, -2.97, 16.6, 110.27,
+]
+
+/// What the table of `others` brings us a hand when we have `ours` chips.
+pub fn Engine.table_worth(e: Engine, others: [svan.api.Player], ours: i64) -> f32 {
+    if others.len == 0 { return 0.0 }
+    let sum: f32 = 0.0
+    for p in others {
+        let stack = std.num.max(std.num.min(p.stack, ours), 20).to_f32()
+        sum += DEEP * std.f32.log2(stack / 2000.0) + LONG * stack / 5000.0
+        if stack < 600.0 { sum += TINY }
+        let s = e.book.get(p.name)
+        let look = s.look()
+        let sure = s.hands / (s.hands + HALF_KNOWN)
+        for h in 0..HABITS { sum += HABIT[h] * (look[h] - MET[h]) * sure }
+    }
+    BY_COUNT[std.num.clamp(others.len, 2, 5) - 2] + sum / 5.0
+}

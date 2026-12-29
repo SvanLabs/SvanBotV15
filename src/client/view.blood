@@ -105,7 +105,8 @@ fn Session.explain(mut s: Session, e: svan.engine.Engine, move_: svan.api.Move) 
     let thought = !rows.is_empty()
     s.think = ""
     if thought {
-        let win = e.win() ?? 0.0
+        let raw_win = e.win() ?? 0.0
+        let win: f32 = if std.f32.is_finite(raw_win) { raw_win } else { 0.0 }
         s.think = "{\"move\":${name_json(chosen)},\"win\":${win},\"samples\":${e.samples()},\"options\":${array(rows)}${minds_json(e.minds())}}"
     }
     (s.answer(move_), thought)

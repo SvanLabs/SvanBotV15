@@ -9,6 +9,8 @@ writes to the logs, the bot or the venue, and has no control.
 Usage:
   python3 tools/ops_panel.py <data-dir> [--window-min N] [--now-ms MS]
 
+Native Blood equivalent: `blood run --release svan.sim.ops.main -- <data-dir> [--window-min N] [--now-ms MS]`.
+
 --now-ms defaults to the newest "at" in the logs, so a copy of old logs still gives a window.
 Nothing here says what a good latency is: that number belongs to the owner's budget.
 """

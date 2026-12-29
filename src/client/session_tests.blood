@@ -81,7 +81,7 @@ test "a hand is recorded for the opponent model and the log" {
     let _ = feed(mut s, r#"{"type":"player_action","hand_id":"h1","seat":0,"name":"alice","action":"check","amount":null,"street":"flop","stack":1940}"#)
     let outs = feed(mut s, r#"{"type":"hand_result","hand_id":"h1","winners":[{"seat":2,"amount":140}],"shown_cards":{"0":["Qh","Qs"],"2":["Ah","Kd"]},"final_stacks":{"0":1940,"2":2080,"4":2980}}"#)
     assert outs.len() == 1
-    let .Done(record) = outs[0] else { assert false; return }
+    let .Done(record, _, _) = outs[0] else { assert false; return }
     assert record.acts.len() == 5
     assert record.winners == [2u8]
     assert record.shown.len() == 2
@@ -220,6 +220,7 @@ test "of two of our bots at one table, the later name leaves between hands" {
     // The earlier name stays, and strangers never matter.
     let s = seated()
     s.called = "alan"
+    s.profile = ""
     s.ours = ["alan", "bob"]
     assert sent(feed(mut s, r#"{"type":"player_joined","seat":5,"name":"bob","stack":2000}"#)).is_empty()
 
@@ -372,11 +373,10 @@ test "a program that starts in the middle of a hand plays it on" {
 test "a turn card without the flop does not stop the program" {
     let s = dealt()
     let _ = feed(mut s, r#"{"type":"community_cards","hand_id":"h1","cards":["9c"],"street":"turn"}"#)
-    if spot_of(feed(mut s, TURN)) is .Some(spot) {
-        let e = svan.engine.Engine.new()
-        let _ = s.consult(mut e, spot)
-        assert spot.board.is_empty()
-    }
+    let .Some(spot) = spot_of(feed(mut s, TURN)) else { assert false; return }
+    let e = svan.engine.Engine.new()
+    let _ = s.consult(mut e, spot)
+    assert spot.board.is_empty()
 }
 
 test "a turn-state message that comes before the hand's start does not drop the start" {
@@ -768,6 +768,31 @@ test "a restarted bot goes on in the running hand as after a lost connection" {
     assert Session.new(5000, "t").running(5) == ""
 }
 
+test "a hand that ended while we restarted is recorded and counted" {
+    // Our call, carol's fold, the board and the end all came while we were away, and the next hand began.
+    let call = r#"{"type":"player_action","hand_id":"h1","table_seq":8,"seat":2,"name":"me","action":"call","amount":50,"stack_before":1990,"stack_after":1940,"pot":140},"#
+    let rest = r#"{"type":"player_action","hand_id":"h1","table_seq":9,"seat":4,"name":"carol","action":"fold","stack_before":2980,"stack_after":2980,"pot":140},{"type":"community_cards","hand_id":"h1","table_seq":10,"cards":["7d","Ts","2c"]},{"type":"hand_result","hand_id":"h1","table_seq":11,"winners":[{"seat":2,"amount":140}],"shown_cards":{"0":["Qh","Qs"],"2":["Ah","Kd"]},"final_stacks":{"0":1940,"2":2080,"4":2980}},{"type":"hand_start","hand_id":"h2","table_seq":12,"dealer_seat":2,"blinds":{"small_blind":10,"big_blind":20}}"#
+    // With our call left out the pot does not add up: that one is not believed.
+    for (missed, whole) in [("$call$rest", true), (rest.clone(), false)] {
+        let s = dealt()
+        let _ = s.seat.seen("t1", 7, 2_000)
+        let clock: u64 = 500_000_000
+        let again = Session.new(5000, "u")
+        again.resume(s.running(1_000_000), 1_030_000, clock)
+        let _ = again.connected(clock + 5_000)
+        let now = BACK.replace("\"h1\"", "\"h2\"").replace("\"replayed_events\":[]", "\"replayed_events\":[$missed]")
+        let done: u64 = 0
+        for o in again.handle(now, clock + 5_100) {
+            if o is .Done(record, hole, net) {
+                done += 1
+                // The cards and the result are those of the hand that ended, not of the next.
+                assert record.acts.len() == 3 && record.board.len() == 3 && hole == "AhKd" && net == .Some(80)
+            }
+        }
+        assert (done == 1) == whole && (again.hands == 1) == whole
+    }
+}
+
 test "a bot restarted between hands follows the hand that began without it" {
     let s = seated()
     let _ = s.seat.seen("t1", 4, 2_000)
@@ -818,4 +843,169 @@ test "a player who left while our line was down is not dealt into the next hand"
     assert spot.players.len() == 2 && spot.players[0].seat == 2 && spot.players[1].seat == 4
     assert spot.players[0].post == 10 && spot.players[1].post == 20 && spot.players[1].stack == 3000
     assert svan.engine.Replay.start(spot.players, spot.button, spot.big_blind).is_some()
+}
+
+test "a hand does not outlive its seat, else a paused bot never rests" {
+    for text in [r#"{"type":"lobby_joined"}"#, r#"{"type":"error","code":"no_active_season"}"#] {
+        let s = dealt()
+        let _ = feed(mut s, text)
+        assert s.table.hand.is_none() && s.seat.state != SeatState.Seated
+    }
+    // Away for longer than the venue keeps our seat.
+    let s = dealt()
+    let _ = s.connected(200_000)
+    assert s.table.hand.is_none() && s.view("me", 5, true).contains(r#""state":"waiting""#)
+}
+
+test "a turn that comes again after a later one is not answered again" {
+    let s = dealt()
+    let _ = feed(mut s, TURN)
+    assert sent(s.answer(.Call)).len() == 1
+    let _ = feed(mut s, TURN.replace("k1", "k2"))
+    assert sent(s.answer(.Call)).len() == 1
+    assert feed(mut s, TURN).is_empty() && sent(s.answer(.Call)).is_empty()
+}
+
+test "a turn does not wait for a resync that the venue refused or that no longer matters" {
+    for news in [r#"{"type":"error","code":"rate_limited"}"#, r#"{"type":"lobby_joined"}"#] {
+        let s = Session.new(5000, "t")
+        let _ = s.connected(500_000_000)
+        let _ = s.handle(r#"{"type":"error","code":"already_seated","table_id":"t1"}"#, 500_000_000)
+        let turn = r#"{"type":"your_turn","table_id":"t1","hand_id":"h9","turn_token":"k9","valid_actions":[{"action":"fold"},{"action":"check"}]}"#
+        let outs = s.handle(turn, 500_000_100)
+        assert outs.is_empty()
+        outs = s.handle(news, 500_000_200)
+        outs.append_move(s.handle(turn, 500_000_300))
+        let answers: u64 = 0
+        for text in sent(outs) { if text.contains(r#""turn_token":"k9""#) { answers += 1 } }
+        assert answers == 1
+    }
+}
+
+test "of two turns that waited together only the later one is thought about" {
+    let s = dealt()
+    s.catching_up = true
+    let _ = feed(mut s, TURN)
+    let _ = feed(mut s, TURN.replace("k1", "k2"))
+    let thoughts: u64 = 0
+    for o in s.wake(s.seat.due) { if o is .Think(_) { thoughts += 1 } }
+    assert thoughts == 1 && sent(s.answer(.Call))[0].contains(r#""turn_token":"k2""#)
+}
+
+test "an event that comes twice or late counts once, also after a lost line" {
+    let raise = r#"{"type":"player_action","table_id":"t1","table_seq":6,"hand_id":"h1","seat":0,"name":"alice","action":"raise","amount":60,"stack_before":2000,"stack_after":1940,"pot":90}"#
+    let call = r#"{"type":"player_action","table_id":"t1","table_seq":8,"hand_id":"h1","seat":4,"name":"carol","action":"call","amount":40,"stack_before":2980,"stack_after":2940,"pot":130}"#
+    let start = r#"{"type":"hand_start","hand_id":"HAND","table_id":"t1","table_seq":SEQ,"seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#
+    let s = seated()
+    // Numbers are left out on the way to us: some events are for others only.
+    for text in [start.replace("HAND", "h0").replace("SEQ", "3"), start.replace("HAND", "h1").replace("SEQ", "5"), raise.clone(), raise.clone(), call.clone(), raise.clone(), start.replace("HAND", "h0").replace("SEQ", "3")] { let _ = feed(mut s, text) }
+    let .Some(h) = s.table.hand else { assert false; return }
+    assert h.id == "h1" && h.acts.len() == 2
+    let _ = s.connected(5_000)
+    let _ = s.handle(r#"{"type":"resync_response","table_id":"t1","to_table_seq":9,"replayed_events":[],"snapshot":{"hand_id":"h1","street":"preflop","seats":[]}}"#, 5_100)
+    let _ = s.handle(call, 5_200)
+    let .Some(h) = s.table.hand else { assert false; return }
+    assert h.acts.len() == 2
+}
+
+test "an old turn that comes again after a resync is not answered again" {
+    let s = dealt()
+    let _ = feed(mut s, TURN)
+    assert sent(s.answer(.Call)).len() == 1
+    let _ = s.connected(30_000)
+    // The venue has taken our answer: somebody else is to act, and no turn waits.
+    let _ = s.handle(BACK.replace(r#""actor_seat":2"#, r#""actor_seat":4"#).replace(r#","turn_token":"k1","valid_actions":[{"action":"fold"},{"action":"call","amount":50}]"#, ""), 30_100)
+    assert s.handle(TURN, 30_200).is_empty()
+}
+
+test "a turn of the hand before that comes late leaves this hand's board alone" {
+    let s = dealt()
+    let _ = feed(mut s, TURN.replace(r#""hand_id":"h1""#, r#""hand_id":"h0""#).replace(r#""turn_token":"k1""#, r#""turn_token":"old","community_cards":["Qs","Ts","7c"]"#))
+    let .Some(h) = s.table.hand else { assert false; return }
+    assert h.board.is_empty()
+}
+
+test "an old turn that comes late does not take the place of the one that waits" {
+    let s = dealt()
+    let _ = feed(mut s, r#"{"type":"community_cards","table_id":"t1","cards":["Qs","Ts","7c"],"street":"flop","hand_id":"h1"}"#)
+    let now_ = TURN.replace(r#""turn_token":"k1""#, r#""turn_token":"k2""#).replace(r#""community_cards":[]"#, r#""community_cards":["Qs","Ts","7c"]"#)
+    let _ = feed(mut s, now_)
+    assert feed(mut s, TURN).is_empty()
+    assert sent(s.answer(.Fold))[0].contains(r#""turn_token":"k2""#)
+}
+
+test "a late picture of a hand two back does not take the running hand's place" {
+    let start = r#"{"type":"hand_start","hand_id":"HAND","table_id":"t1","table_seq":SEQ,"seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#
+    let end = r#"{"type":"hand_result","hand_id":"HAND","table_id":"t1","table_seq":SEQ,"winners":[],"pot":30,"final_stacks":{},"shown_cards":{}}"#
+    let s = seated()
+    for text in [start.replace("HAND", "h0").replace("SEQ", "3"), end.replace("HAND", "h0").replace("SEQ", "4"), start.replace("HAND", "h1").replace("SEQ", "5"),
+        end.replace("HAND", "h1").replace("SEQ", "6"), start.replace("HAND", "h2").replace("SEQ", "7")] { let _ = feed(mut s, text) }
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h0","street":"preflop","dealer_seat":0,"seats":[{"seat":0,"name":"alice","stack":100}]}"#)
+    let .Some(h) = s.table.hand else { assert false; return }
+    assert h.id == "h2"
+}
+
+test "a poor table is left, but not one after the other for ever" {
+    let (s, _) = left_with(3_000, .Some(6_000))
+    assert s.others().len() == 2
+    assert s.weigh(95.0, 2_000).is_empty()
+    let outs = s.weigh(60.0, 2_000)
+    assert sent(outs) == [r#"{"type":"leave_table"}"#]
+    assert s.seat.state == SeatState.Out && s.buy_in == 5_000
+    // Already gone: nothing more to leave.
+    assert s.weigh(60.0, 2_100).is_empty()
+    s.moves = MOST_MOVES
+    let _ = feed(mut s, r#"{"type":"table_joined","table_id":"t2","seat":2,"players":[{"seat":2,"name":"me","stack":5000},{"seat":3,"name":"bob","stack":5000}]}"#)
+    s.here_hands = 2
+    assert s.weigh(20.0, 3_000).is_empty()
+    // After a while here we may look around again.
+    s.here_hands = STAYED
+    assert sent(s.weigh(20.0, 3_000)).len() == 1
+}
+
+test "what is usual follows the tables we get, within bounds" {
+    let (s, _) = left_with(3_000, .Some(6_000))
+    s.here_hands = 1
+    for _ in 0..200u64 {
+        s.moves = MOST_MOVES
+        let _ = s.weigh(40.0, 2_000)
+    }
+    // A poor season is no reason to leave every table.
+    assert s.usual == 60.0
+    s.moves = 0
+    assert s.weigh(40.0, 2_000).is_empty()
+}
+
+test "profile slug is used for senior anti-self-play checks" {
+    let s = Session.new(5000, "t")
+    let _ = feed(mut s, r#"{"type":"connected","name":"Zeta_Bot","public_profile_slug":"zeta-bot"}"#)
+    s.ours = ["alpha-bot", "zeta-bot"]
+    let outs = feed(mut s, r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":2,"name":"Zeta_Bot","public_profile_slug":"zeta-bot","stack":5000},{"seat":3,"name":"Alpha_Bot","public_profile_slug":"alpha-bot","stack":5000}]}"#)
+    assert s.profile == "zeta-bot"
+    assert sent(outs) == [r#"{"type":"leave_table"}"#]
+}
+
+test "a late resync_response for a table we just left is ignored" {
+    let s = seated()
+    let _ = s.weigh(0.0, 1_000)
+    // Simulate leaving t1: left = "t1", seat.table = ""
+    s.left = "t1"
+    s.seat.table = ""
+    s.seat.state = SeatState.Out
+    let _ = s.handle(r#"{"type":"resync_response","table_id":"t1","replayed_events":[],"snapshot":{"hand_id":"h5","street":"idle","dealer_seat":0,"big_blind":20,"pot":0,"seats":[{"seat":0,"name":"alice","stack":2000,"status":"active"},{"seat":2,"name":"me","stack":2000,"status":"active"}],"hero":{"seat":2}}}"#, 31_000)
+    assert s.seat.table.is_empty() && s.seat.state == SeatState.Out
+}
+
+test "reconnect clears stale trouble message" {
+    let s = seated()
+    s.trouble = "old venue error"
+    let _ = s.connected(40_000)
+    assert s.trouble.is_empty()
+}
+
+test "Table.spot sets call amount for lone all_in without call option" {
+    let s = dealt()
+    let o = Offer { all_in: 60 }
+    let .Some(sp) = s.table.spot(o) else { assert false; return }
+    assert sp.call == 50
 }
