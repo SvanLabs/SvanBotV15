@@ -1,0 +1,77 @@
+namespace svan.sim.shown
+
+/// An estimate that thinks some pairs far likelier than others.
+fn estimate(c: svan.engine.Combos, r: svan.poker.Rng, dead: u64) -> Vec<f32> {
+    let g = r
+    let w: Vec<f32> = []
+    for h in 0..svan.engine.COMBOS {
+        let x = g.below(1000).to_f32() / 1000.0
+        w.push(if c.mask[h] & dead != 0 { 0.0 } else { x * x * x })
+    }
+    w
+}
+
+/// `many` players dealt from `real`, judged by `thought`.
+fn play(c: svan.engine.Combos, thought: Vec<f32>, real: Vec<f32>, board: u64, many: u64) -> Vec<Seen> {
+    let worth: Vec<u32> = []
+    for h in 0..svan.engine.COMBOS { worth.push(if c.mask[h] & board != 0 { 0 } else { svan.poker.evaluate(board | c.mask[h]) }) }
+    let all: f64 = 0.0
+    for x in real { all += x.to_f64() }
+    let r = svan.poker.Rng.new(77)
+    let out: Vec<Seen> = []
+    for i in 0..many {
+        let at = r.below(1_000_000).to_f64() / 1.0e6 * all
+        let held: u64 = 0
+        for h in 0..svan.engine.COMBOS {
+            at -= real[h].to_f64()
+            if at <= 0.0 && real[h] > 0.0 {
+                held = h
+                break
+            }
+        }
+        let w = weigh(c, thought, board, held, worth)
+        out.push(Seen { hand: i, at_end: w.0, before: w.0, alike: -std.f64.ln(1081.0), depth: w.1, strength: w.2, wide: w.3, did: 1, street: 3, size: 0.5 })
+    }
+    out
+}
+
+test "an estimate that is right reads as right, one that is wrong does not" {
+    let c = svan.engine.Combos.new()
+    let board = svan.poker.set_of(svan.poker.parse_cards(b"Kh7d4s2c9d") ?? [])
+    let w = estimate(c, svan.poker.Rng.new(5), board)
+    let good = play(c, w, w, board, 3000)
+    let strong = mean_of(good, { s => s.strength })
+    assert (strong.0 - 0.5).abs() < strong.1 * 1.6
+    let deep = mean_of(good, { s => if s.depth > 0.9 { 1.0 } else { 0.0 } })
+    assert (deep.0 - 0.1).abs() < deep.1 * 1.6
+    // Knowing more than nothing shows as a gain over all pairs alike.
+    let gain = mean_of(good, { s => s.at_end - s.alike })
+    assert gain.0 - gain.1 > 0.0
+    // Players who hold better cards than thought.
+    let worth: Vec<u32> = []
+    for h in 0..svan.engine.COMBOS { worth.push(if c.mask[h] & board != 0 { 0 } else { svan.poker.evaluate(board | c.mask[h]) }) }
+    let middle = svan.poker.evaluate(board | svan.poker.set_of(svan.poker.parse_cards(b"8s8c") ?? []))
+    let better: Vec<f32> = []
+    for h in 0..svan.engine.COMBOS { better.push(if worth[h] > middle { w[h] * 3.0 } else { w[h] }) }
+    let bad = play(c, w, better, board, 3000)
+    let up = mean_of(bad, { s => s.strength })
+    assert up.0 - up.1 > 0.5
+    assert row("made up", bad).contains("stronger than thought") && !row("made up", good).contains("than thought")
+}
+
+test "players of one hand are one piece of evidence" {
+    let s = Seen { hand: 1, at_end: 0.0, before: 0.0, alike: 0.0, depth: 0.0, strength: 0.0, wide: 0.0, did: 0, street: 0, size: 0.0 }
+    let apart: Vec<Seen> = []
+    let together: Vec<Seen> = []
+    for i in 0u64..100u64 {
+        let x = s
+        x.strength = if i / 2 % 2 == 0 { 1.0 } else { 0.0 }
+        x.hand = i
+        apart.push(x)
+        x.hand = i / 2
+        together.push(x)
+    }
+    let a = mean_of(apart, { s => s.strength })
+    let b = mean_of(together, { s => s.strength })
+    assert a.0 == b.0 && b.1 > a.1 * 1.4
+}

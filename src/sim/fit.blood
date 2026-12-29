@@ -38,6 +38,7 @@ pub fn told(c: svan.sim.people.Choice) -> Vec<(u64, f64, f64)> {
 }
 
 /// Sums of one habit over one player: times, did, expected.
+@derive(Copy)
 pub struct Tally { pub n: f64 = 0.0, pub did: f64 = 0.0, pub said: f64 = 0.0 }
 
 /// Seen, said, and the 95% margin of their gap. A player's decisions hang together, so a player is one sample.

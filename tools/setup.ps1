@@ -14,8 +14,12 @@ if (-not (Get-Command clang -ErrorAction SilentlyContinue)) { throw "clang is mi
 if (-not (Get-Command blood -ErrorAction SilentlyContinue) -or -not ((blood --version) -match [regex]::Escape($version))) {
     Write-Host "== Blood $version"
     $install = Join-Path $env:TEMP "blood-install.ps1"
-    Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile $install
-    & $install -Version $version
+    try {
+        Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile $install
+        & $install -Version $version
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $install
+    }
 }
 Write-Host "== packages"
 Run blood pkg fetch

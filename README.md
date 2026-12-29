@@ -229,8 +229,11 @@ Tools that name `data/hands.jsonl` need hands of your own: the bot logs every ha
 | [Running it](docs/running.md) | Servers, updates and services |
 | [Layout](docs/layout.md) | Where everything is in the code |
 | [Calibration](docs/calibration.md) | How well the simulated players match the real ones |
+| [Championship](docs/championship.md) | Strategies side by side with real stacks, and the frozen verdict |
+| [Players who change](docs/changers.md) | What a change of style costs, and how many real players change |
+| [Learned value](docs/learned-value.md) | A net instead of playing hands to the end: tried, and it loses |
 
 ## License
 
-MIT or Apache-2.0, at your option ([MIT](LICENSE-MIT), [Apache](LICENSE-APACHE)). The website's fonts, Barlow Condensed and
+MIT or Apache-2.0, at your option ([MIT](LICENSE-MIT), [Apache](LICENSE-APACHE)). The website's fonts, Saira, Martian Mono and
 Familjen Grotesk, are under the SIL Open Font License ([text](LICENSE-FONTS)).

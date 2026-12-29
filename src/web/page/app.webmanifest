@@ -1,0 +1,1 @@
+{ "name": "SvanBot V15", "short_name": "SvanBot", "start_url": "/", "scope": "/", "display": "standalone", "background_color": "#04070d", "theme_color": "#070a10", "description": "SvanBot V15 plays poker. Watch it live.", "icons": [{ "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" }] }

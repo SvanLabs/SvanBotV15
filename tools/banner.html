@@ -1,0 +1,134 @@
+<!doctype html><meta charset="utf-8"><title>The banner of README.md</title>
+<!-- Drawn by tools/banner.mjs into docs/readme/banner.webp. 1200 x 400, everything by hand on one canvas.
+     The sphere has 1,326 points, one for every pair of cards a player can hold, as on the website. -->
+<style>
+@font-face { font-family: Saira; src: url(../src/web/page/saira.woff2); font-weight: 300 700; font-stretch: 87.5% 125% }
+@font-face { font-family: Plain; src: url(../src/web/page/familjen-grotesk.woff2); font-weight: 400 700 }
+html, body { margin: 0 }
+canvas { display: block; width: 1200px; height: 400px }
+</style>
+<canvas id="c" width="2400" height="800"></canvas>
+<script>
+"use strict";
+const W = 1200, H = 400, SHORE = 312, BALL = { x: 905, y: 196, r: 158 };
+const out = document.getElementById("c");
+// The same picture every time: our own dice.
+let seed = 15; const dice = () => (seed = seed * 48271 % 2147483647) / 2147483647;
+const sheet = () => { const c = new OffscreenCanvas(W * 2, H * 2), g = c.getContext("2d"); g.scale(2, 2); return g; };
+const fade = (g, kind, at, stops) => { const f = kind === "ball" ? g.createRadialGradient(...at) : g.createLinearGradient(...at); stops.forEach(([p, c]) => f.addColorStop(p, c)); return f; };
+
+function sky(g) {
+  g.fillStyle = fade(g, "line", [0, 0, 0, SHORE], [[0, "#03060c"], [.6, "#071120"], [1, "#0d2136"]]);
+  g.fillRect(0, 0, W, SHORE);
+  g.fillStyle = fade(g, "ball", [BALL.x, BALL.y, 40, BALL.x, BALL.y, 430], [[0, "#2b9fd066"], [.4, "#1f6fae30"], [.72, "#2a55a814"], [1, "#2a55a800"]]);
+  g.fillRect(0, 0, W, SHORE);
+  for (let i = 0; i < 230; i++) {
+    const y = dice() ** 1.5 * (SHORE - 30), s = .3 + dice() ** 5 * 1.1;
+    g.fillStyle = `rgb(205 230 255 / ${(.12 + dice() * .6) * (1 - y / SHORE)})`;
+    g.beginPath(); g.arc(dice() * W, y, s, 0, 7); g.fill();
+  }
+}
+
+function ball(g) {
+  const { x, y, r } = BALL, n = 1326;
+  g.fillStyle = fade(g, "ball", [x - 30, y - 50, 10, x, y, r], [[0, "#0f3a5a"], [.6, "#0a2238"], [1, "#0b2c47"]]);
+  g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+  g.globalCompositeOperation = "lighter";
+  for (let i = 0; i < n; i++) {
+    const v = 1 - 2 * (i + .5) / n, o = Math.sqrt(1 - v * v), t = i * 2.399963, a = o * Math.cos(t), b = o * Math.sin(t);
+    const c = Math.cos(.42), s = Math.sin(.42), py = v * c - b * s, pz = v * s + b * c;
+    const near = pz * .5 + .5, rim = Math.sqrt(a * a + py * py) ** 5, light = (.16 + near * .5 + rim * .5) * (.72 + .28 * Math.sin(i * 1.7));
+    const violet = Math.max(0, a * .55 - py * .5), px = x + a * r, qy = y - py * r;
+    g.fillStyle = `rgb(${90 + violet * 110 | 0} ${215 - violet * 110 | 0} 255 / ${light})`;
+    g.beginPath(); g.arc(px, qy, .65 + near * 1.05, 0, 7); g.fill();
+    if (near > .55 && i % 9 === 0) { g.fillStyle = fade(g, "ball", [px, qy, 0, px, qy, 7], [[0, "#9fe9ff77"], [1, "#0000"]]); g.fillRect(px - 7, qy - 7, 14, 14); }
+  }
+  g.lineWidth = 1.1; g.strokeStyle = fade(g, "line", [x - r, y - r, x + r, y + r], [[0, "#b9f1ffcc"], [.5, "#4cc6f055"], [1, "#8f7bff99"]]);
+  g.beginPath(); g.arc(x, y, r + 1, 0, 7); g.stroke();
+  g.globalCompositeOperation = "source-over";
+}
+
+/* ---- the svan, in a box of its own, 420 wide, water at 330 ---- */
+const curve = (pts, steps = 26) => {           // a smooth line through points [x, y, half width]
+  const all = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [a, b, c, d] = [pts[Math.max(0, i - 1)], pts[i], pts[i + 1], pts[Math.min(pts.length - 1, i + 2)]];
+    for (let k = 0; k < steps; k++) { const t = k / steps; all.push(b.map((_, j) => .5 * (2 * b[j] + (c[j] - a[j]) * t + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * t * t + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * t ** 3))); }
+  }
+  return all.concat([pts.at(-1)]);
+};
+function tube(pts) {
+  const p = curve(pts), left = [], right = [];
+  p.forEach(([x, y, w], i) => { const a = p[Math.max(0, i - 1)], b = p[Math.min(p.length - 1, i + 1)], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / l, ny = (b[0] - a[0]) / l; left.push([x + nx * w, y + ny * w]); right.unshift([x - nx * w, y - ny * w]); });
+  const s = new Path2D(); left.concat(right).forEach(([x, y], i) => i ? s.lineTo(x, y) : s.moveTo(x, y)); s.closePath(); return s;
+}
+function feather(g, x, y, turn, long, wide, light) {
+  g.save(); g.translate(x, y); g.rotate(turn);
+  const s = new Path2D(`M0 0C${long * .25} ${-wide} ${long * .8} ${-wide * .9} ${long} ${-wide * .1}C${long * .85} ${wide * .75} ${long * .3} ${wide * .8} 0 0Z`);
+  g.shadowColor = "#0a1c3088"; g.shadowBlur = 9; g.shadowOffsetY = 5;
+  g.fillStyle = fade(g, "line", [0, -wide * .8, 0, wide * .7], [[0, light], [.5, "#e3eef8"], [1, "#9dbbd8"]]);
+  g.fill(s); g.shadowColor = "#0000";
+  g.strokeStyle = "#ffffffaa"; g.lineWidth = .7; g.beginPath(); g.moveTo(long * .04, -wide * .12); g.bezierCurveTo(long * .25, -wide * .93, long * .8, -wide * .84, long, -wide * .1); g.stroke();
+  g.restore();
+}
+function svan(g) {
+  const body = new Path2D("M83 186C68 214 62 246 70 276C78 310 104 326 140 331L306 331C352 326 384 292 416 236C388 246 372 240 352 226C300 200 224 186 172 208C150 214 136 204 129 184C122 166 92 166 83 186Z");
+  g.fillStyle = fade(g, "line", [120, 190, 190, 336], [[0, "#ffffff"], [.45, "#d5e6f4"], [1, "#5f83a8"]]); g.fill(body);
+  // tail, then the wing from its far end to the shoulder, each row over the one before
+  for (let i = 0; i < 4; i++) feather(g, 318, 268 - i * 7, -.2 - i * .1, 104 - i * 5, 15, "#f4faff");
+  for (let i = 0; i < 8; i++) feather(g, 176 + i * 5, 276 - i * 9, .02 - i * .085, 205 - i * 7, 21, "#ffffff");
+  for (let i = 0; i < 7; i++) feather(g, 152 + i * 5, 270 - i * 9.5, .06 - i * .1, 138 - i * 5, 19, "#ffffff");
+  for (let i = 0; i < 6; i++) feather(g, 136 + i * 5, 262 - i * 9.5, .1 - i * .12, 82 - i * 3, 16, "#ffffff");
+  const neck = tube([[84, 84, 10], [97, 70, 15], [118, 68, 14], [136, 88, 13], [138, 118, 14], [122, 152, 17], [104, 186, 23], [104, 222, 33], [128, 256, 42], [150, 276, 34]]);
+  // The neck runs out softly into the breast.
+  const own = sheet();
+  own.fillStyle = fade(own, "line", [74, 150, 158, 176], [[0, "#ffffff"], [.5, "#e9f3fb"], [1, "#9dbcd8"]]); own.fill(neck);
+  own.globalCompositeOperation = "destination-in"; own.fillStyle = fade(own, "line", [108, 192, 122, 262], [[0, "#000"], [1, "#0000"]]); own.fillRect(0, 0, W, H);
+  g.drawImage(own.canvas, 0, 0, W, H);
+  g.fillStyle = fade(g, "line", [98, 66, 106, 98], [[0, "#fff"], [1, "#dfebf6"]]); g.beginPath(); g.ellipse(98, 82, 19, 14.5, -.35, 0, 7); g.fill();
+  // bill, its black root, and the eye
+  g.fillStyle = "#0b1420"; g.fill(new Path2D("M90 72C82 72 78 77 75 83L78 95C84 95 89 92 92 88C94 82 93 76 90 72Z"));
+  g.fillStyle = fade(g, "line", [50, 90, 80, 92], [[0, "#ff8a2b"], [1, "#ffb04a"]]); g.fill(new Path2D("M79 80C70 87 60 95 49 102C50 107 57 107 63 105C71 102 78 99 82 95C84 90 82 84 79 80Z"));
+  g.fillStyle = "#0b1420"; g.beginPath(); g.arc(96, 79, 2.5, 0, 7); g.fill();
+  g.fillStyle = "#fff"; g.beginPath(); g.arc(95.3, 78.2, .8, 0, 7); g.fill();
+}
+
+function mirror(g, scene) {                    // the water: what stands above it, upside down, in slices that sway
+  g.fillStyle = "#02060c"; g.fillRect(0, SHORE, W, H - SHORE);
+  for (let y = 0; y < H - SHORE; y++) {
+    const deep = y / (H - SHORE), sway = Math.sin(y * .95 + Math.sin(y * .31) * 2) * (.6 + deep * 7), from = SHORE - 1 - y * 1.5;
+    g.globalAlpha = .62 * (1 - deep) ** 1.1; g.drawImage(scene, 0, from * 2, W * 2, 3, sway - 12, SHORE + y, W + 24, 1.2);
+  }
+  g.globalAlpha = .75; g.globalCompositeOperation = "color"; g.fillStyle = "#1b5f94"; g.fillRect(0, SHORE, W, H - SHORE);
+  g.globalAlpha = 1; g.globalCompositeOperation = "lighter";
+  for (let i = 0; i < 150; i++) {              // glints, thickest under the sphere
+    const y = SHORE + 2 + dice() ** 1.4 * (H - SHORE), off = (dice() + dice() + dice() - 1.5) * 330, long = 8 + dice() * 46 * (y - SHORE) / 60, a = (.05 + dice() * .3) * Math.exp(-((off / 210) ** 2));
+    g.fillStyle = fade(g, "line", [BALL.x + off - long, 0, BALL.x + off + long, 0], [[0, "#0000"], [.5, `rgb(150 225 255 / ${a})`], [1, "#0000"]]);
+    g.fillRect(BALL.x + off - long, y, long * 2, .9);
+  }
+  g.fillStyle = fade(g, "line", [380, 0, W, 0], [[0, "#0000"], [.6, "#a8ecffb0"], [1, "#4a8fd018"]]); g.fillRect(380, SHORE - .5, W - 380, 1);
+  g.globalCompositeOperation = "source-over";
+}
+
+function words(g) {
+  g.textBaseline = "alphabetic"; g.letterSpacing = "3px"; g.fontStretch = "expanded";
+  g.font = "600 82px Saira"; g.fillStyle = fade(g, "line", [0, 124, 0, 190], [[0, "#ffffff"], [1, "#b4d4ea"]]);
+  g.fillText("SVANBOT", 64, 186);
+  const next = 64 + g.measureText("SVANBOT").width + 20;
+  g.font = "300 82px Saira"; g.shadowColor = "#35c8ff"; g.shadowBlur = 36; g.fillStyle = "#7adfff"; g.fillText("V15", next, 186);
+  g.shadowColor = "#0000"; g.letterSpacing = ".2px"; g.fontStretch = "normal";
+  g.font = "500 27px Plain"; g.fillStyle = "#c3d6e6"; g.fillText("A six-max no-limit hold\u2019em bot,", 67, 236); g.fillText("written from scratch in Blood", 67, 270);
+}
+
+(async () => {
+  await Promise.all(["600 82px Saira", "300 82px Saira", "500 27px Plain"].map(f => document.fonts.load(f)));
+  const scene = sheet(); sky(scene); ball(scene);
+  const bird = () => { scene.save(); scene.translate(742, SHORE - 330 * .74); scene.scale(.74, .74); svan(scene); scene.restore(); };
+  bird();
+  const g = out.getContext("2d"); g.scale(2, 2);
+  g.beginPath(); g.roundRect(0, 0, W, H, 14); g.clip();
+  g.drawImage(scene.canvas, 0, 0, W, H); mirror(g, scene.canvas); words(g);
+  // For tools/banner.mjs, which reads the finished picture out of the page.
+  document.body.dataset.picture = out.toDataURL("image/webp", .92);
+})();
+</script>

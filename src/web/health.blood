@@ -19,6 +19,8 @@ struct Turn {
     street: u64 = 0,
     hand: str = "",
     why: str = "",
+    /// Deals it looked at while it thought.
+    samples: i64 = 0,
 }
 
 pub struct Health {
@@ -30,8 +32,8 @@ pub struct Health {
     done: Map<str, i64> = Map.new<str, i64>(),
     /// From when on a bot's hands can be found by their id. Only for bots with older hands, saved without one.
     since: Map<str, i64> = Map.new<str, i64>(),
-    /// Hands that are in a log twice, seen in the last day.
-    doubles: u64 = 0,
+    /// When hands that appeared twice in a log were seen (Unix ms), pruned to the last day.
+    doubles: Vec<i64> = [],
     /// The bots' names at the venue by the names of their files.
     names: Map<str, str> = Map.new<str, str>(),
     /// All logs together, in bytes.
@@ -53,19 +55,20 @@ pub struct Machine {
 
 /// One line of a decision log or a hand log. False when it is broken.
 fn Health.take(mut h: Health, bot: str, decision: bool, line: str) -> bool {
-    let .Ok(_) = try std.json.Value.parse(line) else { return false }
+    let .Ok(v) = try std.json.Value.parse(line) else { return false }
     let c = std.json.Cursor.new(line)
     if decision {
         let why = c.str_or("safe", "") ?? ""
         let ms: i64 = if why.is_empty() { c.i64_or("ms", 0) ?? 0 } else { -1 }
         let street = std.num.clamp(c.i64_or("street", 0) ?? 0, 0, 3).to_u64()
-        h.turns.push(Turn { bot: bot.clone(), at: c.i64_or("at", 0) ?? 0, ms, street, hand: c.str_or("hand", "") ?? "", why })
+        let samples: i64 = if v.get_view("think") is .Some(think) && think.get_view("samples") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+        h.turns.push(Turn { bot: bot.clone(), at: c.i64_or("at", 0) ?? 0, ms, street, hand: c.str_or("hand", "") ?? "", why, samples })
     } else {
         let id = c.str_or("id", "") ?? ""
         let at = c.i64_or("t", 0) ?? 0
         if id.is_empty() { h.since.insert(bot.clone(), std.i64.MAX) } else {
             if h.since.lookup(bot) == .Some(std.i64.MAX) { h.since.insert(bot.clone(), at) }
-            if h.done.contains("$bot $id") { h.doubles += 1 }
+            if h.done.contains("$bot $id") { h.doubles.push(at) }
             h.done.insert("$bot $id", at)
         }
     }
@@ -118,6 +121,9 @@ priv fn Health.forget(mut h: Health, now: i64) {
     // A little longer than the turns, so the oldest turn still finds its hand.
     for (id, at) in h.done.entries() { if at > now - DAY_MS - HAND_MS { done.insert(id.clone(), at) } }
     h.done = done
+    let doubles: Vec<i64> = []
+    for at in h.doubles { if at > now - DAY_MS { doubles.push(at) } }
+    h.doubles = doubles
 }
 
 /// The nightly copy's own note, `{"at":..,"lines":..,"missing":..}`, as (when, lines, lines missing in it).
@@ -163,8 +169,8 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
             if t.ms < 0 {
                 safe += 1
                 // Only a hand that was saved can be shown.
-                let saved: str = if h.done.contains("$bot ${t.hand}") { t.hand.clone() } else { "" }
-                events.push((t.at, "[${t.at},${quote(name)},${quote(log)},${quote(saved)},${quote(t.why)}]"))
+                let saved_hand: str = if h.done.contains("$bot ${t.hand}") { t.hand.clone() } else { "" }
+                events.push((t.at, "[${t.at},${quote(name)},${quote(log)},${quote(saved_hand)},${quote(t.why)}]"))
             }
             if !t.hand.is_empty() && t.at >= since && t.at < now - HAND_MS && !h.done.contains("$bot ${t.hand}") {
                 if !lost.contains(t.hand) { events.push((t.at, "[${t.at},${quote(name)},${quote(log)},\"\",\"hand not saved\"]")) }
@@ -191,15 +197,15 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
         .Some((at, lines, missing)) => "{\"at\":$at,\"lines\":$lines,\"missing\":$missing,\"late\":${now - at > LATE_MS},\"room\":${std.json.Cursor.new(saved).i64_or("room", 0) ?? 0}}",
         .None => "null",
     }
-    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"events\":[${std.text.join(told, ",")}],\"fit\":$fits,\"doubles\":${h.doubles},\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
+    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"events\":[${std.text.join(told, ",")}],\"fit\":$fits,\"doubles\":${h.doubles.len()},\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
 }
 
-/// A whole file whose length the system doesn't tell, as those in `/proc`. Empty where there is none.
+/// A whole file whose length the system doesn't tell, as those in `/proc`. Capped at 1 MiB.
 priv fn proc_text(path: str) -> str needs { std.sys.Fs } {
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return ""
     defer std.sys.Fs.close_quiet(move fd)
     let buf = std.bytes.Bytes.new()
-    while (std.sys.Fs.read_some(fd, mut buf) ?? 0) > 0 {}
+    while buf.len() < 1_048_576 && (std.sys.Fs.read_some(fd, mut buf) ?? 0) > 0 {}
     std.text.from_utf8_slice(buf.view_of()) ?? ""
 }
 
@@ -229,7 +235,8 @@ fn stat_field(stat: str, n: u64) -> u64 {
 
 /// When a process started: the 22nd field, in hundredths of a second after `boot`. 0 when there is none.
 fn start_of(stat: str, boot: u64) -> i64 {
-    if stat.is_empty() { 0 } else { (stat_field(stat, 22) * 10 + boot * 1000).to_i64() }
+    let ticks = stat_field(stat, 22)
+    if stat.is_empty() || ticks == 0 || boot == 0 { 0 } else { (ticks * 10 + boot * 1000).to_i64() }
 }
 
 /// All processor time and the idle part of it (idle and waiting for the disk), from the first line of `/proc/stat`.
@@ -266,9 +273,10 @@ pub fn look_at_machine() -> Machine needs { std.sys.Fs } {
         let status = proc_text("/proc/${e.name}/status")
         if number_after(status, "Uid:") != me { continue }
         let stat = proc_text("/proc/${e.name}/stat")
-        m.started = start_of(stat, number_after(whole, "btime "))
-        m.own = stat_field(stat, 14) + stat_field(stat, 15)
-        m.used = number_after(status, "VmRSS:") * 1024
+        let started = start_of(stat, number_after(whole, "btime "))
+        if started > 0 && (m.started == 0 || started < m.started) { m.started = started }
+        m.own += stat_field(stat, 14) + stat_field(stat, 15)
+        m.used += number_after(status, "VmRSS:") * 1024
     }
     m
 }

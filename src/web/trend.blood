@@ -5,6 +5,11 @@ namespace svan.web
 const STEP_MS: i64 = 600_000
 /// Two weeks and a bit.
 const POINTS: u64 = 2200
+/// An hour of points is held against what came before, at least two hours of it.
+const LATEST: u64 = 6
+const BEFORE: u64 = 12
+/// A point with fewer thought turns says too little about speed.
+const FEW: i64 = 10
 
 @derive(std.Json, Copy, Eq, Show)
 pub struct Point {
@@ -25,6 +30,9 @@ pub struct Point {
     /// Parts of a hundred of all processor cores: everything, and the bots alone.
     pub busy: i64 = 0,
     pub bots: i64 = 0,
+    /// Deals looked at in a second of thinking, and when the bots' program started.
+    pub speed: i64 = 0,
+    pub since: i64 = 0,
 }
 
 @derive(std.Json)
@@ -44,18 +52,25 @@ pub fn Trend.open(data: str) -> Trend needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Adds a point when ten minutes have passed since the last one. Says whether it did.
-pub fn Trend.add(mut t: Trend, h: Health, m: Machine, was: Machine, now: i64) -> bool {
+pub fn Trend.add(mut t: Trend, h: Health, m: Machine, was: Machine, now: i64, step: i64 = STEP_MS) -> bool {
     let last: i64 = if t.points.is_empty() { 0 } else { t.points[t.points.len() - 1].at }
     // A clock set back must not stop it for ever.
-    if now - last < STEP_MS && now >= last { return false }
+    if now - last < step && now >= last { return false }
     let ms: Vec<i64> = []
-    let p = Point { at: now, logs: mega(h.size), used: mega(m.used), free: mega(m.free) }
+    let p = Point { at: now, logs: mega(h.size), used: mega(m.used), free: mega(m.free), since: m.started }
+    let samples: i64 = 0
+    let thought: i64 = 0
     for x in h.turns {
-        if x.at <= now - STEP_MS || x.at > now { continue }
+        if x.at <= now - step || x.at > now { continue }
         p.turns += 1
-        if x.ms < 0 { p.safe += 1 } else { ms.push(x.ms) }
+        if x.ms < 0 { p.safe += 1 } else {
+            ms.push(x.ms)
+            samples += x.samples
+            thought += x.ms
+        }
     }
-    for (_, at) in h.done.entries() { if at > now - STEP_MS && at <= now { p.hands += 1 } }
+    p.speed = if thought > 0 { samples * 1000 / thought } else { 0 }
+    for (_, at) in h.done.entries() { if at > now - step && at <= now { p.hands += 1 } }
     ms.sort()
     p.usual = pct_of(ms, 50) ?? 0
     p.slow = pct_of(ms, 95) ?? 0
@@ -74,6 +89,48 @@ pub fn Trend.add(mut t: Trend, h: Health, m: Machine, was: Machine, now: i64) ->
         t.points = kept
     }
     true
+}
+
+priv fn middle(points: Vec<Point>, from: u64, to: u64, of: fn(Point) -> i64) -> i64 {
+    let all: Vec<i64> = []
+    for i in from..to { all.push(of(points[i])) }
+    all.sort()
+    pct_of(all, 50) ?? 0
+}
+
+/// Thinking that got slower: half as many deals in a second, or answers that take twice as long.
+priv fn Trend.slower(t: Trend) -> Option<(str, str)> {
+    let p: Vec<Point> = []
+    for x in t.points { if x.turns - x.safe >= FEW { p.push(x) } }
+    if p.len() < LATEST + BEFORE { return .None }
+    let cut = p.len() - LATEST
+    let (speed, usual_speed) = (middle(p, cut, p.len(), |x| x.speed), middle(p, 0, cut, |x| x.speed))
+    if speed > 0 && speed * 2 < usual_speed { return .Some(("slower", "Thinking is slower than it was: $speed deals looked at in a second, usually $usual_speed")) }
+    let (ms, usual_ms) = (middle(p, cut, p.len(), |x| x.usual), middle(p, 0, cut, |x| x.usual))
+    // Twice a very short time is still nothing.
+    if ms > 2 * usual_ms && ms - usual_ms >= 150 { return .Some(("slower", "Answers take longer than they did: usually $ms ms in the last hour, before that $usual_ms ms")) }
+    .None
+}
+
+/// Memory of one run of the bots that keeps growing. The first hour, in which they read their logs, does not count.
+priv fn Trend.leaking(t: Trend) -> Option<(str, str)> {
+    let p: Vec<Point> = []
+    for x in t.points { if x.used > 0 && !t.points.is_empty() && x.since == t.points[t.points.len() - 1].since { p.push(x) } }
+    // An hour to warm up, an hour to hold against, an hour in between and the last hour.
+    if p.len() < 4 * LATEST { return .None }
+    let was = middle(p, LATEST, 2 * LATEST, |x| x.used)
+    let now = middle(p, p.len() - LATEST, p.len(), |x| x.used)
+    // What the memory of players may rightly add in a run is far below this.
+    if now - was > 300 && now * 10 > was * 11 { return .Some(("leak", "The bots' memory keeps growing: from $was MB to $now MB since they started")) }
+    .None
+}
+
+/// What the points of the season say is wrong, as `Health.wrong` says it for the last hour.
+pub fn Trend.wrong(t: Trend) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if t.slower() is .Some(w) { out.push(w) }
+    if t.leaking() is .Some(w) { out.push(w) }
+    out
 }
 
 fn mega(bytes: u64) -> i64 { (bytes / 1_000_000).to_i64() }

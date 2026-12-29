@@ -1,0 +1,28 @@
+namespace svan.sim.shift
+
+/// Hands in which someone raises with chance `a` in the first half and `b` in the second, where 0.3 was expected.
+fn hands(n: u64, a: f64, b: f64, seed: u64) -> Vec<Step> {
+    let rng = svan.poker.Rng.new(seed)
+    let out: Vec<Step> = []
+    for i in 0..n {
+        let s = Step.none()
+        let p = if i * 2 < n { a } else { b }
+        s.more[1] = (if rng.unit().to_f64() < p { 1.0 } else { 0.0 }) - 0.3
+        s.vary[1] = 0.21
+        out.push(s)
+    }
+    out
+}
+
+test "a player who changes is noticed, one who only differs from the field is not" {
+    assert chance(hands(300, 0.2, 0.5, 1), 10, 1) < 0.01
+    let low: u64 = 0
+    for seed in 0..20u64 { if chance(hands(300, 0.5, 0.5, seed), 10, seed) < 0.05 { low += 1 } }
+    assert low <= 4
+}
+
+test "names only as many players as a tenth of false ones allows" {
+    assert named([0.001, 0.002, 0.5, 0.9]) == 2
+    assert named([0.04, 0.3, 0.5, 0.9]) == 0
+    assert named([]) == 0
+}

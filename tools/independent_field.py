@@ -2,9 +2,12 @@
 """V15 against players built apart from it, at a table dealt apart from it.
   tools/independent_field.py play PROGRAM KIND SETS SEED LOG [JOBS] [REACH]   PROGRAM is svan.sim.seat.main, built
   tools/independent_field.py report LOG...                                    pools logs, bb/100 with 95% intervals
+  tools/independent_field.py cost LOG...                                      what a change of style cost us, against the same style all along
   tools/independent_field.py check                                            holds this file against the rule book
-KIND: solid, caller, maniac, trapper, folder, balanced, switcher (solid, then a maniac halfway), mixed (one of
-each but the switcher). PROGRAM may be `=KIND`: that rule player sits in our seat instead, which must bring 0 in
+KIND: solid, caller, maniac, trapper, folder, balanced, mixed (one of each of these), and three whose players change:
+switcher (solid, then a maniac halfway), sleeper (gives up easily for 240 hands to be remembered so, then traps for
+120), wobbler (a folder and a maniac by turns, 40 hands each). `sleeper/trapper` plays the sleeper's sitting as a trapper
+from the first hand on, so that `cost` can tell what being fooled costs from what a trapper costs. PROGRAM may be `=KIND`: that rule player sits in our seat instead, which must bring 0 in
 its own field. REACH is the seat's second argument, to hold a version known to be weaker against the same field.
 
 The rules, turns and payouts are those of referee.py. The players use no net, no range and no line of the engine:
@@ -26,6 +29,8 @@ HANDS, BB, BOARDS, DEALS = 240, 20, 120, 110
 SPEED = os.environ.get('SPEED', 'quick')    # `live`: a whole round of thinking, as at the table, some five times slower
 TABLE = os.environ.get('TABLE')              # a file for the ranking of every board: faster, 450 MB of memory a job. The program makes it if it is missing
 KINDS = ('solid', 'caller', 'maniac', 'trapper', 'folder', 'balanced')
+# Kinds whose players change: hands in a sitting, hands before each change, and the styles by turns.
+TURNS = {'switcher': (240, 120, ('solid', 'maniac')), 'sleeper': (360, 240, ('folder', 'trapper')), 'wobbler': (240, 40, ('folder', 'maniac'))}
 DEPTHS = (100, 100, 250, 400)       # big blinds in front of everyone, one a set in turn
 
 # ---- Worth of a hand: the rule book's five cards, spread to six and seven by leaving one out.
@@ -267,13 +272,14 @@ class Seat:
         return out
     def close(s): s.p.stdin.close(); s.p.wait(20)
 
-def one_hand(us, seat, kinds, late, deck, button, depth, seed, tally):
-    """One hand. `kinds[us]` is None if the program plays. Returns our chips, and tells the program all it may see."""
-    n = 6; h = Hand(n, button, [depth * BB] * n); holes = [[deck[2 * i], deck[2 * i + 1]] for i in range(n)]; river = deck[12:17]
+def one_hand(us, seat, kinds, deck, button, stacks, seed, tally):
+    """One hand from these stacks. `kinds[us]` is None if the program plays. Returns everybody's chips and how many cards
+    lay there in the end, and tells the program all it may see."""
+    n = 6; h = Hand(n, button, stacks); holes = [[deck[2 * i], deck[2 * i + 1]] for i in range(n)]; river = deck[12:17]
     rng = [random.Random(f'{seed}/{i}') for i in range(n)]
     story = {'raises': 0, 'limps': 0, 'bets': 0, 'leader': None, 'width': [1.0] * n}
     names = lambda i: 'us' if i == us else f'player{i}'
-    if seat: seat.tell(f'new {us} {button} {BB} {holes[us][0]} {holes[us][1]} ' + ' '.join(f'{i}:{depth * BB}:{h.total[i]}:{names(i)}' for i in range(n)))
+    if seat: seat.tell(f'new {us} {button} {BB} {holes[us][0]} {holes[us][1]} ' + ' '.join(f'{i}:{stacks[i]}:{h.total[i]}:{names(i)}' for i in range(n)))
     seen, board = 0, []
     while True:
         i = h.turn()
@@ -288,7 +294,7 @@ def one_hand(us, seat, kinds, late, deck, button, depth, seed, tally):
             if got[-1] == 'blind': tally['blind'] += 1; got.pop()
             what, to = {'fold': 'f', 'check': 'c', 'call': 'c', 'raise': 'r'}[got[0]], int(got[1]) if len(got) > 1 else 0
             if (what == 'r' and not (can and low <= to <= most)) or (got[0] == 'check' and owed): tally['illegal'] += 1; what, to = 'f', 0
-        else: what, to = PLAYER[late if late and i != us else kinds[i]](View(h, i, holes[i], board, story, rng[i]))
+        else: what, to = PLAYER[kinds[i]](View(h, i, holes[i], board, story, rng[i]))
         if what == 'r' and not h.may_raise(i): what = 'c'
         if what == 'f' and not h.owed(i): what = 'c'
         if what == 'r': to = max(min(h.level + h.step, h.bet[i] + h.stack[i]), min(to, h.bet[i] + h.stack[i]))
@@ -304,15 +310,15 @@ def one_hand(us, seat, kinds, late, deck, button, depth, seed, tally):
     live = [i for i in range(n) if i not in h.folded]; pot = pots(n, h.total, h.folded)
     if len(live) == 1:
         if seat: seat.tell(f'end {live[0]}')
-        return sum(c for r, c in pot if us in r) - h.total[us]
+        return [(sum(c for _, c in pot) if i == live[0] else 0) - h.total[i] for i in range(n)], len(board)
     def paid(cards): return shares(n, button, pot, {i: worth(cards + holes[i]) for i in live})
     real = paid(river)
     if seat: seat.tell('end ' + ','.join(str(i) for i in range(n) if real[i] > 0) + ' ' + ' '.join(f'{i}:{holes[i][0]}:{holes[i][1]}' for i in live))
     known = len(board) if h.shut is None else h.shut
-    if known == 5: return real[us] - h.total[us]
-    rest, dice, got = [c for c in range(52) if c not in river[:known] and all(c not in holes[i] for i in live)], random.Random(f'{seed}/boards'), 0
-    for _ in range(BOARDS): got += paid(river[:known] + dice.sample(rest, 5 - known))[us]
-    return got / BOARDS - h.total[us]
+    if known == 5: return [real[i] - h.total[i] for i in range(n)], 5
+    rest, dice, got = [c for c in range(52) if c not in river[:known] and all(c not in holes[i] for i in live)], random.Random(f'{seed}/boards'), [0] * n
+    for _ in range(BOARDS): got = [a + b for a, b in zip(got, paid(river[:known] + dice.sample(rest, 5 - known)))]
+    return [got[i] / BOARDS - h.total[i] for i in range(n)], known
 
 class Watched(Hand):
     """The rule book's hand, which also remembers how many cards lay there when the last one acted."""
@@ -321,29 +327,43 @@ class Watched(Hand):
     def street(s): super().street(); s.cards = 3 if s.cards == 0 else s.cards + 1
 Hand = Watched
 
-def one_set(job):
-    """The same cards six times, with us in every seat. bb/100 in the first and in the second half."""
-    program, kind, seed, number, reach = job; tables()
-    depth = DEPTHS[number % len(DEPTHS)]; tally = Counter(turns=0, blind=0, illegal=0); half = [0., 0.]
-    for us in range(6):
-        field = [KINDS[(k - us - 1) % 6] for k in range(6)] if kind == 'mixed' else ['solid' if kind == 'switcher' else kind] * 6
-        plain = program.startswith('='); seat = None if plain else Seat(program, reach)
-        kinds = list(field); kinds[us] = program[1:] if plain else None
-        for n in range(HANDS):
-            deck = list(range(52)); random.Random(f'{seed}/{number}/{n}').shuffle(deck)
-            second = 2 * n >= HANDS
-            half[second] += one_hand(us, seat, kinds, 'maniac' if kind == 'switcher' and second else None, deck, n % 6, depth, f'{seed}/{number}/{n}', tally)
-        if seat: seat.close()
-    scale = 100 / BB / (HANDS * 3)
-    return dict(kind=kind, player=os.path.basename(program), reach=reach, speed=SPEED, seed=seed, set=number, depth=depth, first=half[0] * scale, second=half[1] * scale, **tally)
+def styles(kind):
+    """Hands in a sitting, hands before each change, and what the others play in each part."""
+    name, _, only = kind.partition('/')
+    hands, every, turn = TURNS.get(name, (HANDS, HANDS // 2, (name,)))
+    return hands, every, [only or turn[k % len(turn)] for k in range(-(-hands // every))]
+
+def one_seat(job):
+    """One sitting with us in one seat: our chips hand by hand."""
+    program, kind, seed, number, reach, us = job; tables()
+    hands, every, turn = styles(kind); depth = DEPTHS[number % len(DEPTHS)]; tally = Counter(turns=0, blind=0, illegal=0); won = []
+    plain = program.startswith('='); seat = None if plain else Seat(program, reach)
+    for n in range(hands):
+        deck = list(range(52)); random.Random(f'{seed}/{number}/{n}').shuffle(deck)
+        kinds = [KINDS[(k - us - 1) % 6] for k in range(6)] if kind == 'mixed' else [turn[n // every]] * 6
+        kinds[us] = program[1:] if plain else None
+        won.append(one_hand(us, seat, kinds, deck, n % 6, [depth * BB] * 6, f'{seed}/{number}/{n}', tally)[0][us])
+    if seat: seat.close()
+    return won, tally
+
+def one_set(job, seats):
+    """The same cards six times, with us in every seat. bb/100 before the first change and after it (or halfway), over all, and in each part."""
+    program, kind, seed, number, reach = job; every = styles(kind)[1]
+    won = [sum(x) for x in zip(*(w for w, _ in seats))]; tally = sum((c for _, c in seats), Counter())
+    rate = lambda x: sum(x) * 100 / BB / 6 / len(x)
+    return dict(kind=kind, player=os.path.basename(program), reach=reach, speed=SPEED, seed=seed, set=number, depth=DEPTHS[number % len(DEPTHS)], first=rate(won[:every]), second=rate(won[every:]),
+                all=rate(won), parts=[rate(won[k:k + every]) for k in range(0, len(won), every)], **{k: tally[k] for k in ('turns', 'blind', 'illegal')})
 
 def play(program, kind, sets, seed, log, jobs, reach):
-    if kind not in KINDS + ('switcher', 'mixed'): sys.exit(__doc__)
+    name, _, only = kind.partition('/')
+    if name not in (*KINDS, *TURNS, 'mixed') or only and (name not in TURNS or only not in KINDS): sys.exit(__doc__)
     if not program.startswith('='): program = os.path.abspath(program)
     done = {(d['kind'], d['seed'], d['set'], d['reach'], d['player'], d['speed']) for d in map(json.loads, open(log))} if os.path.exists(log) else set()
     todo = [(program, kind, seed, k, reach) for k in range(sets) if (kind, seed, k, reach, os.path.basename(program), SPEED) not in done]
     with ProcessPoolExecutor(max_workers=jobs) as pool, open(log, 'a') as f:
-        for r in pool.map(one_set, todo): f.write(json.dumps(r) + '\n'); f.flush()
+        # Seat by seat, so that several cores finish one sitting sooner.
+        seats = pool.map(one_seat, [(*job, us) for job in todo for us in range(6)])
+        for job in todo: f.write(json.dumps(one_set(job, [next(seats) for _ in range(6)])) + '\n'); f.flush()
 
 T95 = [12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.20, 2.18, 2.16, 2.14, 2.13, 2.12, 2.11, 2.10, 2.09, 2.09, 2.08, 2.07, 2.07, 2.06, 2.06, 2.06, 2.05, 2.05, 2.05]
 def interval(x):
@@ -351,16 +371,35 @@ def interval(x):
     if n < 2: return m, math.inf
     return m, (T95[n - 2] if n <= 30 else 1.96 + 2.5 / n) * (sum((a - m) ** 2 for a in x) / (n - 1) / n) ** .5
 
-def report(logs):
+def load(logs):
     rows = {}
     for p in logs:
         for d in map(json.loads, open(p)): rows[d['kind'], d['player'], d['reach'], d['speed'], d['seed'], d['set']] = d
+    return rows
+
+def cost(logs):
+    """Every part after the first change, against the same cards and the same style with players who never changed."""
+    rows = load(logs)
+    for kind, player in sorted({(k[0], k[1]) for k in rows if '/' not in k[0] and k[0] in TURNS}):
+        _, every, turn = styles(kind); mine = {k[2:]: d for k, d in rows.items() if k[:2] == (kind, player)}
+        for style in dict.fromkeys(turn[1:]):
+            at = [n for n in range(1, len(turn)) if turn[n] == style]; mean = lambda d: sum(d['parts'][n] for n in at) / len(at)
+            same = {k[2:]: d for k, d in rows.items() if k[:2] == (f'{kind}/{style}', player)}; both = sorted(set(mine) & set(same))
+            if not both: continue
+            said = lambda x: '{:.0f} ± {:.0f}'.format(*interval(x))
+            print(f'{kind} {player}, {len(both)} sittings, {len(at) * every * 6 * len(both)} hands as {style} after a change: {said([mean(mine[k]) for k in both])} bb/100; '
+                  f'{style} all along {said([mean(same[k]) for k in both])}; the change cost {said([mean(same[k]) - mean(mine[k]) for k in both])}')
+
+def whole(d): return d.get('all', (d['first'] + d['second']) / 2)    # older logs have halves only
+
+def report(logs):
+    rows = load(logs)
     for key in sorted({k[:4] for k in rows}):
         part = [d for k, d in sorted(rows.items()) if k[:4] == key]
         said = lambda x: '{:6.0f} ± {:3.0f}'.format(*interval(x))
-        line = f'{key[0]:9} {key[1]}{f" reach {key[2]}" if key[2] else ""} {key[3]}: {len(part) * 6 * HANDS} hands, {said([(d["first"] + d["second"]) / 2 for d in part])} bb/100'
-        if key[0] == 'switcher': line += f'; first half {said([d["first"] for d in part])}, second {said([d["second"] for d in part])}'
-        line += '; by depth ' + ', '.join(f'{b}: {said([(d["first"] + d["second"]) / 2 for d in part if d["depth"] == b])}' for b in sorted({d['depth'] for d in part}))
+        line = f'{key[0]:9} {key[1]}{f" reach {key[2]}" if key[2] else ""} {key[3]}: {len(part) * 6 * styles(key[0])[0]} hands, {said([whole(d) for d in part])} bb/100'
+        if key[0].partition('/')[0] in TURNS: line += f'; before the first change {said([d["first"] for d in part])}, after it {said([d["second"] for d in part])}'
+        line += '; by depth ' + ', '.join(f'{b}: {said([whole(d) for d in part if d["depth"] == b])}' for b in sorted({d['depth'] for d in part}))
         print(line + f'; {sum(d["turns"] for d in part)} turns, {sum(d["blind"] for d in part)} blind, {sum(d["illegal"] for d in part)} illegal')
 
 def check():
@@ -385,6 +424,7 @@ def main():
     a = sys.argv[1:]
     if a[:1] == ['check']: check()
     elif a[:1] == ['report'] and len(a) > 1: report(a[1:])
+    elif a[:1] == ['cost'] and len(a) > 1: cost(a[1:])
     elif a[:1] == ['play'] and len(a) >= 6: play(a[1], a[2], int(a[3]), int(a[4]), a[5], int(a[6]) if len(a) > 6 else int(os.environ.get('CORES', 3)), int(a[7]) if len(a) > 7 else 0)
     else: sys.exit(__doc__)
 if __name__ == '__main__': main()

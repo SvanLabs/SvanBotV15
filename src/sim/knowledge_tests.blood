@@ -1,0 +1,88 @@
+/// Made-up hands and decisions. Alfa is ours.
+namespace svan.sim.knowledge
+
+/// Alfa opens on the button, the big blind calls; on the flop alfa bets again, is raised after a check and gives up.
+const HAND: str = r#"{"deal":{"btn":0,"seats":[[0,"Alfa",1000,0],[1,"bravo",990,10],[2,"charlie",980,20]]},"bb":20,"b":"Kh7d4s","a":[[0,"r",60],[1,"f",0],[2,"c",40],[2,"x",0],[0,"r",70],[2,"r",210],[0,"f",0]],"cuts":[3],"sd":{},"won":[2],"id":"h1","v":"v1"}"#
+const THOUGHTS: str = r#"{"hand":"h1","think":{"move":"raise 60","win":0.5,"options":[["call",5,2],["raise 60",12,3]]}}
+{"hand":"h1","think":{"move":"raise 70","win":0.4,"options":[["check",20,2],["raise 70",31,3]]}}
+{"hand":"h1","think":{"move":"fold","win":0.2,"options":[["fold",0,0],["call",-30,3]]}}
+"#
+
+test "a decision knows its kind of spot, its price and what came of it" {
+    let all = known("$HAND\n", THOUGHTS, ["alfa"])
+    assert all.len() == 3
+    let open = all[0]
+    assert open.kinds == ["open, button"]
+    assert open.place == "button" && open.against == "" && open.players == 3 && open.pot == 30 && open.price == 20
+    // All of the 130 chips went in from here on, and none came back.
+    assert open.got == -130.0 && open.said == 12.0 && open.lead == 7.0
+    let bet = all[1]
+    assert bet.kinds.contains("continuation bet") && bet.kinds.contains("dry board, raise") && bet.kinds.contains("under 50 big blinds, raise")
+    assert bet.got == -70.0 && bet.pot == 130
+    let fold = all[2]
+    // A check-raise of theirs, a fold of ours: nothing more is lost.
+    assert fold.kinds.contains("flop against a bet, fold") && fold.against == "charlie" && fold.price == 140
+    assert fold.got == 0.0 && fold.said == 0.0
+}
+
+fn board(text: str) -> str {
+    let cards = svan.poker.parse_cards(std.bytes.of_str(text).view_of()) ?? []
+    texture(cards.view_of()).clone()
+}
+
+test "places and boards" {
+    assert place(3, 3, 6) == "button" && place(4, 3, 6) == "small blind" && place(5, 3, 6) == "big blind"
+    assert place(0, 3, 6) == "first" && place(1, 3, 6) == "middle" && place(2, 3, 6) == "cutoff"
+    // Two players: the button is the small blind.
+    assert place(1, 1, 2) == "small blind" && place(0, 1, 2) == "big blind"
+    assert board("Kh7d4s") == "dry" && board("KhKd4s") == "paired" && board("Kh7h4h") == "three of a suit" && board("9h7d6s") == "connected"
+}
+
+/// `n` decisions of one kind, a hand each, whose result swings by 400 chips around `got`.
+fn made(kind: str, n: u64, said: f64, got: f64, seed: u64) -> Vec<Known> {
+    let r = svan.poker.Rng.new(seed)
+    let out: Vec<Known> = []
+    for i in 0..n {
+        let swing: f64 = if r.below(2) == 0 { 400.0 } else { -400.0 }
+        out.push(Known {
+            id: "$kind $i", at: 0, bot: "alfa", version: "v", against: "", kinds: [kind.clone()], place: "button", street: 1, did: 3, players: 2,
+            deep: 100.0, pot: 100, price: 0, added: 50, win: 0.5, said, got: got + swing, lead: 1.0,
+        })
+    }
+    out
+}
+
+test "a planted leak is found, and luck alone is not one" {
+    // Forty kinds that bring what they said, seen in a hundred reports: at most a handful cry wolf.
+    let false_ones: u64 = 0
+    for day in 0u64..100u64 {
+        let all: Vec<Known> = []
+        for k in 0u64..40u64 { for x in made("kind $k", 100, 20.0, 20.0, day * 40 + k + 1) { all.push(x.clone()) } }
+        for r in rows(all) { if !r.leak.is_empty() {
+            false_ones += 1
+            break
+        } }
+    }
+    assert false_ones <= 11
+    let all = made("good", 400, 20.0, 20.0, 7)
+    for x in made("loses", 400, 20.0, -110.0, 8) { all.push(x.clone()) }
+    for x in made("promises", 400, 200.0, 60.0, 9) { all.push(x.clone()) }
+    for r in rows(all) {
+        let want: str = if r.kind == "loses" { "worse than folding" } else if r.kind == "promises" { "less than said" } else { "" }
+        assert r.leak == want
+    }
+}
+
+test "decisions of one hand are one piece of evidence" {
+    let one = made("a", 100, 0.0, 0.0, 3)
+    let error = rows(one)[0].got_error
+    // The same hands, each decision ten times: nothing new was learned.
+    let many: Vec<Known> = []
+    for k in one { for i in 0..10 { many.push(k.clone()) } }
+    let r = rows(many)[0]
+    assert r.count == 1000 && r.hands == 100 && (r.got_error - error).abs() < 0.001
+}
+
+test "far is the normal quantile" {
+    assert (far(0.025) - 1.96).abs() < 0.001 && (far(0.0005) - 3.2905).abs() < 0.001
+}

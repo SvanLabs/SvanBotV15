@@ -203,7 +203,7 @@ priv fn shown_by(hand: std.json.Value, seat: i64) -> str {
 
 /// Adds one logged hand to `people`, by lower-case name. A line that is not a hand counts for nothing.
 pub fn count_hand(mut people: Map<str, Profile>, line: str) {
-    let s = try { play(std.json.Value.parse(line)?)? } catch { _ => return }
+    let s = try { play(std.json.Value.parse(line)?)? } catch { std.json.Bad { .. } | NotFound { .. } => return }
     for t in s.who {
         let at = people.ensure(t.name.clone(), Profile {})
         people.with_value_mut(at) { mut p => p.add(t.one) }

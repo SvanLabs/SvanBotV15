@@ -111,6 +111,24 @@ test "standings keep the leaders and our bots, and a new season starts the race 
     assert k.race.points.is_empty()
 }
 
+test "standings clamp huge rebuys and scores before won calculation" {
+    let k = Known {}
+    let board = std.json.Value.parse(r#"[{"rank":1,"bot_name":"huge","score":99999999999999,"rebuys":99999999999999}]"#)?
+    k.take(std.json.Value.parse(r#"{"season_number":20}"#)?, [board], 2_000_000)
+    let season = k.season.clone() ?? fail std.NotFound {}
+    assert season.top.len() == 1 && season.top[0].rebuys == 1_000_000_000 && season.top[0].score == 1_000_000_000_000
+}
+
+test "answer and picture include security and immutable font caching headers" {
+    let r = answer(200, "text/plain", "ok")
+    assert r.header("cross-origin-opener-policy") == .Some("same-origin")
+    assert r.header("cross-origin-resource-policy") == .Some("same-origin")
+    assert r.header("permissions-policy") == .Some("camera=(), microphone=(), geolocation=()")
+    let font = picture(Picture { path: "/saira.woff2", kind: "font/woff2", bytes: [] })
+    assert font.header("cross-origin-resource-policy") == .Some("same-origin")
+    assert font.header("cache-control") == .Some("public, max-age=604800, immutable")
+}
+
 test "signing in: a wrong key gets nothing, the right one shows the cards" {
     provide { std.sys.Host } {
         let fs = std.r#test.TempDir.with_prefix("web")?
@@ -215,7 +233,7 @@ test "signing out everywhere ends older sign-ins, and the log tells who came wit
             std.sys.Clock.TestControl.advance(std.time.seconds(5))
             assert http.call(.Post, "/signout-everywhere", mine, "").status == 202
             assert http.call(.Get, "/api/doors", mine).status == 403 && http.call(.Get, "/api/hands", mine).status == 403
-            assert owner_topic(data) != "owner 0"
+            assert owner_topic(data, 0) != "owner 0 0"
             let text = std.sys.Fs.read_text("$data/web/doors.jsonl")?
             assert !text.contains(KEY) && !text.contains("svan15") && text.contains("out everywhere")
             // Signing in again works.

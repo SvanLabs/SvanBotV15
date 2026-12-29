@@ -80,3 +80,17 @@ test "a file that is no atlas, or a cut one, is not taken for one" {
         assert Atlas.read(c, "cut.bin").is_none()
     }
 }
+
+test "a table of boards that does not fit on the disk leaves no piece behind to keep it full" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Every byte written to this device fails as on a full disk.
+        std.sys.Fs.symlink("/dev/full", "${dir.path()}/boards.bin.tmp")?
+        let a = Atlas { keys: [[], [], []], best: [[], []], now: [[], [], []], moved: [] }
+        let full = false
+        try { a.write("${dir.path()}/boards.bin")? } catch { std.sys.IoError { .. } => { full = true } }
+        assert full && std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}

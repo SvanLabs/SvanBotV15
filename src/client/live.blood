@@ -26,11 +26,6 @@ pub struct Settings {
     pub version: str = "",
 }
 
-/// The venue allows 10 connects a minute for all our bots together.
-const FIRST_BACKOFF_S: u64 = 7
-const MAX_BACKOFF_S: u64 = 120
-/// A connection this old was a good one: start the backoff over.
-const STABLE_NS: u64 = 60_000_000_000
 /// How long a send may block before the socket counts as dead.
 const SEND_NS: u64 = 10_000_000_000
 /// The largest message taken from the venue. Real ones are a few kilobytes; a bigger one than this
@@ -47,12 +42,6 @@ const SCORE_NS: u64 = 120_000_000_000
 /// While resting we say so this often.
 const RESTED_S: u64 = 10
 
-/// Seconds to wait after the n-th refused key (n from 1): a passing fault clears in a few tries,
-/// a wrong key then waits an hour.
-pub fn auth_wait_s(refusals: u64) -> u64 {
-    if refusals == 1 { 15 } else if refusals == 2 { 60 } else if refusals == 3 { 300 } else { 3600 }
-}
-
 priv fn say(bot: str, what: str) needs { std.sys.Stdio, std.sys.Clock } {
     let t = std.sys.Clock.wall()
     std.sys.Stdio.eprintln("${std.time.format_rfc3339(t)} $bot: $what")
@@ -66,6 +55,7 @@ priv fn asked_to_stop(stop: std.sync.Atomic<bool>) -> bool { stop.load(std.sync.
 struct Player {
     /// The newest table event in what we keep of our seat on disk, -1 at no table.
     kept_seq: i64 = 0,
+    kept_at: u64 = 0,
     /// Our number in the crew.
     i: u64 = 0,
     bot: Bot,
@@ -78,51 +68,84 @@ struct Player {
     saves: bool = true,
     /// How far we have learned from each bot's hand log.
     marks: Map<str, u64> = Map.new<str, u64>(),
+    /// Whether the logs hold hands we have not learned yet, and a memory that could not say how far it had read.
+    behind: bool = false,
+    older: str = "",
 }
 
 /// Save what we know about players this often.
 const SAVE_HANDS: u64 = 25
+/// Learning from the logs goes on this long at a time, so a season of them never holds up the game.
+const STUDY_NS: u64 = 100_000_000
 
 priv fn Player.book_path(p: Player) -> str { "${p.cfg.data_dir}/players-${p.bot.name}.book" }
 
 /// Loads our own memory of players and learns what has come into any bot's log since. Without a memory that
 /// says how far it had read, everything is learned anew: the shipped book (last season and before), then
-/// every log. Last, whatever an older memory knows better. All of it was seen in public at the tables.
+/// every log. Much of that takes minutes, so it goes on beside the game (`catch_up`). All of it was seen
+/// in public at the tables.
 fn Player.remember(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let own = p.book_path()
     let text: str = ""
-    if std.sys.Fs.exists(own) ?? true {
-        text = std.sys.Fs.read_text(own) ?? ""
-        if svan.engine.Book.sound(text) { p.marks = marks_of(text) } else { p.set_aside(own) }
+    let has_own = try { std.sys.Fs.exists(own)? } catch { e => {
+        p.saves = false
+        say(p.bot.name, "cannot check the memory of players, so nothing is saved: $e")
+        false
+    } }
+    if has_own {
+        let read = try { std.sys.Fs.read_text(own)? } catch {
+            std.sys.IoError { kind, path } => {
+                p.saves = false
+                say(p.bot.name, "cannot read the memory of players ($kind $path), so nothing is saved")
+                ""
+            },
+            std.Malformed { .. } => {
+                p.set_aside(own)
+                ""
+            },
+        }
+        if p.saves {
+            text = read
+            if svan.engine.Book.sound(text) { p.marks = marks_of(text) } else { p.set_aside(own) }
+        }
     }
     if p.marks.len() > 0 { p.engine.load(text) } else {
         p.engine.fill(std.sys.Fs.read_text(p.cfg.seed_book) ?? "")
-        p.catch_up()
-        // What an older memory knows better, and of a damaged one the lines that are whole.
-        p.engine.fill(text)
+        p.older = text
     }
+    p.behind = true
     p.catch_up()
+    // Nothing has been published yet, so this is still the last picture before the restart.
+    p.session.recall(std.sys.Fs.read_text(p.view_path()) ?? "")
+    p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000, now_ms())
+}
+
+/// Every log is learned: last, whatever an older memory or our other bots know better.
+priv fn Player.caught_up(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    p.behind = false
+    // What an older memory knows better, and of a damaged one the lines that are whole.
+    p.engine.fill(p.older)
+    p.older = ""
     let others: Vec<str> = [p.cfg.seed_book.clone()]
     let entries = std.sys.Fs.list(p.cfg.data_dir) ?? []
     for e in entries {
         if e.name.starts_with("players-") && e.name.ends_with(".book") { others.push("${p.cfg.data_dir}/${e.name}") }
     }
     for path in others {
-        try { p.engine.fill(std.sys.Fs.read_text(path)?) } catch { _ => say(p.bot.name, "no memory of players read from $path") }
+        try { p.engine.fill(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => say(p.bot.name, "no memory of players read from $path") }
     }
     say(p.bot.name, "knows ${p.engine.known().1} players")
-    // Nothing has been published yet, so this is still the last picture before the restart.
-    p.session.recall(std.sys.Fs.read_text(p.view_path()) ?? "")
-    p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000, now_ms())
 }
 
 priv fn Player.running_path(p: Player) -> str { "${p.cfg.data_dir}/running-${p.bot.name}.json" }
 
-/// Keeps the running hand on disk, when something in it is new.
+/// Keeps the running hand on disk, when something in it is new or five seconds passed.
 priv fn Player.keep_running(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let seq = if p.session.seat.table.is_empty() { -1 } else { p.session.seat.seq }
-    if seq == p.kept_seq && seq < 0 { return }
+    let now = now_ms()
+    if seq == p.kept_seq && (seq < 0 || now - p.kept_at < 5_000) { return }
     p.kept_seq = seq
+    p.kept_at = now
     let text = p.session.running(std.sys.Clock.wall().ns / 1_000_000)
     try { replace_private(p.running_path(), text, false)? } catch { e => say(p.bot.name, "running hand: $e") }
 }
@@ -144,14 +167,21 @@ priv fn Player.set_aside(mut p: Player, own: str) needs { std.sys.Fs, std.sys.St
     }
 }
 
-/// Learns the hands that came into our bots' logs since the last time.
+/// Learns the hands that came into our bots' logs since the last time, for `STUDY_NS` at most.
 fn Player.catch_up(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let me: Vec<str> = [std.text.lower(p.bot.name), std.text.lower(p.session.called)]
-    try { let _ = learn_logs(mut p.engine, mut p.marks, p.cfg.data_dir, "hands-${p.bot.name}.jsonl", me)? } catch { e => say(p.bot.name, "reading the hand logs: $e") }
+    if !p.session.profile.is_empty() { me.push(std.text.lower(p.session.profile)) }
+    let until = std.perf.now_ns() + STUDY_NS
+    let whole: bool = try { learn_logs(mut p.engine, mut p.marks, p.cfg.data_dir, "hands-${p.bot.name}.jsonl", me, until)?.1 } catch { e => {
+        say(p.bot.name, "reading the hand logs: $e")
+        false
+    } }
+    if !whole { p.behind = true } else if p.behind { p.caught_up() }
 }
 
 fn Player.save(p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    if !p.saves { return }
+    // Half of what an older memory knew must not be taken for all of it.
+    if !p.saves || p.behind { return }
     let text = p.engine.save()
     text.push(marks_text(p.marks))
     try { replace_private(p.book_path(), text, true)? } catch { e => say(p.bot.name, "saving players: $e") }
@@ -177,50 +207,43 @@ pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<
     if svan.engine.Atlas.read(svan.engine.Combos.new(), boards_path(p.cfg)) is .Some(table) { p.engine.look_up(move table) }
     else { say(p.bot.name, "no table of boards: every board is ranked anew, which is slower") }
     p.remember()
-    let backoff = FIRST_BACKOFF_S
-    let refusals: u64 = 0
-    while !asked_to_stop(stop) {
-        if !may_play(crew, i) || paused(p.cfg.data_dir) {
-            // Our chips still count on the website.
-            if p.session.bank.is_none() { p.look_up_score() }
-            while !asked_to_stop(stop) && (!may_play(crew, i) || paused(p.cfg.data_dir)) {
-                p.session.trouble = if paused(p.cfg.data_dir) { PAUSED.clone() } else { RESTING.clone() }
-                // Said again and again, else the website takes us for switched off.
+    let door = Door {}
+    loop {
+        let resting = paused(p.cfg.data_dir)
+        let next = std.sync.Mutex.with(crew) { mut c => door.next(mut c, i, asked_to_stop(stop), resting, now_ms()) }
+        match next {
+            .Stop => break,
+            .Rest => p.rest(stop, crew),
+            .Wait => pause(1, stop),
+            .Dial => {
+                let started = now_ms()
+                let why = p.connection(stop, crew)
+                // The newest reason, unless the venue itself just gave one.
+                if p.session.trouble.is_empty() { p.session.trouble = why.clone() }
                 p.publish(false)
-                for _ in 0..RESTED_S { if !asked_to_stop(stop) && (!may_play(crew, i) || paused(p.cfg.data_dir)) { pause(1, stop) } }
-            }
-            p.session.trouble = ""
-            continue
+                p.save()
+                say(p.bot.name, "connection ended: $why")
+                let end: End = if why == "resting" { .Resting } else if p.session.needs_pro { .NeedsPro } else if p.session.auth_failed { .BadKey } else { .Lost }
+                p.session.needs_pro = false
+                p.session.auth_failed = false
+                let wait = std.sync.Mutex.with(crew) { mut c => door.closed(mut c, i, end, started, now_ms()) }
+                if end == End.BadKey { say(p.bot.name, "the venue rejects this key: trying again in $wait s") }
+            },
         }
-        let started = std.sys.Clock.now()
-        let why = p.connection(stop, crew)
-        // The newest reason, unless the venue itself just gave one.
-        if p.session.trouble.is_empty() { p.session.trouble = why.clone() }
-        p.publish(false)
-        p.save()
-        say(p.bot.name, "connection ended: $why")
-        // Rested on purpose, so back at once when it is over.
-        if why == "resting" { continue }
-        if std.sys.Clock.now() - started > STABLE_NS {
-            backoff = FIRST_BACKOFF_S
-            refusals = 0
-        }
-        if p.session.needs_pro {
-            // Another bot's turn. If there is none, the wait below keeps us from knocking on.
-            p.session.needs_pro = false
-            std.sync.Mutex.with(crew) { mut c => c.bar(i) }
-            if !may_play(crew, i) { continue }
-        }
-        if p.session.auth_failed {
-            // A passing fault may clear soon; a wrong key is tried less and less often.
-            refusals += 1
-            backoff = auth_wait_s(refusals)
-            say(p.bot.name, "the venue rejects this key: trying again in $backoff s")
-            p.session.auth_failed = false
-        }
-        pause(backoff, stop)
-        backoff = std.num.min(backoff * 2, MAX_BACKOFF_S)
     }
+}
+
+/// Sits out until we may play again.
+priv fn Player.rest(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+    // Our chips still count on the website.
+    if p.session.bank.is_none() { p.look_up_score() }
+    while !asked_to_stop(stop) && (!may_play(crew, p.i) || paused(p.cfg.data_dir)) {
+        p.session.trouble = if paused(p.cfg.data_dir) { PAUSED.clone() } else { RESTING.clone() }
+        // Said again and again, else the website takes us for switched off.
+        p.publish(false)
+        for _ in 0..RESTED_S { if !asked_to_stop(stop) && (!may_play(crew, p.i) || paused(p.cfg.data_dir)) { pause(1, stop) } }
+    }
+    p.session.trouble = ""
 }
 
 /// How to call the venue. `local` is for tests: without encryption, on this computer.
@@ -276,6 +299,11 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
         }
         let wake = p.session.seat.due * 1_000_000
         let deadline = std.num.clamp(wake, now + 50_000_000, now + 5_000_000_000)
+        if p.behind {
+            p.catch_up()
+            // Only a look at the socket, then on with the logs.
+            deadline = std.sys.Clock.now() + 1_000_000
+        }
         let event: Option<http.WsEvent> = try {
             ws.next_event(deadline)?
         } catch {
@@ -290,7 +318,7 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
             match ev {
                 .Message(msg) => if msg is .Text(text) {
                     if p.cfg.wire || heard - opened < EARLY_NS { p.note_wire(text) }
-                    p.session.ours = roll_call(crew, p.session.called.lower())
+                    p.session.ours = roll_call(crew, p.session.called.lower(), p.session.profile.lower())
                     outs = p.session.handle(text, now_ms())
                 },
                 .Closed(_) => return "closed by the venue",
@@ -305,10 +333,11 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
 
 priv fn may_play(crew: std.sync.Mutex<Crew>, i: u64) -> bool { std.sync.Mutex.with(crew) { mut c => c.may_play(i) } }
 
-/// Adds `me` to our bots' names and returns them all.
-priv fn roll_call(crew: std.sync.Mutex<Crew>, me: str) -> Vec<str> {
+/// Adds `me` and optional `profile` to our bots' names and returns them all.
+priv fn roll_call(crew: std.sync.Mutex<Crew>, me: str, profile: str) -> Vec<str> {
     std.sync.Mutex.with(crew) { mut c =>
         if !me.is_empty() && !c.called.contains(me) { c.called.push(me.clone()) }
+        if !profile.is_empty() && !c.called.contains(profile) { c.called.push(profile.clone()) }
         c.called.clone()
     }
 }
@@ -354,7 +383,12 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> O
                     }
                     next.append_move(answer)
                 },
-                .Done(record) => p.finished(move record),
+                .Done(record, hole, net) => {
+                    p.finished(move record, hole, net)
+                    // Only what is known of everyone in public goes into this.
+                    let worth = p.engine.table_worth(p.session.others(), p.session.stack())
+                    next.append_move(p.session.weigh(worth, now_ms()))
+                },
                 .Balance => {
                     if p.season_entry() is .Some(entry) {
                         next.append_move(p.session.balance(entry.balance, now_ms()))
@@ -370,9 +404,9 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> O
     .None
 }
 
-priv fn Player.finished(mut p: Player, move record: svan.api.Record) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+priv fn Player.finished(mut p: Player, move record: svan.api.Record, hole: str, net: Option<i64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let path = "${p.cfg.data_dir}/hands-${p.bot.name}.jsonl"
-    let from = Source { id: p.session.table.done.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: p.session.hole_text(), net: p.session.last_net }
+    let from = Source { id: p.session.table.done.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: hole.clone(), net }
     // From the log we learn our own hand and what the others have seen meanwhile.
     try {
         history_append(path, record, from)?
@@ -403,6 +437,8 @@ priv fn Player.publish(p: Player, online: bool) needs { std.sys.Fs, std.sys.Stdi
 /// on the disk before it takes the old one's place, so a power cut leaves one of the two whole.
 priv fn replace_private(path: str, text: str, lasting: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let next = "$path.tmp"
+    // On a full disk every piece left behind takes room from the logs.
+    errdefer { std.sys.Fs.remove(next) ?? () }
     {
         let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), std.sys.OpenHow.Truncate, 384)?
         defer std.sys.Fs.close_quiet(move fd)

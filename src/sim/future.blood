@@ -22,7 +22,7 @@ fn door(hands: [svan.api.Record], name: str, holes: [str], from: u64, peek: bool
         let hero: u8 = 255
         for p in h.players { if p.name.lower() == name { hero = p.seat } }
         let hole = svan.poker.parse_cards(holes[n]) ?? []
-        if peek { e.learn(h.clone()) }
+        if peek { e.learn(h) }
         if n >= from && hero != 255 && hole.len() == 2 {
             if svan.engine.Replay.start(h.players, h.button, h.big_blind) is .Some(r) {
                 let t = r.t
@@ -48,7 +48,7 @@ fn door(hands: [svan.api.Record], name: str, holes: [str], from: u64, peek: bool
                 }
             }
         }
-        if !peek { e.learn(h.clone()) }
+        if !peek { e.learn(h) }
     }
     out
 }

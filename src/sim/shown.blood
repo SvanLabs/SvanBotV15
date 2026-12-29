@@ -1,0 +1,219 @@
+/// Do players really hold what the bot thinks they hold? At a showdown it can be seen:
+/// `target/shown hands.jsonl models LAST [NAME...]`: hands oldest first, nets that have not learned from the last `LAST`, and our
+/// own names, which are left out.
+///
+/// Whether a hand comes to a showdown hangs on what everybody did, and the bot has seen all of that. So at the end of the betting
+/// its estimate must fit the cards that are turned over, without any correction for hands nobody saw. Only showdowns where everyone
+/// still in had to show count; where somebody threw their cards away unseen, the rest would be a crooked sample.
+///
+/// Three questions: how likely the real cards were thought to be, against every pair of cards alike and against the estimate from
+/// before the flop alone; whether the estimate is as wide as it should be; and whether players are stronger or weaker than thought.
+namespace svan.sim.shown
+
+/// One player who showed.
+@derive(Copy)
+pub struct Seen {
+    /// Hand number, so that players of one hand count as one piece of evidence.
+    pub hand: u64
+    /// Log of the chance given to the real cards: at the end, from before the flop alone, and with all pairs alike.
+    pub at_end: f64
+    pub before: f64
+    pub alike: f64
+    /// The chance given to all pairs thought likelier than the real one, half of those thought just as likely added. Even between
+    /// 0 and 1 when the estimate is as wide as it should be; often near 1 when it is too narrow.
+    pub depth: f64
+    /// The chance given to pairs that make less than the real one on the full board, half the equal ones added. 0.5 on average.
+    pub strength: f64
+    /// How many bits wide the estimate was (its entropy).
+    pub wide: f64
+    /// What the player did last: 0 checked it down, 1 called, 2 bet or raised, 3 all-in as a raise. The street of it, and the
+    /// chips of a last raise against the pot before it.
+    pub did: u64
+    pub street: u64
+    pub size: f64
+}
+
+/// What the estimate `weight` says of the real pair `held` on `board`, among pairs without `dead` cards.
+pub fn weigh(c: svan.engine.Combos, weight: [f32], dead: u64, held: u64, worth: [u32]) -> (f64, f64, f64, f64) {
+    let all: f64 = 0.0
+    let likelier: f64 = 0.0
+    let weaker: f64 = 0.0
+    for h in 0..svan.engine.COMBOS {
+        if c.mask[h] & dead != 0 { continue }
+        let w = weight[h].to_f64()
+        all += w
+        if weight[h] > weight[held] { likelier += w } else if weight[h] == weight[held] { likelier += w * 0.5 }
+        if worth[h] < worth[held] { weaker += w } else if worth[h] == worth[held] { weaker += w * 0.5 }
+    }
+    let bits: f64 = 0.0
+    for h in 0..svan.engine.COMBOS {
+        let p = weight[h].to_f64() / all
+        if c.mask[h] & dead == 0 && p > 0.0 { bits -= p * std.f64.log2(p) }
+    }
+    (std.f64.ln(std.f64.max(weight[held].to_f64() / all, 1.0e-9)), likelier / all, weaker / all, bits)
+}
+
+struct Case {
+    record: svan.api.Record
+    looks: [[f32; 19]; 6]
+    leans: Vec<svan.engine.Lean>
+}
+
+fn study(b: svan.engine.Brain, h: Case, number: u64, ours: Vec<str>) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    let n = h.record.players.len()
+    let .Some(r) = svan.engine.Replay.start(h.record.players, h.record.button, h.record.big_blind) else { return out }
+    let k = svan.engine.Track.new(b, r.t, h.looks, 5)
+    k.know(h.leans.view_of())
+    let last: Vec<(u64, u64, f64)> = []
+    for _ in 0..n { last.push((0, 0, 0.0)) }
+    let first: Vec<f32> = []
+    for x in 0..h.record.acts.len() {
+        let a = h.record.acts[x]
+        while k.g.t.street < a.street.to_u64() {
+            if k.g.t.actor != k.g.t.n || h.record.board.len() < k.g.t.street + 3 { return out }
+            if k.g.t.street == 0 { first = k.weight.clone() }
+            k.street(b, h.record.board.view_of()[0..k.g.t.street + 3], 48)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i { return out }
+        let to = k.g.t.street_in[i] + a.added.to_i32()
+        let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
+        let pot = k.g.t.pot.to_f64()
+        if did == 2 { last[i] = (if a.added.to_i32() >= k.g.t.stack[i] { 3 } else { 2 }, a.street.to_u64(), a.added.to_f64() / std.f64.max(pot, 1.0)) }
+        else if did == 1 && a.added > 0 { last[i] = (1, a.street.to_u64(), a.added.to_f64() / std.f64.max(pot, 1.0)) }
+        else if did == 1 && a.street > 0 { last[i] = (0, a.street.to_u64(), 0.0) }
+        k.act(b, did, to)
+    }
+    if h.record.board.len() != 5 || k.g.t.actor != k.g.t.n { return out }
+    if first.is_empty() { first = k.weight.clone() }
+    let held: Vec<u64> = []
+    let left: u64 = 0
+    for i in 0..n {
+        let hole: u64 = 9999
+        for s in h.record.shown { if s.cards.len() == 2 && r.at[s.seat.to_u64()].to_u64() == i { hole = b.combos.of(s.cards[0], s.cards[1]) } }
+        held.push(hole)
+        if k.g.t.live(i) {
+            left += 1
+            if hole == 9999 { return out }
+        }
+    }
+    if left < 2 { return out }
+    let board = svan.poker.set_of(h.record.board)
+    let worth: Vec<u32> = []
+    for c in 0..svan.engine.COMBOS { worth.push(if b.combos.mask[c] & board != 0 { 0 } else { svan.poker.evaluate(board | b.combos.mask[c]) }) }
+    for i in 0..n {
+        if !k.g.t.live(i) || ours.contains(std.text.lower(h.record.players[i].name)) { continue }
+        // What everybody at the table could see: the board. The others' cards were not known.
+        let row = i * svan.engine.COMBOS
+        let now = weigh(b.combos, k.weight.view_of()[row..row + svan.engine.COMBOS], board, held[i], worth)
+        let early = weigh(b.combos, first.view_of()[row..row + svan.engine.COMBOS], board, held[i], worth)
+        let l = last[i]
+        out.push(Seen { hand: number, at_end: now.0, before: early.0, alike: -std.f64.ln(1081.0), depth: now.1, strength: now.2, wide: now.3, did: l.0, street: l.1, size: l.2 })
+    }
+    out
+}
+
+/// Mean of `f` and half its 95% interval, players of one hand taken together.
+pub fn mean_of(all: [Seen], f: (Seen) -> f64) -> (f64, f64) {
+    if all.len < 2 { return (0.0, 0.0) }
+    let sum: f64 = 0.0
+    for s in all { sum += f(s) }
+    let mean = sum / all.len.to_f64()
+    let square: f64 = 0.0
+    let part: f64 = 0.0
+    for i in 0..all.len {
+        part += f(all[i]) - mean
+        if i + 1 == all.len || all[i + 1].hand != all[i].hand {
+            square += part * part
+            part = 0.0
+        }
+    }
+    (mean, 1.96 * std.f64.sqrt(square) / all.len.to_f64())
+}
+
+priv fn hundredths(x: f64) -> str {
+    let n = std.f64.round(x.abs() * 100.0).to_i64()
+    let part = n % 100
+    let sign: str = if x < 0.0 && n > 0 { "-" } else { "" }
+    let zero: str = if part < 10 { "0" } else { "" }
+    "$sign${n / 100}.$zero$part"
+}
+
+pub fn row(name: str, all: [Seen]) -> str {
+    if all.len < 30 { return "$name: ${all.len} times, too few\n" }
+    let gain = mean_of(all, { s => s.at_end - s.alike })
+    let flop = mean_of(all, { s => s.at_end - s.before })
+    let strong = mean_of(all, { s => s.strength })
+    let deep = mean_of(all, { s => if s.depth > 0.9 { 1.0 } else { 0.0 } })
+    let bits = mean_of(all, { s => s.wide })
+    let mark: str = if strong.0 - strong.1 > 0.5 { "  <-- stronger than thought" } else if strong.0 + strong.1 < 0.5 { "  <-- weaker than thought" } else { "" }
+    "$name: ${all.len} times, better than chance by ${hundredths(gain.0)} ± ${hundredths(gain.1)}, than before the flop by ${hundredths(flop.0)} ± ${hundredths(flop.1)}, strength ${hundredths(strong.0)} ± ${hundredths(strong.1)}, in the unlikeliest tenth ${hundredths(deep.0 * 100.0)}% ± ${hundredths(deep.1 * 100.0)}, ${hundredths(bits.0)} bits wide$mark\n"
+}
+
+pub fn report(all: Vec<Seen>) -> str {
+    let out = "${all.len()} players showed where all had to. Nats a player; strength is 0.50 and the unlikeliest tenth 10% when the estimate is right; all pairs alike is 10.08 bits wide.\n"
+    out.push(row("everyone", all))
+    let did: [str; 4] = ["checked it down", "called last", "bet or raised last", "all-in last"]
+    for d in 0u64..4u64 {
+        let some: Vec<Seen> = []
+        for s in all { if s.did == d { some.push(s) } }
+        out.push(row(did[d], some))
+    }
+    let streets: [str; 4] = ["before the flop", "on the flop", "on the turn", "on the river"]
+    for t in 0u64..4u64 { for raised in [false, true] {
+        let some: Vec<Seen> = []
+        for s in all { if s.street == t && s.did > 0 && (s.did >= 2) == raised { some.push(s) } }
+        let how: str = if raised { "raise" } else { "call" }
+        out.push(row("last $how ${streets[t]}", some))
+    } }
+    let edges: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 1.0e9]
+    let sizes: [str; 4] = ["up to half the pot", "half to one pot", "one to two pots", "over two pots"]
+    for raised in [false, true] { for i in 0u64..4u64 {
+        let some: Vec<Seen> = []
+        for s in all { if s.street > 0 && s.did > 0 && (s.did >= 2) == raised && s.size > edges[i] && s.size <= edges[i + 1] { some.push(s) } }
+        let how: str = if raised { "raised" } else { "called" }
+        out.push(row("$how ${sizes[i]} after the flop", some))
+    } }
+    // How wide: a tenth of the real cards should lie in each tenth of the estimate.
+    let tenth: [u64; 10] = [0; 10]
+    for s in all { tenth[std.num.min((s.depth * 10.0).to_u64(), 9)] += 1 }
+    out.push("likeliest tenth first:")
+    for t in tenth { out.push(" ${hundredths(100.0 * t.to_f64() / std.num.max(all.len(), 1).to_f64())}%") }
+    out.push("\n")
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let last = std.num.parse_u64(args[2]) ?? 4000
+    let ours: Vec<str> = []
+    for i in 3..args.len() { ours.push(std.text.lower(args[i])) }
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let book = svan.engine.Book.new()
+    let cases: Vec<Case> = []
+    for x in 0..hands.len() {
+        if x + last >= hands.len() && hands[x].shown.len() > 1 {
+            let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+            let leans: Vec<svan.engine.Lean> = []
+            for i in 0..std.num.min(hands[x].players.len(), 6) {
+                looks[i] = book.get(hands[x].players[i].name).look()
+                leans.push(book.lean(hands[x].players[i].name))
+            }
+            cases.push(Case { record: hands[x].clone(), looks, leans })
+        }
+        // As the live bot does after each hand: habits, then the person.
+        b.meet_all(mut book, hands[x])
+        book.learn(hands[x])
+    }
+    let jobs: Vec<u64> = []
+    for i in 0..cases.len() { jobs.push(i) }
+    let all: Vec<Seen> = []
+    for v in std.tasks.par_map_dynamic(jobs, 4, { i => study(b, cases[i], i, ours) }) { for s in v { all.push(s) } }
+    std.sys.Stdio.write_out("${hands.len()} hands, ${cases.len()} showdowns among the last $last\n${report(all)}")?
+}

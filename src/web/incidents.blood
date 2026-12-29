@@ -8,7 +8,7 @@ const KEPT: u64 = 200
 
 @derive(std.Json, Eq, Show)
 pub struct Incident {
-    /// "bot NAME", "slow", "safe", "lost", "broken", "copy", "memory", "disk", "update".
+    /// "bot NAME", "slow", "safe", "lost", "broken", "copy-late", "copy-missing", "memory", "disk", "update", "slower", "leak".
     pub kind: str,
     pub what: str,
     pub from: i64,
@@ -87,8 +87,8 @@ pub fn Health.wrong(h: Health, m: Machine, saved: str, now: i64) -> Vec<(str, st
     for (_, n) in h.broken.entries() { broken += n }
     if broken > 0 { out.push(("broken", "$broken broken lines in the records")) }
     if saved_of(saved) is .Some((at, _, missing)) {
-        if now - at > LATE_MS { out.push(("copy", "The nightly copy is late")) }
-        if missing > 0 { out.push(("copy", "$missing lines are missing in the nightly copy")) }
+        if now - at > LATE_MS { out.push(("copy-late", "The nightly copy is late")) }
+        if missing > 0 { out.push(("copy-missing", "$missing lines are missing in the nightly copy")) }
         let room = std.json.Cursor.new(saved).i64_or("room", 0) ?? 0
         if room > 0 && room < 20_000_000_000 { out.push(("disk", "Only ${room / 1_000_000_000} GB left on the disk")) }
     }

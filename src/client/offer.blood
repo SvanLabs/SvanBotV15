@@ -1,6 +1,7 @@
 /// What the venue lets us do on a turn, and how a `Move` is said on the wire.
 namespace svan.client
 
+@derive(Copy)
 pub struct Offer {
     pub can_check: bool = false,
     pub can_call: bool = false,
@@ -56,7 +57,7 @@ pub fn Offer.wire(o: Offer, move_: svan.api.Move) -> Wire {
     match move_ {
         .Fold => o.passive(),
         .Check => o.passive(),
-        .Call => if o.can_call { Wire { action: "call" } } else { o.passive() },
+        .Call => if o.can_call { Wire { action: "call" } } else if !o.can_check && o.all_in > 0 { Wire { action: "all_in" } } else { o.passive() },
         .RaiseTo(to) => o.raise_wire(to),
     }
 }

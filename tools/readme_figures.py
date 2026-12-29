@@ -5,8 +5,8 @@
 
 Standard library only. Text is plain SVG <text> in a system font stack (no font files, no
 fontTools), so the widths are estimates: check each figure after a change.
-Colours are those of src/web/page/page.css (olive and brass); the bird is the symbol "bird"
-in src/web/page/index.html. Every number in the results figure is copied from docs/ or
+Colours are those of src/web/page/page.css (olive and brass). The banner is drawn by
+tools/banner.mjs. Every number in the results figure is copied from docs/ or
 measurements of 27 December 2026; see RESULTS.
 """
 from pathlib import Path
@@ -22,25 +22,14 @@ THEMES = {
     "dark": dict(
         bg="#12160f", panel="#1c2117", lift="#2a3121", edge="#39422d", text="#eef0e4",
         dim="#b3bb9f", brass="#dcb464", moss="#8d9b68", plain="#7d8566", up="#84cd9f",
-        ink="#1d1a0e", bird="#f7f8ef", eye="#12160f", errbar="#eef0e4",
-        sky=("#1b2114", "#566031", "#b1964c"), far="#3d4529", near="#262b1b", sun="#e4b956",
+        ink="#1d1a0e", errbar="#eef0e4",
     ),
     "light": dict(
         bg="#f5f3e8", panel="#fcfbf4", lift="#e9ead8", edge="#c5c9a9", text="#1d2217",
         dim="#4f5741", brass="#8a6418", moss="#5f6e3f", plain="#8c9170", up="#2f7a4f",
-        ink="#fffdf3", bird="#1d2217", eye="#f4f3e4", errbar="#1d2217",
-        sky=("#f4f3e4", "#d9dcb0", "#e3c77f"), far="#9aa36c", near="#6f7a46", sun="#d9a93f",
+        ink="#fffdf3", errbar="#1d2217",
     ),
 }
-
-# The bird from src/web/page/index.html (symbol "bird", viewBox 0 0 64 56).
-BIRD_BODY = (
-    '<path d="M45 34C53 24 38 20 41 11 42 7 46 5 50 7" fill="none" stroke="{c}" stroke-width="6.5" stroke-linecap="round"/>'
-    '<path fill="{c}" d="M2 27C7 32 12 30 17 27 26 22 37 24 43 29 47 32 51 34 51 39 51 49 40 54 27 54 13 54 3 43 2 27Z"/>'
-    '<path fill="none" stroke="#0004" stroke-width="1.6" stroke-linecap="round" d="M12 37C20 42 30 42 38 36M17 44C23 47 30 47 35 44"/>'
-    '<path fill="#f08a3c" d="M52.5 5.5 62 10.5 52 11.5Z"/>'
-    '<circle cx="49.5" cy="7" r="1.1" fill="{e}"/>'
-)
 
 # RESULTS: big blinds per 100 hands, mean and 95% interval, 12,000 hands per row.
 # Measured with svan.sim.rivals on 27 December 2026: table of independent rule players and the
@@ -117,29 +106,6 @@ def box(c, x, y, w, h, title, sub, t):
 
 def arrow(c, x1, y1, x2, y2, t):
     c.line(x1, y1, x2, y2, t["brass"], 2, ' marker-end="url(#arrow)"')
-
-
-def bird(c, x, y, scale, t):
-    c.add(f'<g transform="translate({x} {y}) scale({scale})">' +
-          BIRD_BODY.format(c=t["bird"], e=t["eye"]) + "</g>")
-
-
-def banner(t):
-    c = Canvas(1200, 340, "SvanBot V15: a six-max no-limit hold'em bot for OpenPoker.ai, written from scratch in Blood", t)
-    top, mid, low = t["sky"]
-    c.add(f'<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">'
-          f'<stop offset="0" stop-color="{top}"/><stop offset="0.55" stop-color="{mid}"/>'
-          f'<stop offset="1" stop-color="{low}"/></linearGradient></defs>')
-    c.rect(0, 0, 1200, 340, "url(#sky)")
-    c.add(f'<circle cx="980" cy="118" r="64" fill="{t["sun"]}" opacity="0.9"/>')
-    c.path("M0 245 Q210 190 430 240 T880 232 T1200 240 V340 H0Z", fill=t["far"])
-    c.path("M0 290 Q300 240 620 285 T1200 272 V340 H0Z", fill=t["near"])
-    bird(c, 92, 74, 2.2, t)
-    c.add(f'<text x="272" y="160" font-family="{DISPLAY}" font-size="96" font-weight="700" '
-          f'fill="{t["text"]}">SvanBot<tspan fill="{t["brass"]}"> V15</tspan></text>')
-    c.text(272, 210, "A six-max no-limit hold'em bot for OpenPoker.ai", 25, t["text"])
-    c.text(272, 244, "Written from scratch in Blood, with no third-party code", 19, t["text"])
-    return c.render()
 
 
 def stats(t):
@@ -354,7 +320,7 @@ def results(t):
     return c.render()
 
 
-FIGURES = {"system": system, "banner": banner, "stats": stats, "decide": decide, "updater": updater, "results": results}
+FIGURES = {"system": system, "stats": stats, "decide": decide, "updater": updater, "results": results}
 
 
 def main():

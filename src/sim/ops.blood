@@ -1,0 +1,157 @@
+/// Native Blood operator panel report, matching `tools/ops_panel.py`.
+/// Usage: `blood run --release svan.sim.ops.main -- <data-dir> [--window-min N] [--now-ms MS]`.
+/// Reads `decisions-*.jsonl` only; writes JSON to stdout and never modifies logs or live bots.
+namespace svan.sim.ops
+
+const DEFAULT_WINDOW_MIN: i64 = 60
+
+struct BotPanel {
+    decisions: u64 = 0
+    p50: Option<i64> = .None
+    p95: Option<i64> = .None
+    p99: Option<i64> = .None
+    safe_turns: u64 = 0
+    safe_reasons: Vec<(str, u64)> = []
+    last_decision_at: i64 = 0
+    version: str = ""
+}
+
+priv fn quote(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+priv fn opt_i64_json(v: Option<i64>) -> str {
+    match v {
+        .Some(x) => "$x",
+        .None => "null",
+    }
+}
+
+priv fn percentile(sorted: [i64], pct: u64) -> Option<i64> {
+    if sorted.len == 0 { return .None }
+    let rank = (pct * sorted.len + 99) / 100
+    let idx = if rank == 0 { 0 } else { rank - 1 }
+    .Some(sorted[idx])
+}
+
+priv fn bot_name(file: str) -> str {
+    file["decisions-".len()..file.len() - ".jsonl".len()].clone()
+}
+
+priv fn list_decisions(data_dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let entries = try { std.sys.Fs.list(data_dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if e.name.starts_with("decisions-") && e.name.ends_with(".jsonl") {
+            out.push((bot_name(e.name), "$data_dir/${e.name}"))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn parse_line(line: str) -> Option<(i64, bool, i64, str, str)> {
+    let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return .None }
+    let at: i64 = if v.get_view("at") is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+    let ver: str = if v.get_view("v") is .Some(x) { x.as_str() ?? "" } else { "" }
+    if v.get_view("safe") is .Some(s) {
+        return .Some((at, true, 0, s.as_str() ?? "", ver))
+    }
+    if v.get_view("ms") is .Some(m) {
+        return .Some((at, false, m.as_i64() ?? 0, "", ver))
+    }
+    .Some((at, false, -1, "", ver))
+}
+
+priv fn scan_bot(text: str, since_ms: i64, now_ms: i64) -> BotPanel {
+    let latencies: Vec<i64> = []
+    let reasons = Map.new<str, u64>()
+    let p = BotPanel {}
+    for line in text.lines() {
+        let .Some((at, is_safe, ms, safe_why, ver)) = parse_line(line) else { continue }
+        if at > p.last_decision_at {
+            p.last_decision_at = at
+            if !ver.is_empty() { p.version = ver }
+        }
+        if !(at > since_ms && at <= now_ms) { continue }
+        if is_safe {
+            p.safe_turns += 1
+            let count = (reasons.lookup(safe_why) ?? 0) + 1
+            reasons.insert(safe_why, count)
+        } else if ms >= 0 {
+            p.decisions += 1
+            latencies.push(ms)
+        }
+    }
+    latencies.sort()
+    p.p50 = percentile(latencies.view_of(), 50)
+    p.p95 = percentile(latencies.view_of(), 95)
+    p.p99 = percentile(latencies.view_of(), 99)
+    for (k, v) in reasons.entries() { p.safe_reasons.push((k.clone(), v)) }
+    p.safe_reasons.sort_by { a, b =>
+        let c = b.1.cmp(a.1)
+        if c == std.Ordering.Equal { a.0.cmp(b.0) } else { c }
+    }
+    p
+}
+
+priv fn newest_in(text: str) -> i64 {
+    let best: i64 = 0
+    for line in text.lines() {
+        let .Some((at, _, _, _, _)) = parse_line(line) else { continue }
+        if at > best { best = at }
+    }
+    best
+}
+
+priv fn format_panel(p: BotPanel) -> str {
+    let rs: Vec<str> = []
+    for (k, v) in p.safe_reasons { rs.push("${quote(k)}:$v") }
+    let last_json: str = if p.last_decision_at > 0 { "${p.last_decision_at}" } else { "null" }
+    let ver_json: str = if p.version.is_empty() { "null" } else { quote(p.version) }
+    "{\"decisions\":${p.decisions},\"last_decision_at\":$last_json,\"latency_ms\":{\"p50\":${opt_i64_json(p.p50)},\"p95\":${opt_i64_json(p.p95)},\"p99\":${opt_i64_json(p.p99)}},\"safe_reasons\":{${std.text.join(rs, ",")}},\"safe_turns\":${p.safe_turns},\"version\":$ver_json}"
+}
+
+priv fn build_report(data_dir: str, window_min: i64, now_override: Option<i64>) -> str needs { std.sys.Fs } {
+    let files = list_decisions(data_dir)
+    let texts: Vec<(str, str)> = []
+    let now: i64 = now_override ?? 0
+    for (name, path) in files {
+        let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        if now_override.is_none() {
+            let m = newest_in(text)
+            if m > now { now = m }
+        }
+        texts.push((name.clone(), text))
+    }
+    let since = now - window_min * 60_000
+    let bots: Vec<str> = []
+    for (name, text) in texts {
+        let p = scan_bot(text, since, now)
+        bots.push("${quote(name)}:${format_panel(p)}")
+    }
+    "{\"bots\":{${std.text.join(bots, ",")}},\"now_ms\":$now,\"window_min\":$window_min}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: svan.sim.ops.main -- <data-dir> [--window-min N] [--now-ms MS]")
+        return 2
+    }
+    let data_dir = args[0]
+    let window_min = DEFAULT_WINDOW_MIN
+    let now_ms: Option<i64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--window-min" && i + 1 < args.len() {
+            window_min = std.num.parse_i64(args[i + 1]) ?? DEFAULT_WINDOW_MIN
+            i += 2
+        } else if args[i] == "--now-ms" && i + 1 < args.len() {
+            now_ms = try { .Some(std.num.parse_i64(args[i + 1])?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    try { std.sys.Stdio.write_out(build_report(data_dir, window_min, now_ms))? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}

@@ -1,19 +1,85 @@
+# Blood and build outputs
 .blood/
 /target/
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.dSYM/
+*.profraw
+*.profdata
+perf.data*
+/core
+core.[0-9]*
+
+# Runtime data, logs, and temporary files
 /data/
+/live/
+/web/
+*.log
+# Recorded hands hold the names of players.
+*.jsonl
+*.jsonl.gz
+*.sqlite*
+*.duckdb*
+*.tmp
+*.part
+*.bak
+*.orig
+*.rej
+
+# Secrets and credentials (never commit)
 /secrets/
+.env
 *.env
+.env.*
 *.token
 *.key
 *.keys
 *.pem
 *.p12
-.env.*
-*.log
-# Recorded hands hold the names of players.
-*.jsonl
-# Notes of coding assistants.
+*.pfx
+*.crt
+*.jks
+*.secret
+*.secrets
+
+# Python and Node tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+node_modules/
+npm-debug.log*
+.npm/
+playwright-report/
+test-results/
+
+# OS and editors
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+.zed/
+
+# Notes of coding assistants
 .claude/
+.codex/
+.cursor/
+.gemini/
+.opencode/
 CLAUDE.md
 AGENTS.md
+GEMINI.md
 

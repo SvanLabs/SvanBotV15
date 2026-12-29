@@ -10,6 +10,10 @@ code does so as another user, in a checkout of their own, and never touches the 
 2. The website says "New version ready". The owner presses **Update the bots**, or has chosen
    **Update by itself**.
 3. The updater (`src/update`, service `svan-update`) does the rest:
+   - It takes only signed versions once `/etc/svan/signer` names a key. `tools/offer_main.sh` signs what is on main after its
+     checks, tests and build; `tools/ship.sh` by hand leaves a version unsigned, and the updater then says "nobody has signed it".
+     `tools/make_signer.sh` makes the key, and with `trust` hands it to the updater (needs sudo). To undo: `sudo rm /etc/svan/signer`.
+     This keeps out versions nobody checked. It does not keep out somebody who can become root or read the key.
    - copies the version to `releases/<id>`, checks every file, and lets each program test itself;
    - waits until every bot is between hands (at most ten minutes), and never restarts from half an hour
      before to half an hour after a season change;
@@ -27,8 +31,23 @@ code does so as another user, in a checkout of their own, and never touches the 
 It runs as `bots`, without root. What it is doing is on disk first, so it carries on after a crash or
 power cut. If bots were stopped by hand, they stay stopped.
 
+A pause or a stop by hand says nothing about a version. While the bots are paused, a new version passes when its
+programs run for a minute and the website answers; stopped by hand, when the website answers. If they play again
+before that, at least one must connect. So a version that starts but can't connect may pass during a pause: go back on
+the **Updates** page then. `src/update/orders_tests.blood` tries every order of updates, pauses, stops, crashes and time.
+
 OpenPoker holds a seat for two minutes, so a restart carries on at the same tables. Two programs
 with the same key take the seat from each other: run only one.
+
+## Make a version again
+
+Every version has a file `RELEASE`, written by `tools/ship.sh`: commit, compiler with its SHA-256, clang, kind of
+processor, packages, nets, tests and their seeds. It is in `SUMS`, so the signature covers it. How each net was taught,
+with its own seed, is in [nets.md](nets.md).
+
+`tools/rebuild.sh` builds the commit you are on twice, in different folders and without a cache, and compares the
+programs; `tools/rebuild.sh FOLDER` also holds them against the version in that folder. You need the same version of Blood
+and of clang. What we depend on in Blood, and how it is watched, is in [blood-risks.md](blood-risks.md).
 
 ## How many bots play
 

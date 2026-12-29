@@ -138,7 +138,7 @@ pub fn Table.max_to(t: Table) -> i32 { t.street_in[t.actor] + t.stack[t.actor] }
 
 /// The least a raise must reach (less when it is all-in).
 @inline
-pub fn Table.min_to(t: Table) -> i32 { std.num.min(t.high + t.step, t.max_to()) }
+pub fn Table.min_to(t: Table) -> i32 { std.num.min(t.high.to_i64() + t.step.to_i64(), t.max_to().to_i64()).to_i32() }
 
 @inline
 pub fn Table.can_raise(t: Table) -> bool {
