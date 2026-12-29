@@ -86,6 +86,20 @@ pub struct Stats {
     ends: Map<str, Ends> = Map.new<str, Ends>(),
     /// When the season began. Older hands don't count.
     from: i64 = 0,
+    /// Our cards by hand number, from the decision logs: the hand logs have had them only since 28 December 2026.
+    holes: Map<str, str> = Map.new<str, str>(),
+    /// Whether the decision logs were already scanned for older hands' cards.
+    holes_loaded: bool = false,
+}
+
+/// Our cards in every hand of one decision log.
+fn Stats.read_holes(mut s: Stats, text: str) {
+    for line in text.lines() {
+        let id = std.json.Cursor.new(line).str_or("hand", "") ?? continue
+        if id.is_empty() || s.holes.contains(id) { continue }
+        let hole = std.json.Cursor.new(line).str_or("hole", "") ?? continue
+        if hole.len() == 4 { s.holes.insert(id, hole) }
+    }
 }
 
 fn Stats.put(mut s: Stats, row: str, take: Take) {
@@ -127,6 +141,30 @@ fn first_round(h: svan.api.Record, me: u64) -> str {
         if a.kind is .Raise { raises += 1 }
     }
     did
+}
+
+/// Our two cards as one of the 169 kinds: "AKs", "T9o", "77". "unknown" when the log doesn't say.
+pub fn cards_kind(hole: str) -> str {
+    let cards = svan.poker.parse_cards(std.bytes.of_str(hole).view_of()) ?? []
+    if cards.len() != 2 || cards[0] == cards[1] { return "unknown" }
+    let names = "23456789TJQKA"
+    let high = std.num.max(cards[0] >> 2, cards[1] >> 2).to_u64()
+    let low = std.num.min(cards[0] >> 2, cards[1] >> 2).to_u64()
+    if high == low { return "${names[high..high + 1]}${names[low..low + 1]}" }
+    let suited: str = if cards[0] & 3 == cards[1] & 3 { "s" } else { "o" }
+    "${names[high..high + 1]}${names[low..low + 1]}$suited"
+}
+
+/// Our largest bet or raise after the flop, against the pot before it.
+fn largest(h: svan.api.Record, me: u64) -> str {
+    let pot: i64 = 0
+    for p in h.players { pot += p.post }
+    let most: f64 = -1.0
+    for a in h.acts {
+        if a.seat == h.players[me].seat && a.street > 0 && a.kind is .Raise { most = std.f64.max(most, a.added.to_f64() / std.num.max(pot, 1).to_f64()) }
+        pot += a.added
+    }
+    if most < 0.0 { "No bet after the flop" } else if most <= 0.5 { "Up to half the pot" } else if most <= 1.0 { "Half to one pot" } else if most <= 2.0 { "One to two pots" } else { "Over two pots" }
 }
 
 /// Shares the hand among those it came from or went to, as `svan.sim.foes` does.
@@ -186,14 +224,19 @@ fn Stats.count(mut s: Stats, line: str, ours: Vec<str>, log: str) {
     if chips < ends.worst.chips { ends.worst = mark.clone() }
     s.ends.insert(day, ends)
     s.against(h, hero, ours, take)
+    let hole = std.json.Cursor.new(line).str_or("h", "") ?? ""
+    if hole.is_empty() { hole = s.holes.lookup(mark.id) ?? "" }
+    let kind = cards_kind(hole)
     // All bots together, and each by itself: "svanar/place BTN".
     for whose in ["", "${std.text.lower(h.players[hero].name)}/"] {
         s.put("${whose}place ${place_of(h, hero)}", take)
         s.put("${whose}first ${first_round(h, hero)}", take)
         s.put("${whose}stack ${depth(h, hero)}", take)
         s.put("${whose}until ${reached(h, hero)}", take)
+        s.put("${whose}hand $kind", take)
+        s.put("${whose}size ${largest(h, hero)}", take)
         s.put("${whose}players ${h.players.len()}", take)
-        if version.len() >= 7 { s.put("${whose}version ${version[0..7]}", take) }
+        if version.len() >= 7 && is_ascii(version) { s.put("${whose}version ${version[0..7]}", take) }
         s.put("${whose}day ${when[0..10]}", take)
         s.put("${whose}hour ${when[11..13]}", take)
     }
@@ -202,25 +245,34 @@ fn Stats.count(mut s: Stats, line: str, ours: Vec<str>, log: str) {
 /// Counts what is new in the logs since `from`, the beginning of the season. With a new season it starts over.
 pub fn Stats.catch_up(mut s: Stats, data: str, ours: Vec<str>, from: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
     if from != s.from { s = Stats { from } }
+    // Once at the start is enough: new hands have the cards with them.
+    if !s.holes_loaded {
+        for e in std.sys.Fs.list(data)? {
+            if e.name.starts_with("decisions-") && e.name.ends_with(".jsonl") { s.read_holes(std.sys.Fs.read_text("$data/${e.name}") ?? continue) }
+        }
+        s.holes_loaded = true
+    }
     for e in std.sys.Fs.list(data)? {
         if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
         let at = s.seen.lookup(e.name) ?? 0
         let log: str = e.name["hands-".len()..e.name.len() - ".jsonl".len()].clone()
         let fd: std.os.Fd = std.sys.Fs.open("$data/${e.name}", std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if size < at { at = 0 }
         loop {
             let buf = std.bytes.Bytes.new()
             if std.sys.Fs.read_at(fd, at, CHUNK, mut buf)? == 0 { break }
-            let from: u64 = 0
+            let pos: u64 = 0
             let b = buf.view_of()
             for i in 0u64..b.len {
                 if b[i] != 10 { continue }
-                let line = std.text.from_utf8_slice(b[from..i]) ?? ""
+                let line = std.text.from_utf8_slice(b[pos..i]) ?? ""
                 if !line.is_empty() { s.count(line, ours, log) }
-                from = i + 1
+                pos = i + 1
             }
-            if from == 0 { break }
-            at += from
+            if pos == 0 { break }
+            at += pos
         }
         s.seen.insert(e.name.clone(), at)
     }

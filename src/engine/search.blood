@@ -255,7 +255,16 @@ fn beyond(t: svan.poker.Table, to: i32, reach: i32) -> bool {
         if j == t.actor || !t.live(j) { continue }
         most = std.num.max(most, std.num.min(to - t.street_in[j], t.stack[j]))
     }
-    most > reach * t.big_blind && most > 4 * t.pot
+    most.to_i64() > reach.to_i64() * t.big_blind.to_i64() && most.to_i64() > 4i64 * t.pot.to_i64()
+}
+
+/// Whether anyone could answer a raise. With nobody left who can put in more than what is bet, every
+/// raise is a call at the venue, and looked at as a raise it would seem to make them fold.
+priv fn answerable(t: svan.poker.Table) -> bool {
+    for j in 0..t.n {
+        if j != t.actor && t.can_act(j) && t.street_in[j] + t.stack[j] > t.high { return true }
+    }
+    false
 }
 
 /// All options, not weighed yet. `also` is one more raise to look at, 0 for none.
@@ -266,7 +275,7 @@ fn Thought.open(table: svan.poker.Table, also: i32, reach: i32) -> Thought {
     }
     t.to[1] = 1
     if t.facing { t.best = 0 }
-    if table.can_raise() {
+    if table.can_raise() && answerable(table) {
         let last: i32 = 0
         for kind in 0..SIZES {
             let to = size_to(table, kind)
@@ -355,8 +364,8 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
     let voices = if b.apart { b.voices() } else { 1 }
     let trees: Vec<Tree> = []
     for _ in 0..voices { trees.push(Tree.new()) }
-    let roots: [[u32; 11]; 10] = [[NOWHERE; 11]; 10]
-    let split: [Tally; 10] = [Tally { sum: [0.0f64; 11], count: 0.0 }; 10]
+    let roots: Vec<[u32; 11]> = Vec.filled(voices, [NOWHERE; 11])
+    let split: Vec<Tally> = Vec.filled(voices, Tally { sum: [0.0f64; 11], count: 0.0 })
     for x in 0..effort.samples {
         let out = x % scene.outs.len()
         // The next net after every round of the boards, so that each meets all of them.
@@ -370,16 +379,15 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
             if j == hero || !k.g.t.live(j) { continue }
             let row = j * COMBOS
             let all = sums[row + COMBOS - 1]
-            let found = false
-            for _ in 0..30u64 {
+            if !(all > 0.0) { ok = false; break }
+            let found = for _ in 0..30u64 {
                 let lo = pick_hand(sums, row, rng.unit() * all)
                 if b.combos.mask[lo] & used == 0 {
                     hands[j] = lo
                     used |= b.combos.mask[lo]
-                    found = true
-                    break
+                    break true
                 }
-            }
+            } else { false }
             if !found { ok = false }
             for w in 0..(if b.own.is_some() { 0 } else { WITNESSES }) {
                 seen[j].hand[w] = pick_hand(sums, row, rng.unit() * all).to_u16()

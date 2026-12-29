@@ -3,7 +3,7 @@ namespace svan.engine
 
 priv fn street_of(cuts: [u64], i: u64) -> u8 {
     let s: u8 = 0
-    for c in cuts { if i >= c { s += 1 } }
+    for c in cuts { if i >= c && s < 4 { s += 1 } }
     s
 }
 
@@ -14,12 +14,17 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
     let players: Vec<svan.api.Player> = []
     let seats = deal.field("seats")?
     while seats.next_elem()? is .Some(p) {
+        let rest = p.index(2)?.as_i64()?
+        let post = p.index(3)?.as_i64()?
+        if rest < 0 || post < 0 || rest > 500_000_000 || post > 500_000_000 {
+            let _ = std.json.Cursor.new(b"").as_i64()?
+        }
         players.push(svan.api.Player {
             seat: p.index(0)?.as_u64()?.to_u8(),
             name: p.index(1)?.as_str()?,
             // The file has the stack after the blind went in.
-            stack: p.index(2)?.as_i64()? + p.index(3)?.as_i64()?,
-            post: p.index(3)?.as_i64()?,
+            stack: rest + post,
+            post,
         })
     }
     let cuts: Vec<u64> = []
@@ -49,8 +54,9 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
         let cards = svan.poker.parse_cards(f.value.as_str_raw()?) ?? []
         if cards.len() == 2 {
             // One digit: seats are 0 to 5.
-            let digit: u8 = if f.key_raw.len() == 1 { f.key_raw[0] } else { '9' }
-            shown.push(svan.api.Shown { seat: digit - '0', cards })
+            if f.key_raw.len() == 1 && f.key_raw[0] >= '0' && f.key_raw[0] <= '9' {
+                shown.push(svan.api.Shown { seat: f.key_raw[0] - '0', cards })
+            }
         }
     }
     let winners: Vec<u8> = []
@@ -78,14 +84,18 @@ pub struct Replay {
 
 pub fn Replay.start(players: [svan.api.Player], button: u8, big_blind: i64) -> Option<Replay> {
     let n = players.len()
-    if n < 2 || n > 6 { return .None }
+    if n < 2 || n > 6 || big_blind <= 0 || big_blind > 200_000_000 { return .None }
     let at: [u8; 16] = [9u8; 16]
     let stacks: [i32; 6] = [0i32; 6]
     let posts: [i32; 6] = [0i32; 6]
     let btn: u64 = n
+    let total: i64 = 0
     for i in 0..n {
         let p = players[i]
-        if p.seat > 15 || p.stack <= 0 || p.stack > 1_000_000_000 { return .None }
+        if p.seat > 15 || at[p.seat.to_u64()] != 9 { return .None }
+        if p.stack <= 0 || p.stack > 500_000_000 || p.post < 0 || p.post > p.stack { return .None }
+        total += p.stack
+        if total > 500_000_000 { return .None }
         at[p.seat.to_u64()] = i.to_u8()
         stacks[i] = p.stack.to_i32()
         posts[i] = p.post.to_i32()
@@ -110,10 +120,10 @@ pub fn Replay.reach(mut r: Replay, street: u8) -> bool {
 
 /// Plays one act. False, and nothing changed, if it isn't this player's turn.
 pub fn Replay.act(mut r: Replay, a: svan.api.Act) -> bool {
-    if a.seat > 15 || !r.reach(a.street) { return false }
+    if a.seat > 15 || a.added < 0 || a.added > 500_000_000 || !r.reach(a.street) { return false }
     let i = r.at[a.seat.to_u64()].to_u64()
     if i != r.t.actor { return false }
-    let to = r.t.street_in[i] + a.added.to_i32()
+    let to = std.num.min(r.t.street_in[i].to_i64() + a.added, r.t.max_to().to_i64()).to_i32()
     if a.kind is .Fold { r.t.fold() }
     else if to > r.t.high && r.t.can_raise() { r.t.raise_to(to) }
     else { r.t.call() }

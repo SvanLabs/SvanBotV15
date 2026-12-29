@@ -28,6 +28,10 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+RestrictRealtime=yes
+ProtectKernelLogs=yes
+SystemCallArchitectures=native
+RestrictNamespaces=yes
 
 [Install]
 WantedBy=multi-user.target

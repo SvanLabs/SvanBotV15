@@ -25,6 +25,7 @@ test "hands are found newest first, page by page, each once" {
         assert last.starts_with(r#"{"hands":[{"bot":"me","log":"One","id":"a20""#) && last.contains(r#""id":"a1""#) && last.ends_with(r#""more":false}"#)
         // What is asked for, and nothing else.
         assert !hands_json(dir.path(), Wanted.from("bot=ME"), ours).contains("\"us\"")
+        assert hands_json(dir.path(), Wanted.from("went=won"), ours).contains("b70") && !hands_json(dir.path(), Wanted.from("went=lost"), ours).contains("b70")
         assert hands_json(dir.path(), Wanted.from("least=61"), ours) == r#"{"hands":[],"more":false}"#
         assert hands_json(dir.path(), Wanted.from("least=60&player=bo&end=won&place=SB"), ours).contains("b70")
         // The biggest first, newest among equals no matter; one page.
@@ -64,4 +65,7 @@ test "our cards are found by rank, by suit and in either order" {
     for want in ["AK", "ka", "AKs", "AhKh", "khah"] { assert holds("AhKh", want) }
     for want in ["AQ", "AKo", "AhKs", "A", "", "AKsx"] { assert !holds("AhKh", want) }
     assert holds("7c7d", "77") && holds("7c7d", "77o") && !holds("7c7d", "77s") && !holds("", "77")
+    // Non-ASCII input never panics on UTF-8 byte slicing.
+    assert !holds("AhKh", "äö") && !holds("äö", "AK")
+    assert day_of(0) == "" && day_of(300_000_000_000_000) == ""
 }

@@ -47,14 +47,14 @@ pub fn Game.next_street(mut g: Game) {
 
 /// Plays an act from a record. False if it doesn't fit.
 pub fn Game.act(mut g: Game, at: [u8; 16], a: svan.api.Act) -> bool {
-    if a.seat > 15 { return false }
+    if a.seat > 15 || a.added < 0 || a.added > 500_000_000 { return false }
     while g.t.street < a.street.to_u64() {
         if g.t.actor != g.t.n || g.t.won_early() || g.t.street == 3 { return false }
         g.next_street()
     }
     let i = at[a.seat.to_u64()].to_u64()
     if i != g.t.actor || g.t.street != a.street.to_u64() { return false }
-    let to = g.t.street_in[i] + a.added.to_i32()
+    let to = std.num.min(g.t.street_in[i].to_i64() + a.added, g.t.max_to().to_i64()).to_i32()
     if a.kind is .Fold { g.fold() }
     else if to > g.t.high && g.t.can_raise() { g.raise_to(to) }
     else { g.call() }
@@ -78,9 +78,11 @@ pub fn size_kind(t: svan.poker.Table, to: i32) -> u64 {
 @inline
 pub fn size_to(t: svan.poker.Table, kind: u64) -> i32 {
     if kind == 7 { return t.max_to() }
-    let to = t.high + (SIZE_MID[kind] * (t.pot + t.to_call()).to_f32()).to_i32()
+    let max_to = t.max_to().to_i64()
+    let added = (SIZE_MID[kind] * (t.pot.to_i64() + t.to_call().to_i64()).to_f32()).to_i64()
+    let to = std.num.min(t.high.to_i64() + added, max_to)
     // Nobody leaves a crumb behind: a raise of nearly everything is all-in.
-    if to * 10 > t.max_to() * 9 { t.max_to() } else { std.num.max(to, t.min_to()) }
+    if to * 10 > max_to * 9 { t.max_to() } else { std.num.max(to.to_i32(), t.min_to()) }
 }
 
 /// What the board offers, as eight numbers. Worked out once per street.
@@ -211,8 +213,8 @@ pub fn observe(g: Game, mut s: Stats, kind: svan.api.Kind, to: i32) {
     }
     if raise > 0.0 {
         if t.street > 0 {
-            let share = (to - t.high).to_f32() / (t.pot + owes).to_f32()
-            s.count(BET_SIZE, std.f32.min(share, 2.0) * 0.5)
+            let share = (to - t.high).to_f32() / std.f32.max((t.pot + owes).to_f32(), 1.0)
+            s.count(BET_SIZE, std.f32.clamp(share, 0.0, 2.0) * 0.5)
         }
         s.count(SHOVE, if to >= t.max_to() { 1.0 } else { 0.0 })
     }
@@ -227,11 +229,12 @@ pub fn Book.learn(mut b: Book, h: svan.api.Record) {
     let entered: u32 = 0
     for i in 0..n { s[i] = b.get(h.players[i].name) }
     for a in h.acts {
-        if a.seat > 15 { break }
+        if a.seat > 15 || a.added < 0 || a.added > 500_000_000 { break }
         let i = r.at[a.seat.to_u64()].to_u64()
         while g.t.street < a.street.to_u64() && g.t.actor == g.t.n && g.t.street < 3 { g.next_street() }
-        if i != g.t.actor || i >= n { break }
-        if !a.forced { observe(g, mut s[i], a.kind, g.t.street_in[i] + a.added.to_i32()) }
+        if i != g.t.actor || i >= n || g.t.street != a.street.to_u64() { break }
+        let to = std.num.min(g.t.street_in[i].to_i64() + a.added, g.t.max_to().to_i64()).to_i32()
+        if !a.forced { observe(g, mut s[i], a.kind, to) }
         if g.t.street == 0 && a.added > 0 { entered |= svan.poker.bit(i) }
         if !g.act(r.at, a) { break }
     }

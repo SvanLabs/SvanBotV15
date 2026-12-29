@@ -14,15 +14,19 @@ if (-not (Get-Command clang -ErrorAction SilentlyContinue)) { throw "clang is mi
 if (-not (Get-Command blood -ErrorAction SilentlyContinue) -or -not ((blood --version) -match [regex]::Escape($version))) {
     Write-Host "== Blood $version"
     $install = Join-Path $env:TEMP "blood-install.ps1"
-    Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile $install
-    & $install -Version $version
+    try {
+        Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile $install
+        & $install -Version $version
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $install
+    }
 }
 Write-Host "== packages"
 Run blood pkg fetch
 Write-Host "== tests"
 Run blood check
 # The updater works with systemd and links between folders: Linux only.
-foreach ($part in "api", "poker", "engine", "client", "web", "sim", "solve", "stats", "book") { Run blood test --release --guard "svan.$part" }
+Run blood test --release --guard -k svan.api. -k svan.poker. -k svan.engine. -k svan.client. -k svan.web. -k svan.sim. -k svan.solve. -k svan.stats. -k svan.book.
 Write-Host "== build"
 New-Item -ItemType Directory -Force target | Out-Null
 Run blood build --release svan.main -o target/svan.exe

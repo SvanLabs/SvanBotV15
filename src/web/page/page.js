@@ -50,6 +50,8 @@ function match(old, next) {
     const before = have.dataset?.v;
     for (const { name } of Array.from(have.attributes)) if (!want.hasAttribute(name)) have.removeAttribute(name);
     for (const { name, value } of want.attributes) if (have.getAttribute(name) !== value) have.setAttribute(name, value);
+    // Left empty here and drawn by itself before (a felt on the command page): what it holds is its own.
+    if (!want.firstChild && drawn.has(have)) continue;
     if (want.dataset?.v === undefined || before === undefined) match(have, want);
     else if (before !== want.dataset.v) glide(have, Number(before), Number(want.dataset.v));
   }
@@ -59,7 +61,7 @@ function match(old, next) {
 function glide(node, from, to) {
   const write = FORMAT[node.dataset.how], begin = performance.now(), run = node.run = {};
   from = node.shown ?? from;
-  if (still.matches || document.hidden) { node.shown = undefined; node.textContent = write(to); return; }
+  if (!moving() || document.hidden) { node.shown = undefined; node.textContent = write(to); return; }
   const step = t => {
     if (node.run !== run) return;
     const part = Math.min(1, Math.max(0, (t - begin) / 350)), eased = 1 - (1 - part) ** 3;
@@ -71,7 +73,7 @@ function glide(node, from, to) {
 }
 // Bets slide into the middle when a street ends; everything else simply goes.
 function leave(node) {
-  if (!node.classList?.contains("put") || still.matches || document.hidden) { node.remove(); return; }
+  if (!node.classList?.contains("put") || !moving() || document.hidden) { node.remove(); return; }
   node.leaving = true;
   node.animate([{}, { left: "50%", top: "54%", opacity: .2 }], { duration: 380, easing: "cubic-bezier(.4,0,.3,1)" }).finished.finally(() => node.remove());
 }
@@ -95,6 +97,8 @@ function lasting(ms) {
 const timer = since => `<time class="n" data-from="${Number(since)}"></time>`;
 const before = when => `<time class="n" data-ago="${Number(when)}"></time>`;
 function count_on() {
+  if (state && page === "home") draw(el("pulse"), Pulse.picture(state.bots, clock()));
+  if (state && page === "command") draw(el("pulse2"), Pulse.picture(state.bots, clock()));
   for (const t of document.querySelectorAll("time[data-from]")) t.textContent = lasting(clock() - t.dataset.from);
   for (const t of document.querySelectorAll("time[data-ago]")) {
     const gone = clock() - t.dataset.ago;
@@ -208,12 +212,17 @@ function plot(id, times, lines, show, { floor = null, label = "", marks = [] } =
 // One tip for the whole page: `data-tip` on anything, or the nearest moment of a line chart.
 function tip(html, x, y) {
   const box = el("tip");
-  box.hidden = !html;
-  if (!html) return;
-  // A dialog covers the page, so the tip has to be inside it.
-  const home = el("player").open ? el("player") : document.body;
-  if (box.parentNode !== home) home.append(box);
+  const canPopover = typeof box.showPopover === "function";
+  if (!html) {
+    if (canPopover) { if (box.matches(":popover-open")) box.hidePopover(); } else box.hidden = true;
+    return;
+  }
   draw(box, html);
+  if (canPopover) { if (!box.matches(":popover-open")) box.showPopover(); } else {
+    const home = document.fullscreenElement ?? [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body;
+    if (box.parentNode !== home) home.append(box);
+    box.hidden = false;
+  }
   box.style.left = `${Math.min(Math.max(8, x + 14), innerWidth - box.offsetWidth - 8)}px`;
   box.style.top = `${y - box.offsetHeight - 12 < 8 ? y + 18 : y - box.offsetHeight - 12}px`;
 }
@@ -281,42 +290,22 @@ function drawMoments() {
 }
 
 function drawHero(b) {
-  if (!b) { draw(el("score"), "<p>No bot has been started yet.</p>"); draw(el("scene"), scenery(el("hero").clientWidth, 400)); return; }
-  const r = standing(b), season = r?.hands > 0, won = season ? r.won : b.net;
-  const others = state.bots.filter(x => x !== b && resting(x)).length;
-  draw(el("score"), `<p><i class="lamp ${active(b) ? "good" : ""}"></i>${esc(b.bot)}: ${doing(b).toLowerCase()}${others ? `. ${count(others, "bot rests", "bots rest")}` : ""}</p>
+  const s = state.season;
+  if (!b) { draw(el("score"), "<h1>Svan</h1><p>No bot has been started yet.</p>"); draw(el("corewords"), ""); if (page === "home") Core.tell([], ""); return; }
+  // The bot whose table lights the core: ours to look at if it plays, else one that does.
+  const main = state.bots.find(x => x.bot === watched && x.seats.length) ?? state.bots.find(x => x.seats.length) ?? b;
+  const on = state.bots.filter(active).length, won = state.bots.reduce((all, x) => all + tally(x).net, 0), hands = state.bots.reduce((all, x) => all + tally(x).hands, 0), season = !!s && state.bots.some(x => standing(x)?.hands);
+  const best = standing(b);
+  draw(el("score"), `<p class="over">${s ? `Season ${num(s.n)}, ` : ""}${count(on, "bot")} at work</p>
     <h1 class="${colour(won)}">${live(won, "gain")}</h1>
-    <p>chips ${won < 0 ? "lost" : "won"} at the tables ${season ? `this season, over ${count(r.hands, "hand")}` : `over ${count(b.hands, "hand")}`}</p>`);
-  const curve = season && state.season.starts ? [[state.season.starts, 0], ...raceOf(b).filter(p => p.at > state.season.starts).map(p => [p.at, p.won])] : [];
-  draw(el("scene"), scenery(el("hero").clientWidth, el("hero").clientHeight, curve));
-  el("scene").setAttribute("aria-label", curve.length > 1 ? `Chips won through the season, ${gain(won)} so far` : "");
-}
-
-// Evening on the water. The shore line is what we have won so far, with the svan at its end.
-function scenery(w, h, curve = []) {
-  if (!w) return "";
-  const wave = (level, size, turns, fill) => {
-    const pts = Array.from({ length: 41 }, (_, i) => `${(i * w / 40).toFixed(1)},${(level + size * Math.sin(i / 40 * turns * 2 * Math.PI)).toFixed(1)}`);
-    return `<polygon fill="${fill}" points="0,${h} ${pts.join(" ")} ${w},${h}"/>`;
-  };
-  const back = `<circle cx="${w * .66}" cy="${h * .56}" r="${h * .2}" fill="#f0d08a"/>` + wave(h * .62, 14, 1.3, "#5b663a") + wave(h * .7, 9, 2.4, "#3f4a2a");
-  const bird = (x, y, size) => `<svg x="${x - size / 2}" y="${y - size * .8}" width="${size}" height="${size * .875}" viewBox="0 0 64 56" color="#fbfaf2"><use href="#bird"/></svg>`;
-  if (curve.length < 2) return `<svg>${back}${wave(h * .82, 3, 4, "#1d2417")}${bird(w * .6, h * .83, 84)}</svg>`;
-
-  // On a wide screen the curve starts beside the headline, on a phone below it.
-  const wide = w > 820, left = wide ? Math.max(380, w / 2 - 300) : 0, right = w - (wide ? 110 : 60);
-  const top = wide ? 80 : h * .62, bottom = h - 60;
-  const won = curve.map(p => p[1]), most = Math.max(...won), least = Math.min(...won), start = curve[0][0], end = curve.at(-1)[0];
-  const x = t => left + (t - start) / (end - start) * (right - left);
-  const y = v => bottom - (v - least) / (most - least || 1) * (bottom - top);
-  const line = curve.map(([t, v]) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`).join(" "), last = y(won.at(-1));
-  const shore = `0,${y(0)} ${line} ${w},${last}`;
-  const every = Math.max(1, Math.ceil((end - start) / DAY / ((right - left) / 80))), days = [];
-  const midnight = new Date(start); midnight.setHours(24, 0, 0, 0);
-  for (let t = +midnight; t < end; t += every * DAY) days.push(`<text x="${x(t)}" y="${h - 14}">${DATE_ONLY.format(t)}</text>`);
-  return `<svg>${back}<polygon fill="#1d2417" points="0,${h} ${shore} ${w},${h}"/>
-    <line x1="${left}" x2="${w}" y1="${y(0)}" y2="${y(0)}" stroke="#fff5" stroke-dasharray="2 7"/>
-    <polyline fill="none" stroke="#f3ecd2" stroke-width="3" stroke-linejoin="round" points="${shore}"/>${days.join("")}${bird(right, last, wide ? 84 : 60)}</svg>`;
+    <p>chips ${won < 0 ? "lost" : "won"} ${season ? "this season" : ""} by ${state.bots.length === 1 ? "our bot" : `our ${num(state.bots.length)} bots`}, over ${count(hands, "hand")}</p>
+    ${best ? `<p>${esc(b.bot)} leads them, #${num(best.rank)}${s.players ? ` of ${num(s.players)} players` : ""}</p>` : ""}`);
+  if (page === "home") Core.tell(state.bots, main.bot);
+  drawHold();
+  const f = Core.facts(), at = main.seats.length ? esc(main.bot) : "";
+  draw(el("corewords"), at ? f.open < f.pairs ? `<b class="n">${num(f.open)}</b> of ${num(f.pairs)} pairs of cards are still possible at ${at}'s table${main.board ? ` ${cards(pairs(main.board).map(card))}` : ""}` : `No card is on ${at}'s table yet: all <b class="n">${num(f.pairs)}</b> pairs of cards are possible` : "No bot is at a table");
+  draw(el("coreshine"), f.weighed ? `As bright as ${at} thought that pair likely when it last decided, over all its opponents.` : state.owner ? "All alike until the bot has decided in this hand." : "All alike here. For the owner each is as bright as the bot thinks it likely.");
+  el("scene").firstElementChild.ariaLabel = `The Intelligence Core: ${f.open} of ${f.pairs} pairs of cards are still possible${at ? ` at ${main.bot}'s table` : ""}, ${count(f.tables, "table")} around it`;
 }
 
 // What stops a bot, in the venue's words. A bot that rests is fine.
@@ -387,7 +376,7 @@ function pick(i) {
   const when = i < 0 ? "Now" : date(p.at), name = leader().bot;
   box.setAttribute("aria-valuenow", i < 0 ? moments.length - 1 : i);
   box.setAttribute("aria-valuetext", `${when}: first place ${num(p.first)}, ${name} ${num(p.score)}`);
-  draw(el("graph").querySelector("figcaption"), `<span class="dim">${when}</span><span><b style="--c:var(--brass)">First place</b> ${n(num(p.first))}</span><span><b style="--c:var(--up)">${esc(name)}</b> ${n(num(p.score))}</span>`);
+  draw(el("graph").querySelector("figcaption"), `<span class="dim">${when}</span><span><b style="--c:var(--violet)">First place</b> ${n(num(p.first))}</span><span><b style="--c:var(--beam)">${esc(name)}</b> ${n(num(p.score))}</span>`);
 }
 el("graph").addEventListener("pointermove", event => {
   const box = event.target.closest(".area")?.getBoundingClientRect();
@@ -565,8 +554,8 @@ function heap(amount) {
 }
 const STREET = ["Before the flop", "Flop", "Turn", "River"];
 // Every bot has its own colour, as since V10.
-const RIM = { suragunnar: "#e07a5f", svanar: "#7fb8e8", svanism: "#c79bd6", sursvan: "#8cd6ad" };
-const portrait = name => `<span class="face" style="--c:${RIM[name.toLowerCase()] ?? "#e3a92b"}" aria-hidden="true"><svg><use href="#bird"/></svg></span>`;
+const RIM = { suragunnar: 1, svanar: 2, svanism: 3, sursvan: 4 };
+const portrait = name => `<span class="face" style="--c:var(--bot-${RIM[name.toLowerCase()] ?? 5})" aria-hidden="true"><svg><use href="#bird"/></svg></span>`;
 const narrow = matchMedia("(max-width: 640px)");
 // Our bot sits at the bottom and the others follow clockwise.
 function around(b) {
@@ -630,15 +619,38 @@ function second(t) {
 }
 // What it thought the others held: 169 kinds of hands, three to a letter, as `minds.blood` writes them.
 const LETTERS64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", RANKS = "AKQJT98765432";
+const kindName = k => { const row = k / 13 | 0, column = k % 13; return row === column ? RANKS[row] + RANKS[row] : row < column ? `${RANKS[row]}${RANKS[column]}s` : `${RANKS[column]}${RANKS[row]}o`; };
+const kindStep = (grid, k) => LETTERS64.indexOf(String(grid)[k / 3 | 0]) >> (2 - k % 3) * 2 & 3;
+const LIKELY = ["hardly ever", "now and then", "often", "likeliest"];
+function range(grid, name = "They") {
+  const all = Array.from({ length: 169 }, (_, k) => [kindName(k), kindStep(grid, k)]), likely = all.filter(x => x[1] === 3).map(x => x[0]);
+  return `<div class="grid13" role="img" aria-label="${esc(name)}, likeliest: ${likely.slice(0, 12).join(", ") || "nothing stands out"}">${all.map(([kind, step]) => `<i class="s${step}" data-tip="${kind}: ${LIKELY[step]}">${kind.slice(0, 2)}</i>`).join("")}</div>`;
+}
 function others(b) {
   if (!b.think?.others?.length) return "";
   return `<div class="minds"><h3>What it thought they held</h3>${b.think.others.map(([seat, share, grid]) => {
-    const name = b.seats.find(s => s.seat === seat)?.name ?? `seat ${Number(seat) + 1}`, step = k => LETTERS64.indexOf(String(grid)[k / 3 | 0]) >> (2 - k % 3) * 2 & 3;
-    const kind = k => { const row = k / 13 | 0, column = k % 13; return row === column ? RANKS[row] + RANKS[row] : row < column ? `${RANKS[row]}${RANKS[column]}s` : `${RANKS[column]}${RANKS[row]}o`; };
-    const likely = Array.from({ length: 169 }, (_, k) => k).filter(k => step(k) === 3).map(kind);
-    return `<figure><figcaption>${esc(name)}: about ${num(share)}% of all hands</figcaption><div class="grid13" role="img" aria-label="${esc(name)}, likeliest: ${likely.slice(0, 12).join(", ") || "nothing stands out"}">${Array.from({ length: 169 }, (_, k) => `<i class="s${step(k)}" data-tip="${kind(k)}: ${["hardly ever", "now and then", "often", "likeliest"][step(k)]}"></i>`).join("")}</div></figure>`;
-  }).join("")}<p class="dim">Its estimate at that moment, from what everyone could see. Pairs run down the middle, suited hands lie to the right.</p></div>`;
+    const name = b.seats.find(s => s.seat === seat)?.name ?? `seat ${Number(seat) + 1}`;
+    return `<figure><figcaption>${esc(name)}: about ${num(share)}% of all hands</figcaption>${range(grid, name)}</figure>`;
+  }).join("")}<button type="button" data-matrix>Large, and compare</button><p class="dim">Its estimate at that moment, from what everyone could see. Pairs run down the middle, suited hands lie to the right.</p></div>`;
 }
+// The large view belongs to the hand beside it: the live table or a replay.
+document.addEventListener("click", event => {
+  const at = event.target.closest("[data-matrix]");
+  if (!at) return;
+  const b = at.closest("#then") ? moment(once.hand, once.bot, once.thinks, once.at) : state.bots.find(x => x.bot === watched) ?? state.bots[0];
+  if (b?.think?.others?.length) openMatrix(b.think.others, b.think.others.map(([seat]) => b.seats.find(s => s.seat === seat)?.name ?? `Seat ${Number(seat) + 1}`), "What they may hold");
+});
+el("matrixtools").addEventListener("change", event => {
+  matrix[{ matrixone: "one", matrixtwo: "two", matrixshow: "show" }[event.target.id]] = event.target.id === "matrixshow" ? event.target.value : Number(event.target.value);
+  drawMatrix();
+});
+el("matrixclose").addEventListener("click", () => el("matrix").close());
+el("matrixcopy").addEventListener("click", async () => {
+  // Without https the browser has no clipboard for us: then the text is there to be copied by hand.
+  try { await navigator.clipboard.writeText(matrixText()); el("matrixcopy").textContent = "Copied"; }
+  catch { draw(el("matrixkey"), `<textarea readonly rows="4" aria-label="The hands as text">${esc(matrixText())}</textarea>`); }
+  setTimeout(() => { el("matrixcopy").textContent = "Copy as text"; }, 2 * SECOND);
+});
 // The hand as a story, street by street.
 function story(b) {
   const who = seat => seat === b.hero ? `<b>${esc(b.bot)}</b>` : esc(b.seats.find(s => s.seat === seat)?.name ?? `seat ${Number(seat) + 1}`);
@@ -705,7 +717,7 @@ el("fleet").addEventListener("click", event => {
   const row = event.target.closest("[data-bot]");
   if (!row) return;
   watch(row.dataset.bot);
-  scrollTo({ top: 0, behavior: still.matches ? "auto" : "smooth" });
+  scrollTo({ top: 0, behavior: moving() ? "smooth" : "auto" });
 });
 function drawTable() {
   const b = state.bots.find(x => x.bot === watched) ?? state.bots[0];
@@ -731,6 +743,7 @@ el("tabs").addEventListener("click", event => {
   if (tab) watch(tab.dataset.bot);
 });
 addEventListener("keydown", event => {
+  if (event.target.closest?.("input, select, textarea") || document.querySelector("dialog[open]")) return;
   const b = state?.bots[Number(event.key) - 1];
   if (b && location.hash === "#table" && !event.ctrlKey && !event.metaKey && !event.altKey) watch(b.bot);
 });
@@ -783,6 +796,17 @@ el("sort").addEventListener("click", event => {
   for (const b of el("sort").children) b.setAttribute("aria-pressed", b === choice);
   drawMet();
 });
+let mapWay = "flat";
+const tellRoom = p => draw(el("roomsay"), p ? `<b>${esc(p.name)}</b> plays ${percent(p.x, 1)}, raises ${percent(p.read.raises, p.read.hands)}, folds to ${percent(p.z, 1)} of bets, ${n(gain(p.net), colour(p.net))} chips at our tables, ${num(p.read.hands)} hands seen` : "Point at a light.");
+el("mapway").addEventListener("click", event => {
+  const b = event.target.closest("[data-way]");
+  if (!b) return;
+  mapWay = b.dataset.way;
+  drawField();
+  for (const x of el("mapway").children) x.setAttribute("aria-pressed", x.dataset.way === mapWay);
+  tellRoom(null);
+});
+el("room").addEventListener("choose", event => meet(event.detail));
 // What is usual here, and everybody as a dot: how many hands they play against how many they raise.
 function drawField() {
   const all = state.rivals, sum = f => all.reduce((total, r) => total + f(r), 0), sure = all.filter(r => r.read.hands >= ENOUGH);
@@ -799,6 +823,13 @@ function drawField() {
     return `<button tabindex="-1" class="dot ${PICK.now(r) ? "here" : ""}" data-k="${esc(r.name)}" data-who="${esc(r.name)}" aria-label="${esc(r.name)}" data-tip="${esc(`${r.name}: plays ${percent(x, 1)}, raises ${percent(y, 1)}, ${num(r.read.hands)} hands`)}" style="left:${(100 * x).toFixed(1)}%;bottom:${(100 * y / top).toFixed(1)}%;--size:${(9 + 13 * Math.sqrt(r.read.hands / most)).toFixed(0)}px"></button>`;
   };
   const lines = [.1, .2, .3, .4, .5, .6, .7, .8, .9].filter(v => v < top && (top < .5 || Math.round(v * 10) % 2 === 0));
+  const deep = mapWay === "space";
+  el("map").hidden = deep; el("room").hidden = !deep;
+  if (deep) {
+    if (!Space.begin(el("room").firstElementChild, tellRoom)) { mapWay = "flat"; tell("This browser can't draw in space here. The flat map shows the same players."); drawField(); return; }
+    Space.show(sure.filter(r => r.read.faced >= 20).map(r => ({ name: r.name, x: r.read.plays / r.read.hands, y: Math.min(1, r.read.raises / r.read.hands / top), z: r.read.folds / r.read.faced, size: Math.sqrt(r.read.hands / most), net: r.priced ? r.net : 0, here: PICK.now(r), read: r.read })));
+    return;
+  }
   // The big ones first, so that a small one is never hidden behind one.
   draw(el("map"), `<div class="field">${lines.map(v => `<span class="line" style="bottom:${100 * v / top}%"><small>${percent(v, 1)}</small></span>`).join("")}${sure.toSorted((a, b) => b.read.hands - a.read.hands).map(dot).join("")}</div>
     <p class="when"><small>plays no hand</small><small>half of them</small><small>every hand</small></p>`);
@@ -960,10 +991,15 @@ const PLACE_NAME = { BTN: "Button", CO: "Cutoff", HJ: "Hijack", UTG: "First to a
 // The logs hold names as the venue writes them, in lower case.
 const proper = name => state.bots.find(b => b.bot.toLowerCase() === name.toLowerCase())?.bot ?? name;
 let past = null, asking = 0, busy = false, once = null, ticking = 0;
+function drawWhose() {
+  const sel = el("whose"), keep = sel.value;
+  draw(sel, `<option value="">All</option>${state.bots.map(b => `<option value="${esc(b.bot)}">${esc(b.bot)}</option>`).join("")}`);
+  if (keep && state.bots.some(b => b.bot === keep)) sel.value = keep;
+}
 function drawPast() {
   el("all").hidden = !state.owner;
   if (!state.owner) return;
-  draw(el("whose"), `<option value="">All</option>${state.bots.map(b => `<option value="${esc(b.bot)}">${esc(b.bot)}</option>`).join("")}`);
+  drawWhose();
   if (!past) { past = { hands: [], more: false }; search(); return; }
   const sum = past.hands.reduce((all, h) => all + (h.net ?? 0), 0);
   draw(el("allsub"), past.hands.length ? `${count(past.hands.length, "hand")}${past.more ? " so far" : ""}: ${n(gain(sum), colour(sum))} chips. Press one to replay it.` : "");
@@ -1015,6 +1051,8 @@ function drawOnce() {
   draw(el("oncename"), `${esc(once.bot)}, ${once.hand.t ? WHEN.format(once.hand.t) : ""}`);
   draw(el("oncesub"), `${n(gain(once.net), colour(once.net))} chips${once.hand.v ? `, version ${esc(once.hand.v.slice(0, 7))}` : ""}`);
   draw(el("stepped"), `<b>${STREET[b.street]}</b>: ${b.result ? "Hand over." : last ? `${who(last[0])} ${(lastMove(b, { seat: last[0] }) || SAID[last[2]] || "acts").toLowerCase()}${last[3] ? ` ${num(last[3])}` : ""}.` : "The blinds are in."} Pot ${num(b.pot)}.`);
+  const tree = treeOf(once.hand, once.bot, once.thinks, once.at);
+  draw(el("tree"), tree ? `<h3>The hand as a tree of decisions</h3>${tree}` : "");
   el("reel").max = once.hand.a.length + 1;
   el("reel").value = once.at;
   el("play").textContent = ticking ? "Pause" : "Play";
@@ -1037,7 +1075,7 @@ async function replay(log, id) {
     drawOnce();
     // The address now leads to this hand, for whoever has the key.
     history.replaceState(null, "", `#hands/${encodeURIComponent(log)}/${encodeURIComponent(id)}`);
-    el("replay").scrollIntoView({ block: "start", behavior: still.matches ? "auto" : "smooth" });
+    el("replay").scrollIntoView({ block: "start", behavior: moving() ? "smooth" : "auto" });
   } catch (e) { tell(e.message || "The website did not answer."); }
 }
 for (const kind of ["click", "keydown"]) el("past").addEventListener(kind, event => {
@@ -1050,6 +1088,7 @@ el("sieve").addEventListener("input", () => { clearTimeout(el("sieve").wait); el
 el("sieve").addEventListener("submit", event => event.preventDefault());
 el("older").addEventListener("click", () => search(true));
 el("reel").addEventListener("input", () => { pause(); go(Number(el("reel").value)); });
+el("tree").addEventListener("click", event => { const at = event.target.closest("[data-at]"); if (at) { pause(); go(Number(at.dataset.at)); } });
 el("replay").addEventListener("click", event => {
   const what = event.target.closest("[data-go]")?.dataset.go;
   if (!what) return;
@@ -1077,6 +1116,7 @@ el("player").addEventListener("click", event => {
 });
 // Shows the hands that fit, from another page: `lookFor({ player: "bob" })`.
 function lookFor(what) {
+  if (state?.owner) drawWhose();
   el("sieve").reset();
   for (const [name, value] of Object.entries(what)) el("sieve").elements[name].value = value;
   past = { hands: [], more: false };
@@ -1090,7 +1130,8 @@ const GROUPS = [
   ["bot", "By bot", null], ["first", "By what we did before the flop", ["Raised first", "Reraised", "Called a raise", "Called a reraise", "Limped", "Checked the big blind", "Folded", "Won without acting"]], ["place", "By place at the table", ["BTN", "CO", "HJ", "UTG", "SB", "BB"]],
   ["until", "By how far we went", ["Before the flop", "Flop", "Turn", "River", "Showdown"]],
   ["stack", "By stack at stake, in big blinds", ["under 50", "50 to 100", "100 to 200", "over 200"]],
-  ["players", "By players at the table", null], ["day", "By day (UTC)", null], ["hour", "By hour (UTC)", null], ["foe", "Against whom: the worst and the best for us", null], ["version", "By version", null],
+  ["size", "By our largest bet after the flop", ["No bet after the flop", "Up to half the pot", "Half to one pot", "One to two pots", "Over two pots"]],
+  ["style", "Against what kind of player", null], ["players", "By players at the table", null], ["day", "By day (UTC)", null], ["hour", "By hour (UTC)", null], ["foe", "Against whom: the worst and the best for us", null], ["version", "By version", null],
 ];
 // Fewer hands than this say nothing yet.
 const THIN = 300;
@@ -1111,12 +1152,21 @@ function drawStats() {
   if (Date.now() - counted > 2 * 60 * SECOND) askStats();
   if (!stats) { draw(el("statnote"), "Counting..."); return; }
   // With and without the luck of all-ins the rows look the same from here on.
-  const counts = lucky ? stats.rows : stats.rows.map(r => [r[0], r[1], r[2], r[7], r[8], r[9], r[6]]), all = counts.find(r => r[0] === "all");
+  const counts = lucky ? [...stats.rows] : stats.rows.map(r => [r[0], r[1], r[2], r[7], r[8], r[9], r[6]]), all = counts.find(r => r[0] === "all");
   if (!all) { draw(el("statnote"), "No hands yet."); return; }
   draw(el("statsub"), `${count(all[2], "hand")}, ${n(gain(all[3]), colour(all[3]))} chips, ${n(gain(all[4]), colour(all[4]))} ± ${num(all[5])} bb/100`);
   draw(el("statnote"), `Big blinds won per 100 hands, this season, from our own hand logs.${lucky ? "" : " An all-in counts as what it brings on average over the cards that could still have come."} ± is the 95% interval: when it crosses zero, luck alone can explain the number. Rows under ${THIN} hands are pale.${stats.undated + stats.unknown + stats.bad ? ` Left out: ${count(stats.undated, "hand")} saved without a time, which may be last season's, and ${num(stats.unknown + stats.bad)} the log can't settle.` : ""}`);
   draw(el("statluck"), [["with", "Chips won"], ["without", "Without the luck of all-ins"]].map(([how, name]) => `<button data-luck="${how}" aria-pressed="${lucky === (how === "with")}">${name}</button>`).join(""));
   draw(el("statbots"), ["", ...counts.filter(r => r[0] === "bot").map(r => r[1])].map(bot => `<button data-of="${esc(bot)}" aria-pressed="${bot === statsOf}">${bot ? esc(proper(bot)) : "All bots"}</button>`).join(""));
+  // What kind of player: the rows of single opponents, put together by how each of them plays.
+  const styles = new Map(), reads = new Map(state.rivals.map(r => [r.name.toLowerCase(), r.read]));
+  for (const r of statsOf ? [] : counts.filter(r => r[0] === "foe")) {
+    const read = reads.get(r[1].toLowerCase()), name = read ? kind(read).replace("Too few hands to say", "Too few hands seen") : "Not known";
+    const sum = styles.get(name) ?? ["style", name, 0, 0, 0, 0, 0]; styles.set(name, sum);
+    sum[2] += r[2]; sum[3] += r[3]; sum[4] += r[4] * r[2]; sum[5] += (r[5] * r[2]) ** 2; sum[6] = Math.max(sum[6], r[6]);
+  }
+  for (const sum of styles.values()) { sum[4] = Math.round(sum[4] / sum[2]); sum[5] = Math.round(Math.sqrt(sum[5]) / sum[2]); counts.push(sum); }
+  drawHeat(counts);
   draw(el("grids"), GROUPS.map(([group, title, order]) => {
     const rows = counts.filter(r => r[0] === (statsOf && group !== "bot" ? `${statsOf}/${group}` : group) && r[2] > 0);
     if (!rows.length || group === "bot" && statsOf) return "";
@@ -1127,11 +1177,27 @@ function drawStats() {
     // Whether a version did better than the one before it, or whether it is too early to say.
     const against = group === "version" ? versions(rows) : "";
     const label = name => group === "foe" ? who(name) : group === "place" ? PLACE_NAME[name] ?? name : group === "bot" ? proper(name) : name;
-    return `<section class="box" data-k="${group}"><header><h2>${title}</h2></header><table class="rates"><thead><tr><th></th><th>Hands</th><th>Chips</th><th>bb/100</th><th></th></tr></thead><tbody>${rows.map(([, name, hands, chips, rate, wide]) => {
+    return `<section class="box" data-k="${group}"><header><h2 id="by-${group}">${title}</h2></header><table class="rates"><thead><tr><th></th><th>Hands</th><th>Chips</th><th>bb/100</th><th></th></tr></thead><tbody>${rows.map(([, name, hands, chips, rate, wide]) => {
       const tone = rate - wide > 0 ? "up" : rate + wide < 0 ? "down" : "";
       return `<tr class="${hands < THIN ? "thin" : ""}"><td>${group === "foe" ? label(name) : esc(label(name))}</td><td class="n">${num(hands)}</td><td class="n ${colour(chips)}">${gain(chips)}</td><td class="n">${gain(rate)} <small>±${num(wide)}</small></td><td><span class="range ${tone}" style="--zero:${at(0)};--from:${at(rate - wide)};--to:${back(rate + wide)};--at:${at(rate)}"><i></i><b></b></span></td></tr>`;
     }).join("")}</tbody></table>${against}</section>`;
   }).join(""));
+}
+// Every starting hand in its place: green won, red lost, stronger the surer it is; pale where few hands say little.
+function drawHeat(counts) {
+  const mine = new Map(counts.filter(r => r[0] === (statsOf ? `${statsOf}/hand` : "hand")).map(r => [r[1], r])), blind = mine.get("unknown");
+  el("heatbox").hidden = !mine.size;
+  if (!mine.size) return;
+  const cell = k => {
+    const name = kindName(k), r = mine.get(name);
+    if (!r) return `<i data-tip="${name}: not yet dealt">${name}</i>`;
+    const [, , hands, chips, rate, wide] = r, sure = Math.min(1, Math.abs(rate) / Math.max(1, wide)), few_ = Math.min(1, hands / 25);
+    const deep = Math.round(12 + 70 * sure * few_);
+    return `<i class="${rate > 0 ? "won" : "lost"} ${deep > 45 ? "deep" : ""}" style="--sure:${deep}%" data-tip="${name}: ${gain(chips)} chips in ${count(hands, "hand")}, ${gain(rate)} ± ${num(wide)} bb/100">${name}</i>`;
+  };
+  const best = [...mine.values()].filter(r => r[1] !== "unknown" && r[2] >= 15).sort((a, b) => b[3] - a[3]), words = list => list.map(r => `${r[1]} ${gain(r[3])}`).join(", ");
+  draw(el("heat"), `<div class="grid13 large heat" role="img" aria-label="Results by starting hand.${best.length ? ` Best: ${words(best.slice(0, 5))}. Worst: ${words(best.slice(-5).reverse())}` : " Not enough hands yet."}">${Array.from({ length: 169 }, (_, k) => cell(k)).join("")}</div>`);
+  draw(el("heatsub"), `${best.length ? `Most won with ${words(best.slice(0, 3))}. Most lost with ${words(best.slice(-3).reverse())}.` : "Needs at least 15 hands of one starting hand."}${blind ? ` The cards of ${count(blind[2], "older hand")} are not in the log.` : ""}`);
 }
 // The newest version with enough hands against all hands of the versions before it.
 function versions(rows) {
@@ -1229,7 +1295,7 @@ function drawHealth() {
     { name: "Gap", get: h => Math.abs(h[3]), show: h => n(`${h[3] > 0 ? "+" : ""}${h[3].toFixed(1)} ± ${h[4].toFixed(1)}`, Math.abs(h[3]) > Math.max(3, h[4]) ? "down" : "") },
   ], fit.habits, { key: h => h[0] });
 }
-const SORTS = { data: ["safe", "lost", "broken", "copy"], machine: ["slow", "memory", "disk", "update"] };
+const SORTS = { data: ["safe", "lost", "broken", "copy-late", "copy-missing"], machine: ["slow", "slower", "leak", "memory", "disk", "update"] };
 const DID = { "in": "Signed in", "wrong key": "Tried a wrong key", "out everywhere": "Signed out everywhere", pause: "Paused the bots", play: "Let the bots play", update: "Pressed an update button" };
 function drawIncidents() {
   const want = el("inckind").value, open_ = entries.incidents.filter(x => !x.until);
@@ -1292,6 +1358,7 @@ function drawLab() {
   draw(el("labsub"), `${count(rows.length, "experiment")}, as of ${date(lab.at)}`);
   draw(el("labnote"), "Failed ones stay here with the reason, so nobody tries them twice.");
   draw(el("tried"), rows.map(x => `<li><div><h3><i class="lamp ${VERDICT[x.verdict] ?? "wait"}"></i>${esc(x.name)}</h3><p>${esc(x.idea)}.</p><p><b>${esc(x.result)}</b></p><p class="dim">${esc(x.test)}. ${x.note ? `${esc(x.note)}.` : ""}</p></div><span class="dim">${esc(x.verdict)}<br>${esc(x.date)}</span></li>`).join("") || `<li>Nothing fits.</li>`);
+  drawSpots();
   const names = new Map(state.version.log.filter(e => e.kind === "installed").map(e => [e.text.split(" ")[1]?.slice(0, 7), e.text.replace("Installed ", "")]));
   table("labversions", [
     { name: "Version", left: true, show: r => names.has(r[1]) ? versionText(names.get(r[1])) : `<small>${esc(r[1])}</small>` },
@@ -1302,6 +1369,22 @@ function drawLab() {
   table("nets", ["Net", "Fingerprint", "Job", "In use since", "Learned from", "Passes", "Seed"].map((name, i) => ({ name, left: true, show: r => esc(r[i]) })), lab.nets, { key: r => r[0] });
   draw(el("gates"), lab.gates.map(g => `<li><span><i class="lamp ${g.state === "pass" ? "good" : "wait"}"></i>${esc(g.name)}: ${esc(g.state)}</span><span class="dim">${esc(g.why)}</span></li>`).join(""));
 }
+// Rows: kind, decisions, hands, said, came, ± of came, ± of the difference, lead over the next best, mark.
+function drawSpots() {
+  const all = lab.knowledge, some = el("spotdays").value ? all?.recent : all, want = el("spotkind").value;
+  const raising = name => /raise|bet|squeeze|open|more than the pot/.test(name) && !/(call|check|fold)$/.test(name) && !/^no /.test(name);
+  const rows = (some?.rows ?? []).filter(r => !r[0].endsWith("fold") && r[2] >= 60 && (!want || (want === "leak" ? r[8] : raising(r[0]))));
+  draw(el("spotsub"), some ? `${num(some.decisions)} decisions${some.days ? `, last ${count(some.days, "day")}` : ""}, as of ${date(all.at)}` : "");
+  table("spots", [
+    { name: "Kind of spot", left: true, get: r => r[0], up: true, show: r => `${esc(upper(r[0]))}${r[8] ? `<small class="bad">${esc(r[8])}</small>` : ""}` },
+    { name: "Times", get: r => r[1], show: r => num(r[1]) },
+    { name: "Expected", hint: "What the bot said it would bring", get: r => r[3], show: r => gain(r[3]) },
+    { name: "Came", hint: "What it brought, with the 95% interval", get: r => r[4], show: r => `${n(gain(r[4]), colour(r[4]))} ± ${num(r[5])}` },
+    { name: "Difference", hint: "Came less expected, with the 95% interval", get: r => r[4] - r[3], show: r => `${gain(r[4] - r[3])} ± ${num(r[6])}` },
+    { name: "Lead", hint: "By how much the choice between a raise and the rest was said to matter", get: r => r[7], show: r => num(r[7]) },
+  ], rows, { by: 1, key: r => r[0], kind: r => r[8] ? "marked" : "", most: 100, none: all ? "Nothing marked." : "The daily job has not counted yet." });
+}
+for (const id of ["spotdays", "spotkind"]) el(id).addEventListener("change", drawLab);
 el("labkind").addEventListener("change", drawLab);
 el("labfind").addEventListener("input", drawLab);
 
@@ -1319,49 +1402,17 @@ function drawLight() {
   el("light").ariaLabel = `${word}. To the Health page`;
 }
 
-/* ---- search ---- */
-const PAGE_WORDS = { home: "season bots leaderboard days", table: "live cards thinking", players: "opponents rivals", hands: "replay history search", stats: "results place street version luck opponents", health: "errors backup memory trouble time", updates: "version install changelog", lab: "experiments nets gates versions research", help: "keys meaning explain question", about: "what is this source" };
-let sought = 0;
-function seek() {
-  el("seekfor").value = "";
-  draw(el("found"), "");
-  el("seek").showModal();
-  look();
-}
-async function look() {
-  const text = el("seekfor").value.trim().toLowerCase(), mine = ++sought, has = s => s.toLowerCase().includes(text);
-  const line = (html, what) => `<li>${html}<small class="dim">${what}</small></li>`;
-  const pages = PAGES.filter(p => has(p) || text.length > 2 && has(PAGE_WORDS[p] ?? "")).map(p => line(`<a href="#${p}" data-found>${upper(p)}</a>`, "page"));
-  const bots = text ? state.bots.filter(b => has(b.bot)).map(b => line(`<button data-found data-watch="${esc(b.bot)}">${esc(b.bot)}</button>`, "bot")) : [];
-  const names = new Map();
-  if (text) for (const x of [...state.bots.flatMap(b => b.seats), ...state.rivals, ...(state.season?.top ?? [])]) if (has(x.name)) names.set(x.name.toLowerCase(), x.name);
-  const people = [...names.values()].slice(0, 12).map(name => line(who(name), "player"));
-  const show = hands => { if (mine === sought) draw(el("found"), [...bots, ...people, ...hands, ...pages].join("") || `<li>Nothing found.</li>`); };
-  show([]);
-  // A hand's number: letters a to f, digits and dashes.
-  if (!state.owner || !/^[0-9a-f-]{6,}$/.test(text)) return;
-  try {
-    const reply = await fetch(`/api/hands?${new URLSearchParams({ id: text })}`, { cache: "no-store" });
-    if (reply.ok) show((await reply.json()).hands.slice(0, 8).map(h => line(`<a data-found href="#hands/${encodeURIComponent(h.log)}/${encodeURIComponent(h.id)}">${esc(proper(h.bot))}, ${WHEN.format(h.at)}</a>`, "hand")));
-  } catch { /* the rest was found without it */ }
-}
-el("seekopen").addEventListener("click", seek);
-el("seekfor").addEventListener("input", look);
-el("seek").addEventListener("keydown", event => { if (event.key === "Enter" && event.target === el("seekfor")) { event.preventDefault(); el("found").querySelector("a, button")?.click(); } });
-el("seek").addEventListener("click", event => {
-  const at = event.target.closest("[data-found], [data-who]");
-  if (event.target === el("seek") || at) el("seek").close();
-  if (at?.dataset.watch) { watched = at.dataset.watch; location.hash = "#table"; redraw(); }
-});
-addEventListener("keydown", event => {
-  if (event.key === "/" && state && !event.ctrlKey && !event.metaKey && !event.altKey && !document.querySelector("dialog[open]") && !event.target.closest?.("input, select, textarea")) { event.preventDefault(); seek(); }
-});
-
 /* ---- what Home shows ---- */
-const BOXES = { opsbox: "Operator panel", tiles: "The leader's numbers", moments: "Moments", season: "Season", crewbox: "Bots", foesbox: "Best and worst at our tables", board: "Leaderboard", daybox: "The last hours", daysbox: "Day by day" };
+const BOXES = { opsbox: "Operator panel", tiles: "The leader's numbers", pulsebox: "Live activity", moments: "Moments", season: "Season", crewbox: "Bots", foesbox: "Best and worst at our tables", board: "Leaderboard", daybox: "The last hours", daysbox: "Day by day" };
 const first_order = Object.keys(BOXES).map(id => el(id));
 let choice = { off: [], order: [] };
-try { choice = { ...choice, ...JSON.parse(localStorage.getItem("home") ?? "{}") }; } catch { /* private window, or not ours */ }
+try {
+  const saved = JSON.parse(localStorage.getItem("home") ?? "{}");
+  if (saved && typeof saved === "object") {
+    if (Array.isArray(saved.off)) choice.off = saved.off;
+    if (Array.isArray(saved.order)) choice.order = saved.order;
+  }
+} catch { /* private window, or not ours */ }
 // Boxes move among those of their own column.
 function arrange() {
   const known = id => id in BOXES && el(id);
@@ -1499,10 +1550,29 @@ document.addEventListener("click", async event => {
   sending = false;
 });
 
+/* ---- command centre: the core in the middle, every table around it ---- */
+function drawCommand() {
+  const b = leader(), on = state.bots.filter(x => !resting(x)), won = state.bots.reduce((all, x) => all + tally(x).net, 0), hands = state.bots.reduce((all, x) => all + tally(x).hands, 0);
+  // One scene for both pages: it is carried over, not started twice.
+  if (el("scene").parentNode !== el("bridgecore")) el("bridgecore").append(el("scene"));
+  Core.tell(state.bots, (state.bots.find(x => x.bot === watched && x.seats.length) ?? state.bots.find(x => x.seats.length))?.bot ?? "");
+  draw(el("bridgescore"), `<p class="over">${state.season ? `Season ${num(state.season.n)}, ` : ""}${count(state.bots.filter(active).length, "bot")} at work</p><b class="${colour(won)}">${live(won, "gain")}</b><p>${count(hands, "hand")}${b && standing(b) ? `, best rank #${num(standing(b).rank)}` : ""}</p>`);
+  const boxes = el("bridgetables");
+  draw(boxes, on.map(x => `<section data-k="${esc(x.bot)}" aria-label="${esc(x.bot)}'s table"><h2><a href="#table" data-watch="${esc(x.bot)}">${portrait(x.bot)}${esc(x.bot)}</a><small>${esc(doing(x))}</small></h2><div class="felt"></div></section>`).join(""));
+  on.forEach((x, i) => { const at = boxes.children[i]?.querySelector(".felt"); if (at) drawFelt(x, at); });
+}
+el("bridgetables").addEventListener("click", event => { const at = event.target.closest("[data-watch]"); if (at) watched = at.dataset.watch; });
+el("wholescreen").addEventListener("click", async () => {
+  try { if (document.fullscreenElement) await document.exitFullscreen(); else await el("command").requestFullscreen(); }
+  catch { tell("This browser does not allow the whole screen here."); }
+});
+document.addEventListener("fullscreenchange", () => { el("wholescreen").textContent = document.fullscreenElement ? "Leave full screen" : "Full screen"; });
+
 /* ---- pages and news ---- */
 const PAGES = Array.from(document.querySelectorAll("article"), a => a.id);
 const DRAW = {
-  home() { const b = leader(); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawDays(); drawFoes(); },
+  command: drawCommand,
+  home() { const b = leader(); if (el("scene").parentNode !== el("hero")) el("hero").prepend(el("scene")); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawDays(); drawFoes(); },
   table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, lab: drawLab, help() {}, about() {}, updates: drawUpdates,
 };
 let page = "home", asked = 0, linked = null;
@@ -1523,14 +1593,21 @@ function openPage() {
   const [name, log, id] = location.hash.slice(1).split("/").map(x => { try { return decodeURIComponent(x); } catch { return ""; } });
   page = PAGES.includes(name) ? name : "home";
   if (page === "hands" && log && id) { if (state) replay(log, id); else linked = [log, id]; }
-  for (const id of PAGES) el(id).hidden = id !== page;
-  for (const link of document.querySelectorAll("nav a")) {
-    if (link.hash === `#${page}`) link.ariaCurrent = "page"; else link.ariaCurrent = null;
-  }
   document.title = page === "home" ? "Svan" : `${upper(page)} | Svan`;
-  drawAll();
-  scrollTo(0, 0);
+  const turn = () => {
+    for (const id of PAGES) el(id).hidden = id !== page;
+    for (const link of document.querySelectorAll("nav a")) {
+      if (link.hash === `#${page}`) link.ariaCurrent = "page"; else link.ariaCurrent = null;
+    }
+    drawAll();
+    scrollTo(0, 0);
+  };
+  turn();
+  // The new page rises into place. Nothing is copied first: a picture of the old page made a press wait for it.
+  if (state && opened) el("main").classList.add("turned");
+  opened = true;
 }
+let opened = false;
 addEventListener("hashchange", openPage);
 document.querySelector(".jump").addEventListener("click", event => { event.preventDefault(); el("main").focus(); });
 el("unlock").addEventListener("click", () => el("door").showModal());
@@ -1542,13 +1619,60 @@ el("leave").addEventListener("click", async () => {
   } catch { tell("The website did not answer. You are still signed in."); }
 });
 new ResizeObserver(redraw).observe(el("main"));
+
+/* ---- look and motion ---- */
+const moving = () => !still.matches && look_.now.motion !== "off";
+const WAYS = {
+  theme: ["Colours", { night: "Night", day: "Day", contrast: "High contrast" }], scene: ["Scene on Home", { auto: "By this computer", max: "Best", balanced: "Lighter", light: "Still picture" }],
+  motion: ["Motion", { auto: "As the system asks", off: "Off" }], table: ["Poker table", { space: "In space", flat: "Flat" }],
+  sound: ["Sounds for big hands and a bot that stops", { off: "Off", on: "On" }],
+};
+const sceneNow = () => ({ quality: look_.now.scene, still: !moving() });
+function drawLooks() {
+  draw(el("lookways"), Object.entries(WAYS).map(([what, [title, ways]]) => `<fieldset><legend>${title}</legend><div class="picks">${Object.entries(ways).map(([way, name]) => `<button type="button" data-what="${what}" data-way="${way}" aria-pressed="${look_.now[what] === way}">${name}</button>`).join("")}</div>${what === "sound" && look_.now.sound === "on" ? `<label class="loud">How loud<input type="range" id="loud" min="0" max="1" step="0.05" value="${look_.volume()}"></label>` : ""}</fieldset>`).join(""));
+}
+el("lookways").addEventListener("change", event => { if (event.target.id === "loud") { look_.volume(Number(event.target.value)); Sound.sample(); } });
+// What this computer manages, measured, so that the choice above is no guess.
+function drawRate() {
+  const f = Core.facts(), how = { max: "best", balanced: "lighter", light: "a still picture" }[f.grade];
+  draw(el("lookrate"), f.drawn !== "WebGL2" ? "The scene is a still picture here." : f.rate ? `The scene ran here with ${num(f.rate)} pictures a second, quality: ${how}.` : "How smoothly the scene runs is measured while Home is open.");
+}
+el("lookopen").addEventListener("click", () => { drawLooks(); drawRate(); el("looks").showModal(); });
+el("lookdone").addEventListener("click", () => el("looks").close());
+el("lookways").addEventListener("click", event => {
+  const b = event.target.closest("button");
+  if (!b) return;
+  look_.set(b.dataset.what, b.dataset.way);
+  drawLooks();
+  if (b.dataset.what === "sound") Sound.sample();
+  if (b.dataset.what === "scene" || b.dataset.what === "motion") { Core.set(sceneNow()); drawHold(); }
+});
+el("lookreset").addEventListener("click", () => { look_.reset(); drawLooks(); Core.set(sceneNow()); drawHold(); });
+still.addEventListener("change", () => Core.set(sceneNow()));
+el("hold").addEventListener("click", () => {
+  look_.set("motion", look_.now.motion === "off" ? "auto" : "off");
+  Core.set(sceneNow());
+  drawHold();
+});
+function drawHold() {
+  const off = !moving();
+  // Nothing to pause where a still picture stands.
+  el("hold").hidden = still.matches || Core.facts().grade === "light";
+  el("hold").textContent = off ? "Move" : "Pause";
+  el("hold").setAttribute("aria-pressed", off);
+}
+drawHold();
+Core.start(el("scene").firstElementChild, sceneNow());
 setInterval(count_on, SECOND);
 
 function news(next) {
   const first = !state;
+  if (first) document.documentElement.dataset.ready = "";
   // Those that rest go last, so the number keys start with a bot that plays.
   next.bots.sort((a, b) => resting(a) - resting(b));
   state = next;
+  Pulse.note(state.bots, clock());
+  Sound.hear(state.bots);
   if (state.version.phase !== "idle") ordered = null;
   if (first) {
     try { watched = localStorage.getItem("watch") ?? ""; } catch { /* private window */ }
@@ -1571,7 +1695,8 @@ async function ask() {
 }
 function say(lost) {
   const on = state?.bots.filter(active).length;
-  el("line").textContent = lost ? "No connection, retrying" : on ? `Live, ${count(on, "bot")} on` : "No bot on";
+  document.documentElement.toggleAttribute("data-lost", lost && !!state);
+  el("line").textContent = lost ? `No connection, retrying${state ? `. Shown as of ${TIME.format(state.now)}` : ""}` : on ? `Live, ${count(on, "bot")} on` : "No bot on";
   el("line").className = lost ? "lost" : "";
 }
 function told(kind, message) {
@@ -1598,14 +1723,16 @@ function listen() {
     mine.close();
     // Without a stream we ask now and then, and keep trying to get it back.
     broken++;
-    try { await ask(); say(false); } catch { say(true); }
+    try { await ask(); if (mine !== stream) return; say(false); } catch { if (mine !== stream) return; say(true); el("waitwords").textContent = `No answer from the website yet, asking again (${num(broken)})`; }
+    if (mine !== stream) return;
     again = setTimeout(listen, Math.min(5, broken) * SECOND);
   };
   mine.onerror = fail;
   mine.onopen = async () => {
     // What changes while we fetch the whole picture is told right after it.
     try { await ask(); } catch { fail(); return; }
-    const missed = early;
+    if (mine !== stream) return;
+    const missed = early ?? [];
     early = null;
     broken = 0;
     say(false);

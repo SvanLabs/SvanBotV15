@@ -40,12 +40,14 @@ pub struct Setup {
     pub lab: str = "/srv/svan/lab.json",
     /// Listen on every address, not only this machine's own.
     pub open: bool = false,
+    /// For tests: seconds between two points of the season, instead of ten minutes, and as often the keeper looks.
+    pub step_s: i64 = 0,
 }
 
 fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 pub fn load_known(data: str) -> Known needs { std.sys.Fs } {
-    try { std.json.decode<Known>(std.sys.Fs.read_text("$data/web/known.json")?)? } catch { _ => Known {} }
+    try { std.json.decode<Known>(std.sys.Fs.read_text("$data/web/known.json")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Known {} }
 }
 
 /// What we knew when the website stopped. The race of the season is nowhere else, so a file that makes no
@@ -66,14 +68,14 @@ fn start_from(data: str) -> Known needs { std.sys.Fs, std.sys.Stdio } {
 /// The client's files, in the order of their names.
 pub fn live_files(data: str) -> Vec<str> needs { std.sys.Fs } {
     let names: Vec<str> = []
-    let entries = try { std.sys.Fs.list("$data/live")? } catch { _ => return [] }
+    let entries = try { std.sys.Fs.list("$data/live")? } catch { std.sys.IoError { .. } => return [] }
     for e in entries {
         if e.name.ends_with(".json") { names.push(e.name.clone()) }
     }
     names.sort()
     let out: Vec<str> = []
     for n in names {
-        out.push(try { std.sys.Fs.read_text("$data/live/$n")? } catch { _ => continue })
+        out.push(try { std.sys.Fs.read_text("$data/live/$n")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue })
     }
     out
 }
@@ -109,17 +111,18 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
             let machine = look_at_machine()
             let text = health.json(wall_ms(), std.sys.Fs.read_text(cfg.saved) ?? "", machine, std.sys.Fs.read_text(cfg.fit) ?? "")
             std.sys.Fs.write("${cfg.data}/web/health.json", std.bytes.of_str(text))?
+            if trend.add(health, machine, was, wall_ms(), if cfg.step_s > 0 { cfg.step_s * 1000 } else { STEP_MS }) {
+                was = machine
+                std.sys.Fs.write("${cfg.data}/web/trend.json", std.bytes.of_str(std.json.encode(trend)))?
+            }
             let troubles = Incidents.open(cfg.data)
             let wrong = troubles.missing(live_files(cfg.data), svan.client.paused(cfg.data), wall_ms())
             wrong.append_move(health.wrong(machine, std.sys.Fs.read_text(cfg.saved) ?? "", wall_ms()))
+            wrong.append_move(trend.wrong())
             troubles.hear(wrong, wall_ms())
             let looked = std.num.parse_i64((std.sys.Fs.read_text("${cfg.data}/web/incidents-seen") ?? "0").trim()) ?? 0
             for i in 0..troubles.list.len() { if troubles.list[i].from <= looked { troubles.list[i].seen = true } }
             std.sys.Fs.write("${cfg.data}/web/incidents.json", std.bytes.of_str(std.json.encode(troubles)))?
-            if trend.add(health, machine, was, wall_ms()) {
-                was = machine
-                std.sys.Fs.write("${cfg.data}/web/trend.json", std.bytes.of_str(std.json.encode(trend)))?
-            }
         } catch { e => std.sys.Stdio.eprintln("health: $e") }
         known.meet(people.players, ours)
         people.field = usual(people.players, ours)
@@ -127,7 +130,7 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
         // Flushed, so a power cut leaves the old one or the new one.
         try { std.sys.Fs.write("${cfg.data}/web/known.json", std.bytes.of_str(std.json.encode(known)))? } catch { e => std.sys.Stdio.eprintln("known.json: $e") }
         try { std.sys.Fs.write("${cfg.data}/web/players.json", std.bytes.of_str(std.json.encode(people)))? } catch { e => std.sys.Stdio.eprintln("players.json: $e") }
-        for _ in 0..STANDINGS_S {
+        for _ in 0..(if cfg.step_s > 0 { std.num.min(cfg.step_s, STANDINGS_S) } else { STANDINGS_S }) {
             if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(1)) }
         }
     }
@@ -169,7 +172,7 @@ fn names_by_file(data: str) -> Map<str, str> needs { std.sys.Fs } {
 pub fn names_of(files: Vec<str>) -> Vec<str> {
     let ours: Vec<str> = []
     for text in files {
-        let b = try { std.json.decode<Bot>(text)? } catch { _ => continue }
+        let b = try { std.json.decode<Bot>(text)? } catch { std.json.Bad { .. } => continue }
         ours.push(std.text.lower(b.bot))
     }
     ours
@@ -246,7 +249,7 @@ priv fn Known.standings(mut k: Known, cfg: Setup, now: i64) -> bool needs { http
         }
         k.take(season, pages, now)
         true
-    } catch { _ => false }
+    } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } | std.json.Bad { .. } => false }
 }
 
 priv fn fetch(url: str) -> std.json.Value needs { http.Client } fails { http.ClientError, std.json.Bad } {
@@ -274,8 +277,9 @@ priv fn Known.add_page(mut k: Known, board: std.json.Value, mut all: Vec<Rank>) 
         let .Some(row) = board.at_view(i) else { break }
         let name: str = if row.get_view("bot_name") is .Some(v) { v.as_str() ?? "" } else { "" }
         let rank = number(row, "rank")
-        let rebuys = number(row, "rebuys")
-        let score: i64 = if row.get_view("score") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let rebuys = std.num.min(number(row, "rebuys"), 1_000_000_000)
+        let raw_score: i64 = if row.get_view("score") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+        let score = std.num.clamp(raw_score, -1_000_000_000_000, 1_000_000_000_000)
         if name.is_empty() || rank == 0 { continue }
         k.ranks.insert(std.text.lower(name), rank)
         all.push(Rank { rank, name, score, hands: number(row, "hands_played"), rebuys, won: score - START - REBUY * rebuys.to_i64() })
@@ -289,7 +293,7 @@ priv fn number(v: std.json.Value, key: str) -> u64 {
 
 /// A date in the venue's answer in Unix milliseconds, 0 when it is missing or odd.
 priv fn date(v: std.json.Value, key: str) -> i64 {
-    try { std.time.parse_rfc3339(v.get(key)?.as_str() ?? "")?.ns / 1_000_000 } catch { _ => 0 }
+    try { std.time.parse_rfc3339(v.get(key)?.as_str() ?? "")?.ns / 1_000_000 } catch { std.NotFound { .. } | std.Malformed { .. } => 0 }
 }
 
 /// Counts the hands added to our logs since `seen` (bytes per log).
@@ -301,6 +305,8 @@ priv fn count_logs(data: str, mut people: Map<str, Profile>, mut seen: Map<str, 
         let at = seen.lookup(e.name) ?? 0
         let fd: std.os.Fd = std.sys.Fs.open("$data/${e.name}", std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if size < at { at = 0 }
         loop {
             let buf = std.bytes.Bytes.new()
             if std.sys.Fs.read_at(fd, at, CHUNK, mut buf)? == 0 { break }
@@ -342,7 +348,7 @@ priv fn tick_of(line: str) -> Option<Tick> {
         let safe: str = if v.get_view("safe") is .Some(x) { x.as_str() ?? "" } else { "" }
         let ms: i64 = if safe.is_empty() { if v.get_view("ms") is .Some(x) { x.as_i64() ?? 0 } else { 0 } } else { -1 }
         .Some(Tick { at, ms, v: ver.clone() })
-    } catch { _ => .None }
+    } catch { std.json.Bad { .. } => .None }
 }
 
 /// Operator numbers for one bot from its ticks in `(since, now]`.
@@ -360,9 +366,9 @@ priv fn ops_of(ticks: Vec<Tick>, since: i64, now: i64) -> Ops {
     lat.sort()
     Ops {
         decisions: lat.len().to_i64(),
-        p50: pct_of(lat.clone(), 50),
-        p95: pct_of(lat.clone(), 95),
-        p99: pct_of(lat.clone(), 99),
+        p50: pct_of(lat, 50),
+        p95: pct_of(lat, 95),
+        p99: pct_of(lat, 99),
         safe_turns: safe,
         last_at,
         version,

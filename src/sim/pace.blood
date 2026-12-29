@@ -24,13 +24,13 @@ priv fn spot(hole: str, board: str, acts: Vec<svan.api.Act>, call: i64) -> svan.
 /// One hand on each street, close enough that thinking takes its time.
 priv fn spots() -> Vec<svan.api.Spot> {
     let acts: Vec<svan.api.Act> = [act(3, 0, .Raise, 50), act(4, 0, .Fold, 0), act(5, 0, .Call, 50)]
-    let out: Vec<svan.api.Spot> = [spot("Jh9h", "", acts.clone(), 50)]
+    let out: Vec<svan.api.Spot> = [spot("Jh9h", "", acts, 50)]
     for a in [act(0, 0, .Call, 50), act(1, 0, .Fold, 0), act(2, 0, .Call, 30), act(2, 1, .Check, 0), act(3, 1, .Raise, 90), act(5, 1, .Call, 90)] { acts.push(a) }
-    out.push(spot("Jh9h", "Th7c2h", acts.clone(), 90))
+    out.push(spot("Jh9h", "Th7c2h", acts, 90))
     for a in [act(0, 1, .Call, 90), act(2, 1, .Fold, 0), act(3, 2, .Raise, 260), act(5, 2, .Fold, 0)] { acts.push(a) }
-    out.push(spot("Jh9h", "Th7c2hJc", acts.clone(), 260))
+    out.push(spot("Jh9h", "Th7c2hJc", acts, 260))
     for a in [act(0, 2, .Call, 260), act(3, 3, .Raise, 500)] { acts.push(a) }
-    out.push(spot("Jh9h", "Th7c2hJc4s", acts.clone(), 500))
+    out.push(spot("Jh9h", "Th7c2hJc4s", acts, 500))
     out
 }
 /// The chips and errors of every option added up: any difference in an answer shows here.

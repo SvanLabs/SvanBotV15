@@ -17,3 +17,11 @@ test "a hand whose cards nobody knows is left out" {
     let data = "$HAND\n"
     assert load(std.bytes.of_str(data).view_of(), "alfa", 10, svan.engine.Book.new(), Map.new<str, str>()).is_empty()
 }
+
+test "holes skips empty hand ids and load reads final line without newline" {
+    let log = "{\"hand\":\"\",\"hole\":\"AsKd\"}\n{\"hand\":\"h1\",\"hole\":\"QsQd\"}\n"
+    let known = holes(log)
+    assert known.len() == 1 && known.lookup("").is_none()
+    let cases = load(std.bytes.of_str(HAND).view_of(), "Alfa", 10, svan.engine.Book.new(), known)
+    assert cases.len() == 1 && svan.poker.cards_text(cases[0].hole.view_of()) == "QsQd"
+}

@@ -1,0 +1,168 @@
+/// How many real players changed their play more than chance explains? `blood build --release svan.sim.shift.main -o target/shift`,
+/// then `target/shift hands.jsonl models FROM TO 150`: over hands FROM to TO, everybody with 150 hands or more.
+///
+/// The nets say how often an unknown player folds or raises in each spot, so a hard spot is not taken for a change.
+/// What someone did beyond that, hand by hand, makes four sums: folds and raises, before and after the flop. The largest jump in
+/// them over all moments is held against the same hands in shuffled order, in blocks because hands of one sitting
+/// hang together. Two checks go with it: two halves of different players must be noticed, shuffled hands must not.
+namespace svan.sim.shift
+
+/// One hand of a player: what they did less what was expected, and how much luck there is in it.
+@derive(Copy)
+pub struct Step { pub more: [f64; 4], pub vary: [f64; 4] }
+
+fn Step.none() -> Step { Step { more: [0.0f64; 4], vary: [0.0f64; 4] } }
+
+/// Shuffles for each player.
+const TRIES: u64 = 999
+
+/// The largest jump between what came before a moment and what came after it, over the middle four fifths.
+pub fn jump(v: [Step]) -> f64 {
+    let all = Step.none()
+    for s in v { for k in 0..4u64 {
+        all.more[k] += s.more[k]
+        all.vary[k] += s.vary[k]
+    } }
+    let most: f64 = 0.0
+    let sum = Step.none()
+    for i in 0..v.len {
+        for k in 0..4u64 {
+            sum.more[k] += v[i].more[k]
+            sum.vary[k] += v[i].vary[k]
+        }
+        if (i + 1) * 10 < v.len || (i + 1) * 10 > v.len * 9 { continue }
+        let gap: f64 = 0.0
+        for k in 0..4u64 {
+            // Too little of this kind on one side says nothing about it.
+            if sum.vary[k] < 1.0 || all.vary[k] - sum.vary[k] < 1.0 { continue }
+            let share = sum.vary[k] / all.vary[k]
+            let d = sum.more[k] - share * all.more[k]
+            gap += d * d / (all.vary[k] * share * (1.0 - share))
+        }
+        most = std.f64.max(most, gap)
+    }
+    most
+}
+
+/// The same hands with their blocks of `size` in another order.
+fn mixed(v: [Step], size: u64, mut rng: svan.poker.Rng) -> Vec<Step> {
+    let blocks = (v.len + size - 1) / size
+    let order: Vec<u64> = []
+    for i in 0..blocks { order.push(i) }
+    for i in 0..blocks {
+        let j = i + rng.below(blocks - i)
+        let x = order[i]
+        order[i] = order[j]
+        order[j] = x
+    }
+    let out: Vec<Step> = Vec.with_capacity<Step>(v.len)
+    for b in order { for s in v[b * size..std.num.min(b * size + size, v.len)] { out.push(s) } }
+    out
+}
+
+/// How likely chance alone makes a jump as large as this player's.
+pub fn chance(v: [Step], size: u64, seed: u64) -> f64 {
+    let rng = svan.poker.Rng.new(seed)
+    let real = jump(v)
+    let as_large: u64 = 1
+    for _ in 0..TRIES { if jump(mixed(v, size, mut rng)) >= real { as_large += 1 } }
+    as_large.to_f64() / (TRIES + 1).to_f64()
+}
+
+/// How many of the smallest chances stay when at most a tenth of those named may be false (Benjamini and Hochberg).
+pub fn named(chances: [f64]) -> u64 {
+    let out: u64 = 0
+    for p in chances {
+        let rank: u64 = 0
+        for q in chances { if q <= p { rank += 1 } }
+        if p <= 0.1 * rank.to_f64() / chances.len.to_f64() { out = std.num.max(out, rank) }
+    }
+    out
+}
+
+fn say(what: str, players: [Vec<Step>], size: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let jobs: Vec<u64> = []
+    for i in 0..players.len { jobs.push(i) }
+    let got = std.tasks.par_map_dynamic(jobs, 1, { i => chance(players[i], size, 7000 + i) })
+    let n = got.len().to_f64()
+    if n == 0.0 { return }
+    let low: f64 = 0.0
+    for p in got { if p < 0.05 { low += 1.0 } }
+    // Wilson's interval, which also holds for few players.
+    let share = low / n
+    let mid = (share + 1.92 / n) / (1.0 + 3.84 / n)
+    let wide = 1.96 * std.f64.sqrt(share * (1.0 - share) / n + 0.96 / (n * n)) / (1.0 + 3.84 / n)
+    std.sys.Stdio.write_out("$what, blocks of $size: $low of $n players below 5%, chance explains ${0.05 * n}; share ${(share * 100.0).to_f32()}% (${((mid - wide) * 100.0).to_f32()} to ${((mid + wide) * 100.0).to_f32()}); named with a tenth false: ${named(got)}\n")?
+}
+
+/// Every player's hands in order, without names.
+fn steps(hands: [svan.api.Record], got: svan.sim.people.People, least: u64) -> Vec<Vec<Step>> {
+    let index: Map<str, u64> = Map.new<str, u64>()
+    let all: Vec<Vec<Step>> = []
+    // `before` lists person by person, each from the first hand to the last.
+    for n in got.before {
+        let name = hands[n.who / 8].players[n.who % 8].name
+        let found: Option<u64> = index.lookup(name)
+        let i = found ?? all.len()
+        if i == all.len() {
+            index.insert(name.clone(), i)
+            all.push([])
+        }
+        let s = Step.none()
+        for c in n.choices {
+            let late: u64 = if c.street > 0 { 2 } else { 0 }
+            if c.facing {
+                s.more[late] += (if c.did == 0 { 1.0 } else { 0.0 }) - c.fold.to_f64()
+                s.vary[late] += (c.fold * (1.0 - c.fold)).to_f64()
+            }
+            s.more[late + 1] += (if c.did > 1 { 1.0 } else { 0.0 }) - c.raise.to_f64()
+            s.vary[late + 1] += (c.raise * (1.0 - c.raise)).to_f64()
+        }
+        all[i].push(s)
+    }
+    let out: Vec<Vec<Step>> = []
+    for v in move all { if v.len() >= least { out.push(move v) } }
+    out
+}
+
+/// The first half of each player followed by the second half of the next one.
+fn spliced(players: [Vec<Step>]) -> Vec<Vec<Step>> {
+    let out: Vec<Vec<Step>> = []
+    for i in 0..players.len {
+        let a = players[i]
+        let b = players[(i + 1) % players.len]
+        let v: Vec<Step> = []
+        for s in a.view_of()[0..a.len() / 2] { v.push(s) }
+        for s in b.view_of()[b.len() / 2..b.len()] { v.push(s) }
+        out.push(move v)
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let read = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let from = std.num.parse_u64(args[2]) ?? 0
+    let to = std.num.min(std.num.parse_u64(args[3]) ?? 0, read.len())
+    let least = std.num.parse_u64(args[4]) ?? 150
+    let hands = read.view_of()[from..to]
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let data = svan.sim.people.sort_hands(b.combos, hands)
+    // Everybody as an unknown player: habits that follow the player would hide the change we look for.
+    for p in 0..data.parts.len() { for m in 0..data.parts[p].moves.len() { for k in 45..64u64 { data.parts[p].moves[m].x[k] = 0.0 } } }
+    let players = steps(hands, svan.sim.people.meet(b, hands, data, 0, false), least)
+    let sum: u64 = 0
+    for v in players { sum += v.len() }
+    std.sys.Stdio.write_out("${hands.len} hands, ${players.len()} players with $least or more, $sum hands of theirs\n")?
+    for size in [10u64, 1, 25] { say("as they played", players, size)? }
+    let rng = svan.poker.Rng.new(17)
+    let shuffled: Vec<Vec<Step>> = []
+    // Ten times each, to know the rate of false alarms well.
+    for _ in 0..10u64 { for v in players { shuffled.push(mixed(v, 1, mut rng)) } }
+    say("shuffled, nobody changed", shuffled, 10)?
+    say("two players in one, everybody changed", spliced(players), 10)?
+}

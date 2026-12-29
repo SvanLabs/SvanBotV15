@@ -1,0 +1,226 @@
+/// Which decisions hang on an assumption? Real decisions of our bots are thought over again with one thing changed at a time:
+/// `target/hangs hands.jsonl models LAST NAME [NAME...]`: hands oldest first with our cards in `h`, nets, how many of the last
+/// decisions to take, and our names.
+///
+/// The changes: the others fold about five points more or less from here on; their hands are thought wider or narrower than the
+/// estimate; each net for the opponents alone instead of all together. And once nothing but other luck in the imagined
+/// hands, to see how much is noise. For each: how often another move comes out, and what it would cost to have been wrong, both ways:
+/// to change for nothing, and to stay although the change is true.
+namespace svan.sim.hangs
+
+/// Odds of folding times this: about five points where a player folds every second time.
+const NUDGE: f32 = 0.2
+/// Weights of the estimate to this power: below 1 it is wider, above 1 narrower.
+const WIDER: f32 = 0.75
+const NARROWER: f32 = 1.33
+
+pub struct Turn {
+    record: svan.api.Record
+    /// Number of the action in the hand.
+    act: u64
+    hole: Vec<u8>
+    looks: [[f32; 19]; 6]
+    leans: Vec<svan.engine.Lean>
+}
+
+/// What one change did to one decision.
+@derive(Copy)
+pub struct Shift {
+    pub change: u64
+    pub street: u64
+    pub facing: bool
+    /// 0 fold, 1 check or call, 2 raise, before and after the change.
+    pub was: u64
+    pub now: u64
+    /// Raise totals, for a raise of another size.
+    pub to_was: f64
+    pub to_now: f64
+    /// Chips lost by changing if the change is false, and by not changing if it is true.
+    pub vain: f64
+    pub missed: f64
+    pub pot: f64
+}
+
+/// The same nets, but everyone folds with odds times e^`by`.
+pub fn folding(b: svan.engine.Brain, by: f32) -> svan.engine.Brain {
+    let out = b.clone()
+    bend(mut out.policy, by)
+    for i in 0..out.more.len() { bend(mut out.more[i], by) }
+    out
+}
+
+/// The first eight traits of a hand add up to one, so the same step on each moves the odds of folding for every hand alike.
+priv fn bend(mut p: svan.engine.Policy, by: f32) {
+    let bias = svan.engine.POLICY_WEIGHTS - 128
+    for k in 0..8u64 { p.w[bias + k * svan.engine.ACTIONS] += by }
+}
+
+/// One net for the opponents in place of all.
+fn alone(b: svan.engine.Brain, i: u64) -> svan.engine.Brain {
+    let out = b.clone()
+    if i > 0 { out.policy = b.more[i - 1].clone() }
+    out.more = []
+    out
+}
+
+priv fn tempered(k: svan.engine.Track, power: f32) -> svan.engine.Track {
+    let out = k.clone()
+    for i in 0..out.weight.len() { if out.weight[i] > 0.0 { out.weight[i] = std.f32.pow(out.weight[i], power) } }
+    out
+}
+
+pub const CHANGES: [str; 11] = [
+    "other luck", "they fold more", "they fold less", "their hands wider", "their hands narrower",
+    "net 1 alone", "net 2 alone", "net 3 alone", "net 4 alone", "net 5 alone", "net 6 alone",
+]
+
+/// `move_` of the second thought, found among the options of the first.
+priv fn same_move(a: svan.engine.Thought, b: svan.engine.Thought, m: u64) -> u64 {
+    if m < 2 { return m }
+    for i in 2..a.count { if a.to[i] == b.to[m] { return i } }
+    a.best
+}
+
+fn study(brains: Vec<svan.engine.Brain>, t: Turn, seed: u64) -> Vec<Shift> {
+    let out: Vec<Shift> = []
+    let b = brains[0]
+    let .Some(r) = svan.engine.Replay.start(t.record.players, t.record.button, t.record.big_blind) else { return out }
+    let k = svan.engine.Track.new(b, r.t, t.looks, 5)
+    k.know(t.leans.view_of())
+    for x in 0..t.act {
+        let a = t.record.acts[x]
+        while k.g.t.street < a.street.to_u64() {
+            if k.g.t.actor != k.g.t.n || t.record.board.len() < k.g.t.street + 3 { return out }
+            k.street(b, t.record.board.view_of()[0..k.g.t.street + 3], 48)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i { return out }
+        let to = k.g.t.street_in[i] + a.added.to_i32()
+        k.act(b, if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }, to)
+    }
+    let mine = t.record.acts[t.act]
+    while k.g.t.street < mine.street.to_u64() {
+        if k.g.t.actor != k.g.t.n || t.record.board.len() < k.g.t.street + 3 { return out }
+        k.street(b, t.record.board.view_of()[0..k.g.t.street + 3], 48)
+    }
+    if k.g.t.actor >= k.g.t.n || r.at[mine.seat.to_u64()].to_u64() != k.g.t.actor { return out }
+    let hand = b.combos.of(t.hole[0], t.hole[1])
+    let e = svan.engine.Effort { boards: 24, samples: 1500, runs: 4 }
+    let first = b.think(k, hand, e, seed)
+    if first.samples == 0 { return out }
+    for change in 0..CHANGES.len() {
+        // The same imagined cards as in the first thought, so that only the change makes a difference.
+        let s = if change == 0 { seed + 1_000_003 } else { seed }
+        if change >= 5 && change - 5 > b.more.len() { break }
+        let then = if change == 0 { b.think(k, hand, e, s) }
+            else if change < 3 { brains[change].think(k, hand, e, s) }
+            else if change == 3 { b.think(tempered(k, WIDER), hand, e, s) }
+            else if change == 4 { b.think(tempered(k, NARROWER), hand, e, s) }
+            else { brains[change - 2].think(k, hand, e, s) }
+        if then.samples == 0 { continue }
+        out.push(Shift {
+            change, street: k.g.t.street, facing: first.facing, was: std.num.min(first.best, 2), now: std.num.min(then.best, 2),
+            to_was: first.to[first.best].to_f64(), to_now: then.to[then.best].to_f64(),
+            vain: (first.chips[first.best] - first.chips[same_move(first, then, then.best)]).to_f64(),
+            missed: (then.chips[then.best] - then.chips[same_move(then, first, first.best)]).to_f64(),
+            pot: k.g.t.pot.to_f64(),
+        })
+    }
+    out
+}
+
+/// Another kind of move, or a raise of quite another size.
+pub fn Shift.flips(s: Shift) -> bool {
+    if s.was != s.now { return true }
+    s.was == 2 && (s.to_now > s.to_was * 1.5 || s.to_was > s.to_now * 1.5)
+}
+
+priv fn tenths(x: f64) -> str { svan.sim.results.tenths(x) }
+
+pub fn row(name: str, all: [Shift]) -> str {
+    if all.len < 30 { return "$name: ${all.len} times, too few\n" }
+    let kind: u64 = 0
+    let flips: u64 = 0
+    let vain = svan.stats.Running.new()
+    let missed = svan.stats.Running.new()
+    for s in all {
+        if s.was != s.now { kind += 1 }
+        if s.flips() { flips += 1 }
+        vain.add(s.vain)
+        missed.add(s.missed)
+    }
+    let n = all.len.to_f64()
+    "$name: ${tenths(100.0 * kind.to_f64() / n)}% another move, ${tenths(100.0 * flips.to_f64() / n)}% with sizes; chips a decision, changing for nothing ${tenths(vain.mean)} ± ${tenths(vain.ci95())}, staying when it is true ${tenths(missed.mean)} ± ${tenths(missed.ci95())}\n"
+}
+
+pub fn report(all: Vec<Shift>) -> str {
+    let out = ""
+    for c in 0..CHANGES.len() {
+        let some: Vec<Shift> = []
+        for s in all { if s.change == c { some.push(s) } }
+        out.push(row(CHANGES[c], some))
+    }
+    let streets: [str; 4] = ["before the flop", "flop", "turn", "river"]
+    for c in [0u64, 1, 2, 3, 4] {
+        out.push("${CHANGES[c]}, by spot\n")
+        for t in 0u64..4u64 { for facing in [false, true] {
+            let some: Vec<Shift> = []
+            for s in all { if s.change == c && s.street == t && s.facing == facing { some.push(s) } }
+            let how: str = if facing { "facing a bet" } else { "free" }
+            if !some.is_empty() { out.push(row("  ${streets[t]}, $how", some)) }
+        } }
+        for was in 0u64..3u64 {
+            let some: Vec<Shift> = []
+            for s in all { if s.change == c && s.was == was { some.push(s) } }
+            let names: [str; 3] = ["was a fold", "was a check or call", "was a raise"]
+            if !some.is_empty() { out.push(row("  ${names[was]}", some)) }
+        }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let last = std.num.parse_u64(args[2]) ?? 1000
+    let ours: Vec<str> = []
+    for i in 3..args.len() { ours.push(std.text.lower(args[i])) }
+    let brains: Vec<svan.engine.Brain> = [b.clone(), folding(b, NUDGE), folding(b, -NUDGE)]
+    for i in 0..b.more.len() + 1 { brains.push(alone(b, i)) }
+    let book = svan.engine.Book.new()
+    let turns: Vec<Turn> = []
+    let text = std.sys.Fs.read_text(args[0])?
+    for line in text.lines() {
+        let parsed = try svan.engine.read_hand(line)
+        let .Ok(h) = parsed else { continue }
+        let hole = svan.poker.parse_cards(std.bytes.of_str(std.json.Cursor.new(line).str_or("h", "") ?? "").view_of()) ?? []
+        // With two of ours in a hand the line doesn't say whose cards these are.
+        let us: u64 = 0
+        for p in h.players { if ours.contains(std.text.lower(p.name)) { us += 1 } }
+        if hole.len() == 2 && us == 1 && h.players.len() < 7 {
+            let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+            let leans: Vec<svan.engine.Lean> = []
+            for i in 0..h.players.len() {
+                looks[i] = book.get(h.players[i].name).look()
+                leans.push(book.lean(h.players[i].name))
+            }
+            for x in 0..h.acts.len() {
+                let mine = false
+                for p in h.players { if p.seat == h.acts[x].seat && ours.contains(std.text.lower(p.name)) { mine = true } }
+                if mine && !h.acts[x].forced { turns.push(Turn { record: h.clone(), act: x, hole: hole.clone(), looks, leans: leans.clone() }) }
+            }
+        }
+        b.meet_all(mut book, h)
+        book.learn(h)
+    }
+    let from = if turns.len() > last { turns.len() - last } else { 0 }
+    let jobs: Vec<u64> = []
+    for i in from..turns.len() { jobs.push(i) }
+    let all: Vec<Shift> = []
+    for v in std.tasks.par_map_dynamic(jobs, 4, { i => study(brains, turns[i], i * 7919 + 1) }) { for s in v { all.push(s) } }
+    std.sys.Stdio.write_out("${jobs.len()} decisions of ours thought over again\n${report(all)}")?
+}

@@ -49,6 +49,6 @@ test "what the numbers of the day say is wrong" {
     let bad = "{\"at\":${NOW - LATE_MS - 1},\"lines\":7,\"missing\":3,\"room\":5000000000}"
     let kinds: Vec<str> = []
     for w in h.wrong(Machine { free: 9, total: 100 }, bad, NOW) { kinds.push(w.0.clone()) }
-    assert kinds == ["slow", "safe", "broken", "copy", "copy", "disk", "memory"]
+    assert kinds == ["slow", "safe", "broken", "copy-late", "copy-missing", "disk", "memory"]
     assert h.wrong(m, ok, NOW)[0].1 == "An answer took 21 seconds; the venue allows 45"
 }

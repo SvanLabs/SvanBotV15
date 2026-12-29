@@ -12,8 +12,26 @@ const DOZE_MS: i64 = 250
 const SLOW_MS: i64 = 1000
 const TOPICS: [str; 2] = ["guest", "owner"]
 
-/// The owner's stream has another name after every signing out everywhere, so browsers that still listen hear nothing more.
-fn owner_topic(data: str) -> str needs { std.sys.Fs } { "owner ${signed_out_at(data)}" }
+/// Owner SSE streams are grouped by the UTC day their session expires, so expired streams stop
+/// receiving private updates without locks or global connection tables.
+const OWNER_BUCKET_MS: i64 = 86_400_000
+const OWNER_BUCKETS: i64 = 32
+
+/// The owner's stream has another name after every signing out everywhere and per expiry day,
+/// so browsers that were signed out or expired hear nothing more.
+fn owner_topic(data: str, bucket: i64) -> str needs { std.sys.Fs } { "owner ${signed_out_at(data)} $bucket" }
+
+/// Active (unexpired) owner SSE topics that currently have at least one subscriber.
+priv fn active_owner_topics(data: str, now: i64) -> Vec<str> needs { std.sys.Fs, http.SseHub } {
+    let out: Vec<str> = []
+    let base = now / OWNER_BUCKET_MS
+    let out_at = signed_out_at(data)
+    for b in 0i64..OWNER_BUCKETS {
+        let topic = "owner $out_at ${base + b}"
+        if http.SseHub.subscriber_count(topic) > 0 { out.push(topic) }
+    }
+    out
+}
 
 /// The website with the stream beside it.
 pub layer Live(key: str, data: str): http.Exchange needs { http.App, http.SseHub, std.sys.Clock, std.sys.Fs } {
@@ -24,7 +42,8 @@ pub layer Live(key: str, data: str): http.Exchange needs { http.App, http.SseHub
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.route_id() != STREAM { return .Reply(http.App.handle(mut req)) }
-        let topic: str = if signed_until(req, key, wall_ms(), data) > 0 { owner_topic(data) } else { "guest" }
+        let until = signed_until(req, key, wall_ms(), data)
+        let topic: str = if until > 0 { owner_topic(data, until / OWNER_BUCKET_MS) } else { "guest" }
         if !http.SseHub.subscribe(meta.conn_id, topic) {
             return .Reply(http.Response.status(503))
         }
@@ -80,6 +99,9 @@ pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<
             t.bots[i][f] = text
         }
     }
+    for i in 0..2u64 {
+        if t.bots[i].len() > files.len() { t.bots[i].truncate(files.len()) }
+    }
     t.files = move files
     out
 }
@@ -87,19 +109,23 @@ pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<
 /// Watches the files and tells everyone who listens. Runs until its task is cancelled.
 pub fn pulse(data: str, up: Updates) needs { std.sys.Fs, std.sys.Clock, http.SseHub } {
     let told = Told {}
-    let owner = owner_topic(data)
+    let owners: Vec<str> = []
     while !std.tasks.scope_cancelled() {
-        if http.SseHub.subscriber_count(TOPICS[0]) + http.SseHub.subscriber_count(owner) == 0 {
-            owner = owner_topic(data)
+        let now = wall_ms()
+        if told.due(now) || owners.is_empty() { owners = active_owner_topics(data, now) }
+        if http.SseHub.subscriber_count(TOPICS[0]) == 0 && owners.is_empty() {
             told = Told {}
             std.sys.Clock.sleep(std.time.millis(DOZE_MS))
             continue
         }
-        let now = wall_ms()
-        if told.due(now) { owner = owner_topic(data) }
         let more: Option<(Known, Version, bool)> = if told.due(now) { .Some((load_known(data), up.look(), svan.client.paused(data))) } else { .None }
         for n in told.look(live_files(data), now, move more) {
-            http.SseHub.publish(if n.topic == TOPICS[1] { owner.clone() } else { n.topic.clone() }, http.SseFrame { event: n.kind.clone(), data: n.text.clone() })
+            let frame = http.SseFrame { event: n.kind.clone(), data: n.text.clone() }
+            if n.topic == TOPICS[1] {
+                for topic in owners { http.SseHub.publish(topic, frame) }
+            } else {
+                http.SseHub.publish(n.topic, frame)
+            }
         }
         std.sys.Clock.sleep(std.time.millis(LOOK_MS))
     }

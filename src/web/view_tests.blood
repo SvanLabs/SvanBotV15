@@ -21,7 +21,7 @@ test "Read json round-trips" {
 test "Known json round-trips, and a legacy file without ops still reads" {
     let known = Known {}
     known.season = .Some(Season { n: 20, ends: 999, top: [Rank { rank: 7, name: "SurSvan", score: 120161, hands: 32, rebuys: 1, won: 91000 }] })
-    known.race.names = ["SurSvan"].clone()
+    known.race.names = ["SurSvan"]
     known.race.points = [[1000, 5000, 90000, 10, 80000]]
     known.reads.insert("nemesis", Read { hands: 40, plays: 10, raises: 2, faced: 9, folds: 6 })
     known.ranks.insert("nemesis", 24)
@@ -43,8 +43,12 @@ test "Known json round-trips, and a legacy file without ops still reads" {
 test "state_json gives the operator numbers to the owner only" {
     let known = Known {}
     known.ops.insert("svanbotv15", Ops { decisions: 3, p50: .Some(20), p95: .Some(30), version: "ab12" })
-    let guest = state_json([], known.clone(), 1000, false, Version {})
+    let guest = state_json([], known, 1000, false, Version {})
     assert !guest.contains("\"p50\"") && guest.contains("\"ops\":{}")
     let owner = state_json([], known, 1000, true, Version {})
     assert owner.contains("\"p50\":20") && owner.contains("\"decisions\":3")
+    let rest_guest = rest_json(known, false, Version {}, false)
+    assert !rest_guest.contains("\"p50\"") && rest_guest.contains("\"ops\":{}")
+    let rest_owner = rest_json(known, true, Version {}, false)
+    assert rest_owner.contains("\"p50\":20") && rest_owner.contains("\"decisions\":3")
 }

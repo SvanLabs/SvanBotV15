@@ -277,6 +277,15 @@ pub fn Hand.complete(h: Hand) -> bool {
     sum == pot
 }
 
+/// The venue's replay has brought us to the hand's end: whole again, if its actions account for the pot.
+pub fn Table.mend(mut t: Table) {
+    let .Some(h0) = t.hand else { return }
+    if !h0.broken || !h0.complete() { return }
+    let h = h0.clone()
+    h.broken = false
+    t.hand = .Some(h)
+}
+
 /// Chips `seat` has in front this street, blind included.
 fn Hand.front(h: Hand, i: u64) -> i64 {
     let blind: i64 = if h.street == 0 { h.post_of(h.seats[i]) } else { 0 }
@@ -425,7 +434,6 @@ pub fn Table.state(mut t: Table, m: std.json.Value, hand_id: str) {
     for s in seats {
         let name = t.who(s)
         if str_of(s, "status") == "empty" || name.is_empty() { continue }
-        t.player_joined(s)
         // Between hands the chips in front are still the player's.
         if seat_of(s, "seat") is .Some(seat) {
             let status = str_of(s, "status")
@@ -483,9 +491,19 @@ priv fn Table.apply_state(mut t: Table, m: std.json.Value, seats: Vec<std.json.V
     t.hand = .Some(h)
 }
 
+/// Whether a turn is surely an old one come again: of the hand before while a newer one is dealt, or
+/// with fewer cards on the board than we have seen. A board never shrinks.
+pub fn Table.over(t: Table, m: std.json.Value) -> bool {
+    let .Some(h) = t.hand else { return false }
+    if str_of(m, "hand_id") != h.id { return str_of(m, "hand_id") == t.done }
+    m.get_view("community_cards").is_some() && cards_of(m, "community_cards").len() < h.board.len()
+}
+
 /// The turn message carries the freshest stacks, board and pot.
 pub fn Table.your_turn(mut t: Table, m: std.json.Value) {
     let .Some(h0) = t.hand else { return }
+    // An old turn can come again, late: its cards and stacks are not this hand's.
+    if str_of(m, "hand_id") != h0.id { return }
     let h = h0.clone()
     h.deal(cards_of(m, "community_cards"))
     for p in list_of(m, "players") {
@@ -527,8 +545,13 @@ pub fn Table.spot(t: Table, offer: Offer) -> Option<svan.api.Spot> {
     let players = h.players()
     if players.len() < 2 { return .None }
     let .Some(i) = h.find(h.hero) else { return .None }
+    let call_amt: i64 = if !offer.can_check && !offer.can_call && offer.all_in > 0 {
+        std.num.max(offer.all_in - h.front(i), 0)
+    } else {
+        offer.call
+    }
     // The venue asks far more than we counted: we missed a bet, and would call it far too cheaply.
-    if offer.call > h.owed(i) * 2 + h.big_blind * 5 { return .None }
+    if call_amt > h.owed(i) * 2 + h.big_blind * 5 { return .None }
     let (lo, hi) = offer.range(h.front(i))
     .Some(svan.api.Spot {
         hero: h.hero,
@@ -538,7 +561,7 @@ pub fn Table.spot(t: Table, offer: Offer) -> Option<svan.api.Spot> {
         hole: h.hole.clone(),
         board: h.board.clone(),
         acts: h.acts.clone(),
-        call: offer.call,
+        call: call_amt,
         min_raise_to: lo,
         max_raise_to: hi,
     })

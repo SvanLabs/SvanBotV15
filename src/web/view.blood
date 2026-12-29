@@ -231,7 +231,7 @@ pub fn Bot.show(mut b: Bot, known: Known, now: i64, owner: bool) {
 
 /// One bot as this visitor may see it. `None` for a damaged file.
 fn bot_json(text: str, known: Known, now: i64, owner: bool) -> Option<str> {
-    let b = try { std.json.decode<Bot>(text)? } catch { _ => return .None }
+    let b = try { std.json.decode<Bot>(text)? } catch { std.json.Bad { .. } => return .None }
     b.show(known, now, owner)
     .Some(std.json.encode(b))
 }
@@ -243,13 +243,15 @@ struct Rest {
     season: Option<Season>,
     race: Race,
     rivals: Vec<Rival>,
+    ops: Map<str, Ops>,
     paused: bool,
     version: Version,
 }
 
 fn rest_json(known: Known, owner: bool, version: Version, paused: bool) -> str {
     let rivals: Vec<Rival> = if owner { known.rivals.clone() } else { [] }
-    std.json.encode(Rest { owner, season: known.season.clone(), race: known.race.clone(), rivals, paused, version: version.clone() })
+    let ops = if owner { known.ops.clone() } else { Map.new<str, Ops>() }
+    std.json.encode(Rest { owner, season: known.season.clone(), race: known.race.clone(), rivals, ops, paused, version: version.clone() })
 }
 
 /// The answer to `/api/state`. `files` are the client's files; a damaged one is left out. `until`
@@ -257,7 +259,7 @@ fn rest_json(known: Known, owner: bool, version: Version, paused: bool) -> str {
 pub fn state_json(files: Vec<str>, known: Known, now: i64, owner: bool, version: Version, until: i64 = 0, ended: bool = false, paused: bool = false) -> str {
     let bots: Vec<Bot> = []
     for text in files {
-        let b = try { std.json.decode<Bot>(text)? } catch { _ => continue }
+        let b = try { std.json.decode<Bot>(text)? } catch { std.json.Bad { .. } => continue }
         b.show(known, now, owner)
         bots.push(b)
     }

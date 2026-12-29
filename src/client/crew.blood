@@ -17,8 +17,10 @@ pub struct Crew {
     /// How many bots the keys file has.
     pub size: u64 = 0,
     pub pro: bool = false,
-    /// Bots the venue refused because we have no Pro.
+    /// Bots the venue refused: because we have no Pro, or their key again and again.
     barred: Vec<u64> = [],
+    /// When our bots connected in the last minute, in milliseconds.
+    dials: Vec<u64> = [],
 }
 
 /// Takes in what the venue says about every bot. An answer that did not come changes nothing.
@@ -51,6 +53,80 @@ pub fn Crew.may_play(c: Crew, i: u64) -> bool {
     i == first
 }
 
+/// The venue allows 10 connects a minute for all our bots together, and shuts us out for more. One less, over a
+/// little more than a minute, because we can't see when it counts them.
+const MOST_DIALS: u64 = 9
+const DIALS_MS: u64 = 62_000
+
+/// Whether one more of our bots may connect now. If so, it is counted.
+priv fn Crew.dial(mut c: Crew, now: u64) -> bool {
+    c.dials.retain { at => now - at < DIALS_MS }
+    if c.dials.len() >= MOST_DIALS { return false }
+    c.dials.push(now)
+    true
+}
+
+const FIRST_BACKOFF_S: u64 = 7
+const MAX_BACKOFF_S: u64 = 120
+/// A connection this old was a good one: start the backoff over.
+const STABLE_MS: u64 = 60_000
+
+/// Seconds to wait after the n-th refused key (n from 1): a passing fault clears in a few tries,
+/// a wrong key then waits an hour.
+pub fn auth_wait_s(refusals: u64) -> u64 {
+    if refusals == 1 { 15 } else if refusals == 2 { 60 } else if refusals == 3 { 300 } else { 3600 }
+}
+
+/// How a connection ended.
+@derive(Copy, Eq, Show)
+pub enum End {
+    Lost,
+    /// We left on purpose: paused, or another bot's turn.
+    Resting,
+    /// The venue takes this bot only with Pro.
+    NeedsPro,
+    BadKey,
+}
+
+/// What a bot does next while it has no connection.
+@derive(Copy, Eq, Show)
+pub enum Next { Stop, Rest, Wait, Dial }
+
+/// When a bot may connect again. No I/O and no clock, so that `orders_tests.blood` can try every order.
+@derive(Copy)
+pub struct Door {
+    /// Not before this, in milliseconds.
+    ready: u64 = 0,
+    backoff: u64 = FIRST_BACKOFF_S,
+    refusals: u64 = 0,
+}
+
+pub fn Door.next(d: Door, mut c: Crew, i: u64, stop: bool, paused: bool, now: u64) -> Next {
+    if stop { return .Stop }
+    if paused || !c.may_play(i) { return .Rest }
+    if now >= d.ready { return if c.dial(now) { .Dial } else { .Wait } }
+    // Without Pro the others wait for this one. A key refused three times must not keep them all off the tables.
+    if !c.pro && d.ready - now > MAX_BACKOFF_S * 1000 { c.bar(i) }
+    .Wait
+}
+
+/// A connection of bot number `i` that began at `started` has ended. Returns the seconds until the next.
+pub fn Door.closed(mut d: Door, mut c: Crew, i: u64, end: End, started: u64, now: u64) -> u64 {
+    if now - started > STABLE_MS {
+        d.backoff = FIRST_BACKOFF_S
+        d.refusals = 0
+    }
+    let wait: u64 = if end == End.Resting { 0 } else { d.backoff }
+    if end == End.BadKey {
+        d.refusals += 1
+        wait = auth_wait_s(d.refusals)
+    }
+    if end != End.Resting { d.backoff = std.num.min(std.num.max(wait, d.backoff) * 2, MAX_BACKOFF_S) }
+    if end == End.NeedsPro { c.bar(i) }
+    d.ready = now + wait * 1000
+    wait
+}
+
 const RESTING: str = "Resting: without Pro the venue lets one bot of an account play."
 const PAUSED: str = "Resting: paused by the owner on the website."
 
@@ -68,7 +144,10 @@ pub fn scout(bots: Vec<Bot>, cfg: Settings, stop: std.sync.Atomic<bool>, crew: s
 {
     while !asked_to_stop(stop) {
         let entries: Vec<Option<SeasonEntry>> = []
-        for b in bots { entries.push(season_entry(cfg.api, b.key)) }
+        for b in bots {
+            if asked_to_stop(stop) { return }
+            entries.push(season_entry(cfg.api, b.key))
+        }
         let changed = std.sync.Mutex.with(crew) { mut c =>
             let before = c.pro
             c.hear(entries)
@@ -92,7 +171,7 @@ priv fn season_entry(api: str, key: str) -> Option<SeasonEntry> needs { http.Cli
     try {
         let req = http.ClientRequest.get("$api/season/me").with_bearer(key)?.with_timeout(http.ClientTimeout { total_ms: 15_000 })
         read_entry(std.json.Value.parse(http.Client.execute(req)?.text()?)?)
-    } catch { _ => .None }
+    } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } | http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken | std.json.Bad { .. } => .None }
 }
 
 priv fn read_entry(body: std.json.Value) -> Option<SeasonEntry> {

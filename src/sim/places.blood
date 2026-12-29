@@ -85,9 +85,9 @@ pub fn Places.kept(c: svan.engine.Combos, hands: [svan.api.Record], path: str) -
     // Several programs may do this at once: each writes its own file and puts it in place whole.
     let own = "$path.${std.perf.now_ns()}"
     try {
-        std.sys.Fs.write(own, p.bytes.clone())?
+        std.sys.Fs.write(own, p.bytes)?
         std.sys.Fs.rename(own, path)?
-    } catch { _ => {} }
+    } catch { std.sys.IoError { .. } => () }
     p
 }
 

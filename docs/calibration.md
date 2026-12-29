@@ -63,3 +63,28 @@ but no habit has enough cases to say so.
 - How often hands reach a showdown is not measured by itself; it follows from the calls and folds above.
 - Averages can fit while single spots do not. Known: big raises on the turn are folded to more often than expected.
 - The fit is of single decisions, not of whole simulated hands.
+
+## Do they hold what we think? (28 December 2026)
+
+`svan.sim.shown` holds the bot's estimate of a player's cards at the end of the betting against the cards that were turned over,
+on 5,900 hands of season 20 that the nets never learned from. Only showdowns where everyone still in had to show count (4,568
+players; ours are left out), so no hand is missing because somebody hid it. Whether a hand reaches its showdown hangs only on what
+the bot saw as well, so the estimate must fit as it stands. ± is 95%, players of one hand counted together.
+
+| Players | How many | Better than all pairs alike, nats | Better than before the flop alone | Strength (0.50 is right) | In the unlikeliest tenth (10% is right) |
+|---|---|---|---|---|---|
+| All | 4,568 | 1.04 ± 0.03 | 0.21 ± 0.02 | **0.53 ± 0.01** | 12.3% ± 1.0 |
+| Checked it down | 1,476 | 0.88 ± 0.05 | 0.10 ± 0.04 | **0.55 ± 0.02** | 12.5% ± 1.6 |
+| Called last | 2,154 | 1.03 ± 0.04 | 0.17 ± 0.03 | 0.51 ± 0.01 | 12.2% ± 1.4 |
+| Bet or raised last | 450 | 1.28 ± 0.14 | 0.58 ± 0.11 | 0.52 ± 0.03 | 13.8% ± 3.2 |
+| All-in last | 488 | 1.34 ± 0.13 | 0.39 ± 0.08 | 0.54 ± 0.02 | 10.5% ± 2.7 |
+| Last raise on the turn | 190 | 1.42 ± 0.16 | 0.60 ± 0.16 | **0.56 ± 0.04** | 8.4% ± 3.9 |
+| Raised over two pots after the flop | 97 | 1.42 ± 0.24 | 1.20 ± 0.22 | **0.59 ± 0.05** | 7.2% ± 5.2 |
+
+- The estimate is a real one: the cards players hold were thought 2.8 times likelier than by chance, and what they did after the flop
+  adds clearly to it.
+- It is a little too narrow: one real hand in eight lies in the tenth thought unlikeliest, not one in ten.
+- Players hold slightly more than thought, most of all when they check a hand down, raise the turn, or bet over two pots. Of 22 rows one
+  would stand out by luck; the first two are far beyond that.
+- Those who call are judged right. So this is not why our own large raises promise more than they bring (gap 51).
+

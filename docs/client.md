@@ -43,6 +43,9 @@ While a resync answer is awaited (at most 20 seconds), messages about the hand w
 we missed comes first and nothing counts twice. A table with no hand for 90 seconds is asked for a
 resync; without a new hand 50 seconds after the answer we leave and queue again.
 
+A hand that ends while we are away, at a restart most often, is recorded and counted from the replayed
+`hand_result`, if we followed it from its start and its actions account for the pot.
+
 The venue shows us our cards again only when it is our turn. So a bot that comes back in the middle of
 a hand while somebody else is to act asks for one more resync when its turn comes.
 
@@ -53,6 +56,13 @@ then `models/players.book` (the shipped book), then every other `players-*.book`
 its own included. It saves every 25 hands, after each connection and when stopped with Ctrl-C or
 SIGTERM. If the engine cannot follow a hand it checks or folds, and the client logs a
 warning.
+
+`orders_tests.blood` tries every order of what can happen, not a random few: 33 venue messages, waits, lost lines
+and restarts in rows of two in the daily tests and of four in `tools/validate.sh` (`ORDERS=5` for longer ones).
+In every state a turn is answered once and in time, no hand is left without a table, and an honest venue has the
+bot playing again within 320 seconds, of which it may ask us to wait 300 itself. The same is done for
+`Door` in `crew.blood`, which says when a bot may connect: a resting bot never does, all bots together connect at most
+nine times a minute (the venue allows ten), and without Pro a bot that is refused, for its key too, makes way for the next.
 
 ## Our stack
 

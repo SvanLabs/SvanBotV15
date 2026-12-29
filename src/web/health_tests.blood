@@ -33,9 +33,10 @@ test "a broken line, a missing hand and a late copy show" {
         std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":${NOW - 9},\"id\":\"kept\"}\nnonsense\n{\"t\":${NOW - 8},\"id\":\"lost\"}\n{\"t\":${NOW - 8},\"id\":\"lost\"}\n")?
         h.catch_up(dir.path(), NOW)?
         assert h.json(NOW, "", Machine {}).contains(r#""doubles":1,"#)
-        // A day later all of it is forgotten, but the broken lines are still in the files.
+        // A day later all of it is forgotten (including duplicates), but the broken lines are still in the files.
         h.catch_up(dir.path(), NOW + 2 * DAY_MS)?
-        assert h.json(NOW + 2 * DAY_MS, "", Machine {}).contains(r#"["me",0,0,0,0,2,0]"#)
+        let later = h.json(NOW + 2 * DAY_MS, "", Machine {})
+        assert later.contains(r#"["me",0,0,0,0,2,0]"#) && later.contains(r#""doubles":0,"#)
         // A new, shorter file is read from its beginning.
         std.sys.write_text(log, turn(NOW + 2 * DAY_MS, "new", "\"street\":1,\"ms\":5"))?
         h.catch_up(dir.path(), NOW + 2 * DAY_MS)?
@@ -62,6 +63,8 @@ test "hands saved without an id don't count as missing" {
 
 test "the start of a program comes from its stat line" {
     assert start_of("77 (a b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20", 1000) == 1_002_500
+    assert start_of("77 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20", 0) == 0
+    assert start_of("77 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0 20", 1000) == 0
     assert start_of("", 1000) == 0 && number_after("MemTotal:       32 kB\nMemAvailable:   16 kB\n", "MemAvailable:") == 16
     assert number_after("Name:\tsvan\nUid:\t1002\t1002\n", "Uid:") == 1002
 }

@@ -27,21 +27,30 @@ part() { # RUN FIELDNUMBER FIELD PART
 for run in 1 2; do
     k=0
     for field in $fields; do
-        for ((i = 0; i < parts; i += 2)); do part $run $k "$field" $i & [ $((i + 1)) -lt "$parts" ] && part $run $k "$field" $((i + 1)) & wait; done
+        for ((i = 0; i < parts; i += 2)); do
+            p1= p2=
+            part $run $k "$field" $i & p1=$!
+            if [ $((i + 1)) -lt "$parts" ]; then part $run $k "$field" $((i + 1)) & p2=$!; fi
+            bad=0
+            wait "$p1" || bad=1
+            [ -z "$p2" ] || wait "$p2" || bad=1
+            [ "$bad" = 0 ] || { echo "FAIL: a compare part failed"; exit 1; }
+        done
         k=$((k + 1))
     done
-    python3 -I - "$dir" "$run" $fields <<'P' || { echo FAIL; exit 1; }
+    python3 -I - "$dir" "$run" "$parts" $fields <<'P' || { echo FAIL; exit 1; }
 import glob, re, sys
-dir, run, fields = sys.argv[1], sys.argv[2], sys.argv[3:]
-def total(pattern):
-    r = [tuple(map(float, re.search(r'over (\d+) tables: (\S+) .*error ([\d.e-]+)\)', open(f).read()).groups())) for f in glob.glob(pattern)]
+dir, run, parts, fields = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+def total(pattern, want):
+    r = [tuple(map(float, re.search(r'over (\d+) tables: (\S+) .*error ([\d.e-]+)\)', open(f).read()).groups())) for f in sorted(glob.glob(pattern))]
+    assert len(r) == want, f'expected {want} logs for {pattern}, got {len(r)}'
     n = sum(a for a, _, _ in r); m = sum(a * b for a, b, _ in r) / n; e = 1.96 * sum((a / n * c) ** 2 for a, _, c in r) ** .5
     return n, m, m - e, m + e
 good = True
 for k, name in enumerate(fields):
-    n, m, low, high = total(f'{dir}/{run}-{k}-*.log'); good &= high >= 0
+    n, m, low, high = total(f'{dir}/{run}-{k}-*.log', parts); good &= high >= 0
     print(f'run {run}, {name}: {m:.1f} chips a table, {low:.1f} to {high:.1f}, {n:.0f} tables')
-n, m, low, high = total(f'{dir}/{run}-*.log'); good &= low > 0
+n, m, low, high = total(f'{dir}/{run}-*.log', parts * len(fields)); good &= low > 0
 print(f'run {run}, all: {m:.1f} chips a table, {low:.1f} to {high:.1f}, {n:.0f} tables')
 sys.exit(not good)
 P

@@ -192,15 +192,6 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     }
     if keep_it {
         std.sys.Stdio.write_out("To build it into the program: tools/build_nets.py\n")?
-        let code: str = "/// Written by `svan.sim.improve`. Don't edit.\nnamespace svan.engine\n\npub const OWN_POLICY: str = \""
-        if b.own is .Some(o) {
-            for line in o.save().lines() {
-                code.push(line)
-                code.push("\\n")
-            }
-        }
-        code.push("\"\n")
-        std.sys.write_text("src/engine/instinct.blood", code)?
     }
 }
 

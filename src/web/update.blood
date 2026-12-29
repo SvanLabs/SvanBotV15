@@ -46,7 +46,7 @@ pub struct Version {
 
 pub fn Updates.look(u: Updates) -> Version needs { std.sys.Fs } {
     if u.next.is_empty() { return Version {} }
-    let s = try { std.json.decode<svan.update.Status>(std.sys.Fs.read_text("${u.desk}/status.json")?)? } catch { _ => svan.update.Status {} }
+    let s = try { std.json.decode<svan.update.Status>(std.sys.Fs.read_text("${u.desk}/status.json")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => svan.update.Status {} }
     s.count_old()
     let next = svan.update.first_line("${u.next}/version")
     let busy = s.phase != "idle"
@@ -75,12 +75,12 @@ pub fn Updates.look(u: Updates) -> Version needs { std.sys.Fs } {
 
 /// The order the updater has not taken yet.
 priv fn Updates.waiting_order(u: Updates) -> Option<svan.update.Order> needs { std.sys.Fs } {
-    try { .Some(std.json.decode<svan.update.Order>(std.sys.Fs.read_text("${u.desk}/order.json")?)?) } catch { _ => .None }
+    try { .Some(std.json.decode<svan.update.Order>(std.sys.Fs.read_text("${u.desk}/order.json")?)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
 }
 
 /// When that order was given.
 priv fn Updates.order_time(u: Updates) -> i64 needs { std.sys.Fs } {
-    try { std.sys.Fs.stat("${u.desk}/order.json")?.modified.ns / 1_000_000 } catch { _ => 0 }
+    try { std.sys.Fs.stat("${u.desk}/order.json")?.modified.ns / 1_000_000 } catch { std.sys.IoError { .. } => 0 }
 }
 
 /// The whole line of version `id`, or just the id when nothing says more.
@@ -101,5 +101,5 @@ pub fn Updates.order(u: Updates, act: str, id: str) -> bool needs { std.sys.Fs }
     try {
         std.sys.Fs.write_atomic("${u.desk}/order.json", text)?
         true
-    } catch { _ => false }
+    } catch { std.sys.IoError { .. } => false }
 }

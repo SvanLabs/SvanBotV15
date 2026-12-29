@@ -1,0 +1,304 @@
+/// Are the nets worth more than counting? Holds the opponents' nets against plain baselines that learned from the
+/// same hands, on the same unseen ones: `blood build --release svan.sim.plain.main -o target/plain`, then
+/// `target/plain hands.jsonl models 62339 7863`. It learns from the first 62,339 hands and is examined on the last 7,863.
+/// The word `choose` at the end tries the baselines' settings instead: for hands that are not the exam's.
+///
+/// average: how often everybody does what is allowed. table: the same by street, raises, price and two habits.
+/// line: a straight line from the net's 64 inputs to each action, one for each kind of spot. With `own` each person's
+/// counts so far go on top, as the engine's `lean.blood` does for the nets.
+namespace svan.sim.plain
+
+const KINDS: u64 = 8
+/// Kinds of spot, raises, prices, what is allowed.
+const MID: u64 = 768
+/// The same by two habits, three steps each.
+const FINE: u64 = 6912
+/// A weight for each input, and one more.
+const WIDE: u64 = 650
+
+/// How many cases the coarser table counts for, passes over the hands, and how many cases a person starts with.
+@derive(Copy)
+pub struct Setting { pub smooth: f32, pub passes: u64, pub own: f32 }
+
+/// Chosen on 5,030 hands before the exam, among 5 to 80, 2 to 50 and 0.5 to 30.
+pub const CHOSEN: Setting = Setting { smooth: 20.0, passes: 50, own: 0.5 }
+
+/// First unraised and raised before the flop, then free to bet by street, then facing a bet by street.
+fn kind(m: svan.sim.teach.Move) -> u64 {
+    if m.street == 0 { return if m.x[34] == 0.0 { 1 } else { 0 } }
+    if m.can_fold { 4 + m.street } else { 1 + m.street }
+}
+
+fn allowed(m: svan.sim.teach.Move) -> u64 { (if m.can_fold { 1u64 } else { 0 }) + (if m.can_raise { 2u64 } else { 0 }) }
+
+/// Chips to call: in big blinds before the flop, after it as a share of the pot they went into.
+fn price(m: svan.sim.teach.Move) -> u64 {
+    if !m.can_fold { return 0 }
+    let x = if m.street == 0 { std.f32.pow(2.0, m.x[7] / 0.12) - 1.0 } else { m.x[8] * 2.0 }
+    let top: [f32; 4] = if m.street == 0 { [1.1, 3.1, 8.0, 25.0] } else { [0.35, 0.6, 0.9, 1.5] }
+    for k in 0..4u64 { if x < top[k] { return k + 1 } }
+    5
+}
+
+fn mid_cell(m: svan.sim.teach.Move) -> u64 {
+    let raises = std.num.min((m.x[20] * 4.0 + 0.5).to_u64(), 3)
+    ((kind(m) * 4 + raises) * 6 + price(m)) * 4 + allowed(m)
+}
+
+/// The two habits that say most about a kind of spot, as the net sees them.
+fn habits(m: svan.sim.teach.Move) -> (f32, f32) {
+    let (a, b) = if m.street == 0 { if kind(m) == 0 { (svan.engine.OPEN, svan.engine.LIMP) } else { (svan.engine.COLD_CALL, svan.engine.RERAISE) } }
+        else if m.can_fold { (svan.engine.FOLD_FLOP + m.street - 1, svan.engine.RAISE_POST) }
+        else { (svan.engine.BET_FLOP + m.street - 1, svan.engine.RAISE_POST) }
+    (m.x[45 + a], m.x[45 + b])
+}
+
+/// Makes ten counts, with `more` on top as a guess of weight `firm`, into chances of what is allowed.
+fn shares(seen: [f32], more: [f32; 10], firm: f32, can: u64) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let all: f32 = 0.0
+    for a in 0..10u64 {
+        if a == 0 && can & 1 == 0 || a > 1 && can & 2 == 0 { continue }
+        // Nothing is impossible: a thousandth of a case each.
+        p[a] = seen[a] + more[a] * firm + 0.001
+        all += p[a]
+    }
+    for a in 0..10u64 { p[a] = p[a] / all }
+    p
+}
+
+pub struct Plain {
+    average: Vec<f32>
+    mid: Vec<f32>
+    fine: Vec<f32>
+    /// Where a habit goes from low to usual, and from usual to high, for each kind of spot.
+    cuts: Vec<f32>
+    line: Vec<f32>
+}
+
+fn step_of(x: f32, low: f32, high: f32) -> u64 { if x < low { 0 } else if x < high { 1 } else { 2 } }
+
+fn Plain.fine_cell(p: Plain, m: svan.sim.teach.Move) -> u64 {
+    let (a, b) = habits(m)
+    let k = kind(m) * 4
+    (mid_cell(m) * 3 + step_of(a, p.cuts[k], p.cuts[k + 1])) * 3 + step_of(b, p.cuts[k + 2], p.cuts[k + 3])
+}
+
+/// Counts the moves, and lays the straight lines through them.
+pub fn Plain.of(moves: [svan.sim.teach.Move], passes: u64) -> Plain {
+    let p = Plain { average: Vec.filled(40, 0.0f32), mid: Vec.filled(MID * 10, 0.0f32), fine: Vec.filled(FINE * 10, 0.0f32),
+        cuts: Vec.filled(KINDS * 4, 0.0f32), line: Vec.filled(KINDS * WIDE, 0.0f32) }
+    for k in 0..KINDS {
+        // In millionths: whole numbers can be sorted.
+        let a: Vec<i64> = []
+        let b: Vec<i64> = []
+        for m in moves { if kind(m) == k {
+            let (x, y) = habits(m)
+            a.push((x * 1.0e6).to_i64())
+            b.push((y * 1.0e6).to_i64())
+        } }
+        if a.len() == 0 { continue }
+        a.sort_by { x, y => x.cmp(y) }
+        b.sort_by { x, y => x.cmp(y) }
+        for third in 1..3u64 {
+            p.cuts[k * 4 + third - 1] = a[a.len() * third / 3].to_f32() * 1.0e-6
+            p.cuts[k * 4 + third + 1] = b[b.len() * third / 3].to_f32() * 1.0e-6
+        }
+    }
+    for m in moves {
+        p.average[allowed(m) * 10 + m.did] += 1.0
+        p.mid[mid_cell(m) * 10 + m.did] += 1.0
+        p.fine[p.fine_cell(m) * 10 + m.did] += 1.0
+    }
+    p.draw(moves, passes)
+    p
+}
+
+/// Fits the straight lines by small steps in the direction that makes the moves seen likelier.
+fn Plain.draw(mut p: Plain, moves: [svan.sim.teach.Move], passes: u64) {
+    if moves.len == 0 { return }
+    let adam = svan.engine.Adam.sized(KINDS * WIDE)
+    let g: Vec<f32> = Vec.filled(KINDS * WIDE, 0.0f32)
+    let rng = svan.poker.Rng.new(94)
+    let steps = std.num.max(moves.len * passes / 256, 1)
+    for s in 0..steps {
+        for _ in 0..256u64 {
+            let m = moves[rng.below(moves.len)]
+            let q = p.straight(m)
+            let at = kind(m) * WIDE
+            for a in 0..10u64 {
+                let d = q[a] - (if a == m.did { 1.0f32 } else { 0.0 })
+                if d == 0.0 { continue }
+                for i in 0..64u64 { g[at + a * 65 + i] += d * m.x[i] }
+                g[at + a * 65 + 64] += d
+            }
+        }
+        adam.move_on(mut p.line, mut g, 0.01 * (1.0 - s.to_f32() / steps.to_f32()) + 0.0001, 1.0 / 256.0)
+    }
+}
+
+fn Plain.straight(p: Plain, m: svan.sim.teach.Move) -> [f32; 10] {
+    let out: [f32; 10] = [-1.0e9f32; 10]
+    let at = kind(m) * WIDE
+    let top: f32 = -1.0e9
+    for a in 0..10u64 {
+        if a == 0 && !m.can_fold || a > 1 && !m.can_raise { continue }
+        let v = p.line[at + a * 65 + 64]
+        for i in 0..64u64 { v += p.line[at + a * 65 + i] * m.x[i] }
+        out[a] = v
+        top = std.f32.max(top, v)
+    }
+    let all: f32 = 0.0
+    for a in 0..10u64 {
+        out[a] = if out[a] < -1.0e8 { 0.0 } else { std.f32.exp(out[a] - top) }
+        all += out[a]
+    }
+    for a in 0..10u64 { out[a] = out[a] / all }
+    out
+}
+
+/// What the average, the table and the line say of the next move.
+fn Plain.say(p: Plain, m: svan.sim.teach.Move, smooth: f32) -> [[f32; 10]; 3] {
+    let can = allowed(m)
+    let none: [f32; 10] = [0.0f32; 10]
+    let av = shares(p.average[can * 10..can * 10 + 10], none, 0.0, can)
+    let c = mid_cell(m) * 10
+    let mid = shares(p.mid[c..c + 10], av, smooth, can)
+    let f = p.fine_cell(m) * 10
+    [av, shares(p.fine[f..f + 10], mid, smooth, can), p.straight(m)]
+}
+
+/// How likely each hand's actions were, all players together, and that by the four kinds of spot forecast knows.
+pub struct Score {
+    pub name: str
+    pub hand: Map<u64, f64>
+    pub log: [f64; 4]
+    pub count: [f64; 4]
+}
+
+fn Score.new(name: str) -> Score { Score { name: name.clone(), hand: Map.new<u64, f64>(), log: [0.0f64; 4], count: [0.0f64; 4] } }
+
+fn Score.add(mut s: Score, hand: u64, spot: u64, log: f64, count: f64) {
+    s.hand.insert(hand, (s.hand.lookup(hand) ?? 0.0) + log)
+    s.log[spot] += log
+    s.count[spot] += count
+}
+
+fn of_nets(name: str, got: svan.sim.people.People) -> Score {
+    let s = Score.new(name)
+    for n in got.before { for k in 0..4u64 { s.add(n.who / 8, k, n.log[k], n.count[k]) } }
+    s
+}
+
+/// What one person did in each kind of spot, and what the table and the line expected of them.
+struct Person { seen: [f32; 80], hoped: [[f32; 80]; 2] }
+
+/// `p` corrected by how much oftener this person did each thing than was expected of them.
+fn bent(p: [f32; 10], seen: [f32; 80], hoped: [f32; 80], k: u64, own: f32) -> [f32; 10] {
+    let q = p
+    let all: f32 = 0.0
+    for a in 0..10u64 {
+        q[a] = p[a] * (seen[k * 10 + a] + own) / (hoped[k * 10 + a] + own)
+        all += q[a]
+    }
+    for a in 0..10u64 { q[a] = q[a] / all }
+    q
+}
+
+/// Goes through all hands in order. Everyone's counts grow from the first one on; only records from `from` to `to` score.
+pub fn examine(p: Plain, hands: [svan.api.Record], data: svan.sim.teach.Lessons, from: u64, to: u64, set: Setting) -> Vec<Score> {
+    let out: Vec<Score> = []
+    for name in ["average", "table", "line", "table, own counts", "line, own counts"] { out.push(Score.new(name)) }
+    let index: Map<str, u64> = Map.new<str, u64>()
+    let all: Vec<Person> = []
+    for part in data.parts { for l in part.lines {
+        let hand = l.who / 8
+        if hand >= to { continue }
+        let name = hands[hand].players[l.who % 8].name
+        let found: Option<u64> = index.lookup(name)
+        let who = found ?? all.len()
+        if who == all.len() {
+            index.insert(name.clone(), who)
+            all.push(Person { seen: [0.0f32; 80], hoped: [[0.0f32; 80]; 2] })
+        }
+        // As with the nets, a hand teaches only when it is over, and counts up to twelve actions.
+        let seen = all[who].seen
+        let hoped = all[who].hoped
+        for m in part.moves.view_of()[l.from..std.num.min(l.to, l.from + svan.engine.LONGEST)] {
+            let say = p.say(m, set.smooth)
+            let k = kind(m)
+            if hand >= from {
+                let with = [bent(say[1], all[who].seen, all[who].hoped[0], k, set.own), bent(say[2], all[who].seen, all[who].hoped[1], k, set.own)]
+                let spot = svan.engine.spot_kind(m.street, m.x[34] == 0.0, m.can_fold).0
+                for i in 0..5u64 {
+                    let chance = if i < 3 { say[i][m.did] } else { with[i - 3][m.did] }
+                    out[i].add(hand, spot, std.f64.ln(std.f64.max(chance.to_f64(), 1.0e-9)), 1.0)
+                }
+            }
+            seen[k * 10 + m.did] += 1.0
+            for a in 0..10u64 {
+                hoped[0][k * 10 + a] += say[1][a]
+                hoped[1][k * 10 + a] += say[2][a]
+            }
+        }
+        all[who].seen = seen
+        all[who].hoped = hoped
+    } }
+    out
+}
+
+/// The moves of the first `learn` records.
+pub fn lessons(data: svan.sim.teach.Lessons, learn: u64) -> Vec<svan.sim.teach.Move> {
+    let out: Vec<svan.sim.teach.Move> = []
+    for part in data.parts { for l in part.lines { if l.who / 8 < learn { for m in part.moves.view_of()[l.from..l.to] { out.push(m) } } } }
+    out
+}
+
+/// How much likelier `a` found each hand than `b` did, in nats.
+pub fn lead(a: Score, b: Score) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for (hand, x) in a.hand.entries() { out.push((x - (b.hand.lookup(hand) ?? 0.0)).to_f32()) }
+    out
+}
+
+fn Score.line(s: Score) -> str {
+    let all = s.log[0] + s.log[1] + s.log[2] + s.log[3]
+    let out = "${s.name}: ${(all / s.hand.len().to_f64()).to_f32()} nats a hand; an action unraised, raised, free to bet, facing a bet"
+    for k in 0..4u64 { out.push(" ${(s.log[k] / std.f64.max(s.count[k], 1.0)).to_f32()}") }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let learn = std.num.parse_u64(args[2]) ?? 0
+    let from = hands.len() - std.num.min(std.num.parse_u64(args[3]) ?? 0, hands.len())
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let data = svan.sim.people.sort_hands(b.combos, hands)
+    let moves = lessons(data, learn)
+    std.sys.Stdio.write_out("${moves.len()} actions in $learn hands to learn from, exam from hand $from on\n")?
+    if args[args.len() - 1] == "choose" {
+        for passes in [6u64, 18, 50] {
+            let p = Plain.of(moves, passes)
+            for (smooth, own) in [(20.0f32, 0.5f32), (20.0, 1.0), (20.0, 2.0), (5.0, 5.0)] {
+                std.sys.Stdio.write_out("passes $passes, smooth $smooth, own $own\n")?
+                for s in examine(p, hands, data, from, hands.len(), Setting { smooth, passes, own }) { std.sys.Stdio.write_out("  ${s.line()}\n")? }
+            }
+        }
+        return
+    }
+    let plain = examine(Plain.of(moves, CHOSEN.passes), hands, data, from, hands.len(), CHOSEN)
+    for s in plain { std.sys.Stdio.write_out("${s.line()}\n")? }
+    for know in [false, true] {
+        let nets = of_nets(if know { "nets, knowing the person" } else { "nets, by habits alone" }, svan.sim.people.meet(b, hands, data, from, know))
+        std.sys.Stdio.write_out("${nets.line()}\n")?
+        for s in plain {
+            let (mean, error, _) = svan.sim.arena.sum_up(lead(nets, s))
+            std.sys.Stdio.write_out("  ahead of ${s.name} by $mean ± ${1.96 * error} nats a hand, ${nets.hand.len()} hands\n")?
+        }
+    }
+}

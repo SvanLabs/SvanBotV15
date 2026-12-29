@@ -61,8 +61,8 @@ pub fn Sequential.new(alpha: f64, range: f64, threshold: f64) -> Sequential {
 /// 1 - alpha, -1 when it is below, and 0 when the data cannot yet tell. Call it once per look,
 /// with the running totals, not after every number (each call uses up part of the budget).
 pub fn Sequential.verdict(mut s: Sequential, r: Running) -> i32 {
-    s.looks += 1
     if r.n == 0 { return 0 }
+    s.looks += 1
     let k = s.looks.to_f64()
     let spent = s.alpha * 6.0 / (PI * PI * k * k)
     let half = s.range * (std.f64.ln(2.0 / spent) / (2.0 * r.n.to_f64())).sqrt()
