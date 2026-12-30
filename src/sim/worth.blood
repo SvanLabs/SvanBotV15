@@ -44,7 +44,7 @@ fn load(data: [u8]) -> Vec<Hand> {
 }
 
 /// The turns to learn from, or our own to be examined on. Everybody's habits grow from hand `from - 10000` on.
-fn turns(b: svan.engine.Brain, hands: [Hand], from: u64, to: u64, count: u64, ours: bool) -> Vec<Job> {
+fn turns(b: svan.engine.Brain, hands: [Hand], from: u64, to: u64, count: u64, ours: bool, atlas: svan.engine.AtlasIndex, raw: [u8]) -> Vec<Job> {
     let book = svan.engine.Book.new()
     let rng = svan.poker.Rng.new(93)
     let all: Vec<Job> = []
@@ -68,7 +68,7 @@ fn turns(b: svan.engine.Brain, hands: [Hand], from: u64, to: u64, count: u64, ou
                 all.push(Job { record: x, act: a, looks, leans: leans.clone(), hand: if ours { b.combos.of(hands[x].hole[0], hands[x].hole[1]) } else { svan.engine.COMBOS } })
             }
         }
-        b.meet_all(mut book, h)
+        b.meet_all_with(mut book, h, atlas, raw)
         book.learn(h)
     }
     // Spread evenly over the hands.
@@ -83,7 +83,7 @@ fn turns(b: svan.engine.Brain, hands: [Hand], from: u64, to: u64, count: u64, ou
 }
 
 /// The hand as it stood before that turn.
-fn at_turn(b: svan.engine.Brain, h: svan.api.Record, j: Job) -> Option<svan.engine.Track> {
+fn at_turn(b: svan.engine.Brain, h: svan.api.Record, j: Job, atlas: svan.engine.AtlasIndex, raw: [u8]) -> Option<svan.engine.Track> {
     let r = svan.engine.Replay.start(h.players, h.button, h.big_blind)?
     let k = svan.engine.Track.new(b, r.t, j.looks, 1)
     k.know(j.leans)
@@ -91,7 +91,7 @@ fn at_turn(b: svan.engine.Brain, h: svan.api.Record, j: Job) -> Option<svan.engi
         let a = h.acts[x]
         while k.g.t.street < a.street.to_u64() {
             if k.g.t.actor != k.g.t.n || k.g.t.won_early() || h.board.len() < k.g.t.street + 3 { return .None }
-            k.street(b, h.board.view_of()[0..k.g.t.street + 3], 48)
+            k.street_with(b, h.board.view_of()[0..k.g.t.street + 3], 48, atlas, raw)
         }
         if a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != k.g.t.actor || k.g.t.actor >= k.g.t.n { return .None }
         if x == j.act { return .Some(move k) }
@@ -117,22 +117,24 @@ fn some_hand(b: svan.engine.Brain, k: svan.engine.Track, mut rng: svan.poker.Rng
     last
 }
 
-fn harvest(b: svan.engine.Brain, hands: [Hand], j: Job, seed: u64) -> Vec<svan.engine.Ended> {
-    let .Some(k) = at_turn(b, hands[j.record].record, j) else { return [] }
+fn harvest(b: svan.engine.Brain, hands: [Hand], j: Job, seed: u64, atlas: svan.engine.AtlasIndex, raw: [u8]) -> Vec<svan.engine.Ended> {
+    let .Some(k) = at_turn(b, hands[j.record].record, j, atlas, raw) else { return [] }
     let rng = svan.poker.Rng.new(seed)
-    b.endings(k, some_hand(b, k, mut rng), svan.engine.Effort { boards: 12, samples: 40, runs: 8 }, rng.next())
+    b.endings_with(k, some_hand(b, k, mut rng), svan.engine.Effort { boards: 12, samples: 40, runs: 8 }, rng.next(), atlas, raw)
 }
 
 fn teach(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let hands = load(std.sys.Fs.read(args[1])?)
     let b = svan.sim.arena.load_brain("${args[2]}/policy.net")?
-    b.atlas = .Some(move svan.engine.Atlas.keep(svan.engine.Combos.new(), args[8])?)
+    let (boards_idx, boards_map) = svan.engine.Atlas.keep(svan.engine.Combos.new(), args[8])?.into_parts()
+    defer { std.ReadMap.close(move boards_map) ?? () }
+    let boards_raw = boards_map.view_of()
     let began = std.perf.now_ns()
-    let jobs = turns(b, hands, number(args, 3), std.num.min(number(args, 4), hands.len()), number(args, 5), false)
+    let jobs = turns(b, hands, number(args, 3), std.num.min(number(args, 4), hands.len()), number(args, 5), false, boards_idx, boards_raw)
     std.sys.Stdio.write_out("${jobs.len()} spots after ${(std.perf.now_ns() - began) / 1_000_000_000} s\n")?
     let order: Vec<u64> = []
     for i in 0..jobs.len() { order.push(i) }
-    let got = std.tasks.par_map_dynamic(order, 8, { i => harvest(b, hands, jobs[i], 930000 + i) })
+    let got = std.tasks.par_map_dynamic(order, 8, { i => harvest(b, hands, jobs[i], 930000 + i, boards_idx, boards_raw) })
     let all: Vec<svan.engine.Ended> = []
     let kept: Vec<svan.engine.Ended> = []
     let i: u64 = 0
@@ -237,24 +239,24 @@ fn pot_odds(k: svan.engine.Track, t: svan.engine.Thought) -> svan.engine.Thought
     out
 }
 
-fn mark(b: svan.engine.Brain, worth: svan.engine.Policy, hands: [Hand], j: Job, samples: u64, seed: u64) -> Option<Mark> {
-    let k = at_turn(b, hands[j.record].record, j)?
+fn mark(b: svan.engine.Brain, worth: svan.engine.Policy, hands: [Hand], j: Job, samples: u64, seed: u64, atlas: svan.engine.AtlasIndex, raw: [u8]) -> Option<Mark> {
+    let k = at_turn(b, hands[j.record].record, j, atlas, raw)?
     if b.combos.mask[j.hand] & k.seen != 0 { return .None }
-    let truth = b.think(k, j.hand, ROUND, seed)
+    let truth = b.think_atlas(k, j.hand, ROUND, seed, atlas, raw)
     if truth.samples == 0 { return .None }
-    for r in 1..ROUNDS { truth.add(b.think(k, j.hand, ROUND, seed + r)) }
+    for r in 1..ROUNDS { truth.add(b.think_atlas(k, j.hand, ROUND, seed + r, atlas, raw)) }
     let t0 = std.perf.now_ns()
-    let today = b.think(k, j.hand, ROUND, seed + 500)
+    let today = b.think_atlas(k, j.hand, ROUND, seed + 500, atlas, raw)
     let t1 = std.perf.now_ns()
-    let short = b.think_short(worth, k, j.hand, samples, seed + 501)
+    let short = b.think_short_with(worth, k, j.hand, samples, seed + 501, atlas, raw)
     let t2 = std.perf.now_ns()
     let pot = std.f32.max(k.g.t.pot.to_f32(), 1.0)
     let bb = std.f32.max(k.g.t.big_blind.to_f32(), 1.0)
     let out = Mark { street: k.g.t.street, off: [0.0f32; 5], lost: [0.0f32; 5], blinds: [0.0f32; 5], ms: [0.0f32; 5], truth: truth.spread[1] / pot }
-    let mended = b.think_mended(worth, k, j.hand, ROUND, samples, seed + 502)
+    let mended = b.think_mended_with(worth, k, j.hand, ROUND, samples, seed + 502, atlas, raw)
     let t3 = std.perf.now_ns()
     let twice = today
-    twice.add(b.think(k, j.hand, ROUND, seed + 503))
+    twice.add(b.think_atlas(k, j.hand, ROUND, seed + 503, atlas, raw))
     let spent = [t1 - t0, t2 - t1, 0, t3 - t2, std.perf.now_ns() - t3 + t1 - t0]
     let said = [today, short, pot_odds(k, today), mended, twice]
     for w in 0u64..5 {
@@ -275,13 +277,15 @@ fn said(v: [f32]) -> str {
 fn exam(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let hands = load(std.sys.Fs.read(args[1])?)
     let b = svan.sim.arena.load_brain("${args[2]}/policy.net")?
-    b.atlas = .Some(move svan.engine.Atlas.keep(svan.engine.Combos.new(), args[7])?)
+    let (boards_idx, boards_map) = svan.engine.Atlas.keep(svan.engine.Combos.new(), args[7])?.into_parts()
+    defer { std.ReadMap.close(move boards_map) ?? () }
+    let boards_raw = boards_map.view_of()
     let worth = svan.sim.arena.load_net(args[3])?
-    let jobs = turns(b, hands, number(args, 4), hands.len(), number(args, 5), true)
+    let jobs = turns(b, hands, number(args, 4), hands.len(), number(args, 5), true, boards_idx, boards_raw)
     let samples = number(args, 6)
     let order: Vec<u64> = []
     for i in 0..jobs.len() { order.push(i) }
-    let got = std.tasks.par_map_dynamic(order, 1, { i => mark(b, worth, hands, jobs[i], samples, 9_300_000 + i * 1000) })
+    let got = std.tasks.par_map_dynamic(order, 1, { i => mark(b, worth, hands, jobs[i], samples, 9_300_000 + i * 1000, boards_idx, boards_raw) })
     let marks: Vec<Mark> = []
     for m in got { if m is .Some(x) { marks.push(x) } }
     for street in [0u64, 1, 2] {

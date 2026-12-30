@@ -19,7 +19,7 @@ address without a row here, or a row without an address, fails the check.
 | GET | `/page.css` | Guest | Its looks | | CSS |
 | GET | `/page.js` | Guest | Its program | | JavaScript |
 | GET | `/api/state` | Guest | The whole picture: bots, season, race, versions. For the owner also our cards, thoughts, how others play and the operator numbers | | `now, owner, until, ended, bots, season, race, rivals, ops, paused, version` |
-| GET | `/api/stream` | Guest | The same as it changes, as server-sent events: `bot` with one bot, `rest` with the season and versions; a sign of life every 15 s | | 503 when too many listen |
+| GET | `/api/stream` | Guest | The same as it changes, as server-sent events: `bot` with one bot, `bots` when a bot name is removed or renamed, `rest` with the season and versions; a sign of life every 15 s | | 503 when too many listen |
 | POST | `/login` | Guest | Signing in | form `key` | 303 to `/` with the cookie; 403 for a wrong key |
 | POST | `/logout` | Guest | Signing out in this browser | | 204 |
 | GET | `/api/player` | Owner | How one player plays | `name` | the profile and the usual one; 404 when never met |

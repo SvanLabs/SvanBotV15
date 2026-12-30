@@ -29,30 +29,31 @@ test "what one bot sees all know, each hand once, over restarts too" {
         std.sys.write_text(ours, hand_line("a", ["one", "ann", "bo", "cy", "di", "ed"]))?
         std.sys.write_text(theirs, hand_line("b", ["two", "ann", "flo", "cy", "gus", "hal"]))?
         let p = bot_of("One", dir.path())
-        p.remember()
+        let empty = svan.engine.AtlasIndex.empty()
+        p.remember_with(empty, b"")
         assert hands_of(p, "ann") == 2.0 && hands_of(p, "bo") == 1.0 && hands_of(p, "flo") == 1.0
         // Nothing new, nothing counted again.
-        p.catch_up()
+        p.catch_up_with(empty, b"")
         assert hands_of(p, "ann") == 2.0
         // A line that is still being written waits for its end.
         let next = hand_line("c", ["two", "ann", "flo", "cy", "gus", "hal"])
         append_line(theirs, "not a hand")?
         let before = std.sys.Fs.read_text(theirs)?
         std.sys.write_text(theirs, "$before${next[0..next.len() - 9]}")?
-        p.catch_up()
+        p.catch_up_with(empty, b"")
         assert hands_of(p, "ann") == 2.0
         std.sys.write_text(theirs, "$before$next")?
-        p.catch_up()
+        p.catch_up_with(empty, b"")
         assert hands_of(p, "ann") == 3.0
         p.save()
         // The next program starts from the file and reads only what came since.
         std.sys.write_text(theirs, "$before$next$next")?
         let q = bot_of("One", dir.path())
-        q.remember()
+        q.remember_with(empty, b"")
         assert hands_of(q, "ann") == 4.0 && hands_of(q, "bo") == 1.0
         // Killed before it saved: the hands since are read again from the logs.
         let r = bot_of("One", dir.path())
-        r.remember()
+        r.remember_with(empty, b"")
         assert hands_of(r, "ann") == 4.0
     }
 }
@@ -65,7 +66,7 @@ test "a hand two of our bots played counts once" {
         std.sys.write_text("${dir.path()}/hands-One.jsonl", same)?
         std.sys.write_text("${dir.path()}/hands-Two.jsonl", same)?
         let p = bot_of("One", dir.path())
-        p.remember()
+        p.remember_with(svan.engine.AtlasIndex.empty(), b"")
         assert hands_of(p, "ann") == 1.0
     }
 }
@@ -78,7 +79,8 @@ test "a damaged memory builds itself up again from the logs" {
         let line = hand_line("a", ["one", "ann", "bo", "cy", "di", "ed"])
         std.sys.write_text(log, "$line$line$line")?
         let p = bot_of("One", dir.path())
-        p.remember()
+        let empty = svan.engine.AtlasIndex.empty()
+        p.remember_with(empty, b"")
         p.save()
         let own = "${dir.path()}/players-One.book"
         let whole = std.sys.Fs.read_text(own)?
@@ -86,7 +88,7 @@ test "a damaged memory builds itself up again from the logs" {
             let damage: str = if part == 0 { "" } else if part == 1 { "nonsense" } else { whole[0..whole.len() / 2].clone() }
             std.sys.write_text(own, damage)?
             let q = bot_of("One", dir.path())
-            q.remember()
+            q.remember_with(empty, b"")
             assert hands_of(q, "ann") == 3.0
         }
         // A memory from before the marks: the logs count, and nothing it knew better is lost.
@@ -98,7 +100,7 @@ test "a damaged memory builds itself up again from the logs" {
         old.put("ann", s)
         std.sys.write_text(own, old.save())?
         let r = bot_of("One", dir.path())
-        r.remember()
+        r.remember_with(empty, b"")
         assert hands_of(r, "ann") == 3.0 && hands_of(r, "zoe") == 70.0
     }
 }
@@ -112,12 +114,13 @@ test "a log that became shorter is not read twice, and other files are left alon
         std.sys.write_text(log, "$line$line")?
         std.sys.write_text("${dir.path()}/decisions-One.jsonl", line)?
         let p = bot_of("One", dir.path())
-        p.remember()
+        let empty = svan.engine.AtlasIndex.empty()
+        p.remember_with(empty, b"")
         std.sys.write_text(log, line)?
-        p.catch_up()
+        p.catch_up_with(empty, b"")
         assert hands_of(p, "ann") == 2.0
         std.sys.write_text(log, "$line$line")?
-        p.catch_up()
+        p.catch_up_with(empty, b"")
         assert hands_of(p, "ann") == 3.0
         // Marks survive the file, and nonsense in their place is no mark.
         assert marks_of(marks_text(p.marks)).lookup("hands-One.jsonl") == p.marks.lookup("hands-One.jsonl")
@@ -135,14 +138,15 @@ test "a long log is learned a piece at a time, each hand once, and nothing is sa
         let p = bot_of("One", dir.path())
         // Time that has passed already: one hand, and it says there is more.
         let marks = Map.new<str, u64>()
-        assert learn_logs(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"], 1)? == (1, false)
-        assert learn_logs(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"])? == (199, true)
+        let empty = svan.engine.AtlasIndex.empty()
+        assert learn_logs_with(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"], 1, empty, b"")? == (1, false)
+        assert learn_logs_with(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"], 0, empty, b"")? == (199, true)
         assert hands_of(p, "ann") == 200.0
         let q = bot_of("One", dir.path())
         q.behind = true
         q.save()
         assert !std.sys.Fs.exists("${dir.path()}/players-One.book")?
-        for _ in 0..10_000 { if q.behind { q.catch_up() } }
+        for _ in 0..10_000 { if q.behind { q.catch_up_with(empty, b"") } }
         assert !q.behind && hands_of(q, "ann") == 200.0
         q.save()
         assert std.sys.Fs.exists("${dir.path()}/players-One.book")?
@@ -158,12 +162,12 @@ test "a corrupted line over BITE bytes is skipped instead of stalling catch_up" 
         std.sys.write_text("${dir.path()}/hands-One.jsonl", "$pad\n$good")?
         let p = bot_of("One", dir.path())
         let marks = Map.new<str, u64>()
-        assert learn_logs(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"])? == (1, true)
+        assert learn_logs_with(mut p.engine, mut marks, dir.path(), "hands-One.jsonl", ["one"], 0, svan.engine.AtlasIndex.empty(), b"")? == (1, true)
         assert hands_of(p, "ann") == 1.0
     }
 }
 
-test "apply_season_decay decays once per season transition and is idempotent" {
+test "apply_season_decay decays once per bot per season transition and is idempotent" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("svansn")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -174,16 +178,27 @@ test "apply_season_decay decays once per season transition and is idempotent" {
         b.put("ann", s)
         e.load(b.save())
         // First observation records season 20 without decaying.
-        assert !apply_season_decay(dir.path(), 20, mut e)
+        assert !apply_season_decay(dir.path(), "One", 20, mut e)
         assert hands_of_engine(e, "ann") == 40.0
         // Same season does nothing.
-        assert !apply_season_decay(dir.path(), 20, mut e)
+        assert !apply_season_decay(dir.path(), "One", 20, mut e)
         assert hands_of_engine(e, "ann") == 40.0
-        // Transition to season 21 decays exactly once by 50%.
-        assert apply_season_decay(dir.path(), 21, mut e)
+        // Transition to season 21 decays bot One exactly once by 50%.
+        assert apply_season_decay(dir.path(), "One", 21, mut e)
         assert hands_of_engine(e, "ann") == 20.0
-        assert !apply_season_decay(dir.path(), 21, mut e)
+        assert !apply_season_decay(dir.path(), "One", 21, mut e)
         assert hands_of_engine(e, "ann") == 20.0
+        // Second bot has its own marker file and still decays on its own transition.
+        let e2 = svan.engine.Engine.new()
+        e2.load(b.save())
+        assert !apply_season_decay(dir.path(), "Two", 20, mut e2)
+        assert apply_season_decay(dir.path(), "Two", 21, mut e2)
+        assert hands_of_engine(e2, "ann") == 20.0
+        // SVAN_SEASON parsing works via check_settings.
+        let ok = check_settings(Typed { season: "21" })
+        if ok.cfg is .Some(c) { assert c.season == 21 } else { assert false }
+        let bad = check_settings(Typed { season: "abc" })
+        if bad.cfg is .Some(c) { assert c.season == 0 && !bad.notes.is_empty() } else { assert false }
     }
 }
 

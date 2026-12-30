@@ -41,14 +41,14 @@ priv fn print_of(e: svan.engine.Engine) -> f64 {
 }
 
 /// Asks `s` `times` times over. 0 workers is the plain `decide` of the simulator.
-priv fn pace(mut e: svan.engine.Engine, s: svan.api.Spot, times: u64, workers: u64) -> str needs { std.tasks.Tasks } {
+priv fn pace(mut e: svan.engine.Engine, s: svan.api.Spot, times: u64, workers: u64, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) -> str needs { std.tasks.Tasks } {
     let took: Vec<u64> = []
     let samples: u64 = 0
     let all: u64 = 0
     let print: f64 = 0.0
     for _ in 0..times {
         let t0 = std.perf.now_ns()
-        let _ = if workers == 0 { e.decide(s) } else { e.decide_wide(s, workers) }
+        let _ = if workers == 0 { e.decide_with(s, boards_idx, boards_raw) } else { e.decide_wide_with(s, workers, boards_idx, boards_raw) }
         let us = (std.perf.now_ns() - t0) / 1000
         took.push(us)
         all += us
@@ -74,15 +74,27 @@ priv fn work() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks }
     }
     let times = std.num.max(std.num.parse_u64(args[0]) ?? 5, 1)
     let table = false
+    let (boards_idx, boards_map) = svan.engine.Atlas.empty().into_parts()
+    defer { std.ReadMap.close(move boards_map) ?? () }
     for a in 2..args.len() {
         // From here on with every board looked up in memory.
-        if args[a] == "atlas" { table = true; continue }
+        if args[a] == "atlas" {
+            if !table {
+                let (next_idx, next_map) = svan.engine.Atlas.keep(svan.engine.Combos.new(), "target/atlas.bin")?.into_parts()
+                let old_map = boards_map
+                boards_idx = move next_idx
+                boards_map = move next_map
+                std.ReadMap.close(move old_map) ?? ()
+                table = true
+            }
+            continue
+        }
         let workers = std.num.parse_u64(args[a]) ?? 0
         let e = svan.engine.Engine.new()
-        if table { e.look_up(move svan.engine.Atlas.keep(svan.engine.Combos.new(), "target/atlas.bin")?) }
         e.patience_ms = std.num.parse_u64(args[1]) ?? 1500
         for s in spots() {
-            std.sys.Stdio.write_out("$workers workers, ${s.board.len()} cards: ${pace(mut e, s, times, workers)}\n")?
+            let line = if table { pace(mut e, s, times, workers, boards_idx, boards_map.view_of()) } else { pace(mut e, s, times, workers, svan.engine.AtlasIndex.empty(), b"") }
+            std.sys.Stdio.write_out("$workers workers, ${s.board.len()} cards: $line\n")?
         }
     }
 }

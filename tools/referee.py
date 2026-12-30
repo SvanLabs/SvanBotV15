@@ -149,13 +149,16 @@ def check_hands(program, seed, hands):
     return bad, again, turns, split, side
 
 def main():
-    program = os.path.abspath(sys.argv[1]); hands = int(sys.argv[2]) if len(sys.argv) > 2 else 200000
+    program = os.path.abspath(sys.argv[1]); hands = max(1, int(sys.argv[2])) if len(sys.argv) > 2 else 200000
+    shards = min(40, hands)
+    base, rem = divmod(hands, shards)
+    counts = [base + (1 if k < rem else 0) for k in range(shards)]
     with ProcessPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2) // 2))) as pool:
-        parts = [pool.submit(check_hands, program, 100 + k, hands // 40) for k in range(40)]
+        parts = [pool.submit(check_hands, program, 100 + k, counts[k]) for k in range(shards)]
         bad = check_values(program, pool)
         got = [p.result() for p in parts]
     wrong = [b for g in got for b in g[0]]
-    print(f'hands: {hands // 40 * 40} with {sum(g[2] for g in got)} turns, {sum(g[3] for g in got)} with several paid, {sum(g[4] for g in got)} with side pots: {len(wrong)} wrong')
+    print(f'hands: {hands} with {sum(g[2] for g in got)} turns, {sum(g[3] for g in got)} with several paid, {sum(g[4] for g in got)} with side pots: {len(wrong)} wrong')
     print(f'{sum(g[1] for g in got)} turns where short all-ins add up to a full raise and a player may raise again')
     for b in (bad + wrong)[:12]: print('  ' + b)
     sys.exit(bool(bad + wrong))

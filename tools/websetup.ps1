@@ -129,10 +129,18 @@ foreach (`$spec in @(@{ Path = '$psEnv'; Allow = `$allowEnv }, @{ Path = (Join-P
     }
 }
 Set-Location '$psApp'
-`$p = Start-Process -FilePath '$psExe' -ArgumentList `$Rest -NoNewWindow -PassThru
-if (`$env:SVAN_PRIORITY -eq "BelowNormal") { try { `$p.PriorityClass = 'BelowNormal' } catch {} }
-`$p.WaitForExit()
-exit `$p.ExitCode
+if (`$env:SVAN_PRIORITY -eq "BelowNormal") {
+    `$spArgs = @{ FilePath = '$psExe'; NoNewWindow = `$true; PassThru = `$true }
+    if (`$Rest -and `$Rest.Count -gt 0) {
+        `$spArgs['ArgumentList'] = (`$Rest | ForEach-Object { if (`$_ -match '[\s"]') { '"' + (`$_ -replace '"', '\"') + '"' } else { `$_ } })
+    }
+    `$p = Start-Process @spArgs
+    try { `$p.PriorityClass = 'BelowNormal' } catch {}
+    `$p.WaitForExit()
+    exit `$p.ExitCode
+}
+& '$psExe' @Rest
+exit `$LASTEXITCODE
 "@ | Set-Content -Encoding UTF8 $wrap
     $entries += "file:$wrap"
 }

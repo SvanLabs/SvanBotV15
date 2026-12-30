@@ -66,13 +66,37 @@ pub fn difference(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine
     svan.sim.arena.play(a, field, s, .Mind, crowd, more, seed) - svan.sim.arena.play(b, field, s, .Mind, crowd, effort, seed)
 }
 
+/// `difference` using borrowed atlases for build `a`, build `b`, and the field stand-ins.
+pub fn difference_on(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64, a_atlas: bool, b_atlas: bool, f_atlas: bool, shared_idx: svan.engine.AtlasIndex, shared_raw: [u8]) -> f32 {
+    let empty = svan.engine.AtlasIndex.empty()
+    let af_idx = if f_atlas { shared_idx } else { empty }
+    let af_raw = if f_atlas { shared_raw } else { b"" }
+    let won_a = if a_atlas {
+        svan.sim.arena.play_with(a, field, s, .Mind, crowd, more, seed, shared_idx, shared_raw, af_idx, af_raw)
+    } else {
+        svan.sim.arena.play_with(a, field, s, .Mind, crowd, more, seed, empty, b"", af_idx, af_raw)
+    }
+    let won_b = if b_atlas {
+        svan.sim.arena.play_with(b, field, s, .Mind, crowd, effort, seed, shared_idx, shared_raw, af_idx, af_raw)
+    } else {
+        svan.sim.arena.play_with(b, field, s, .Mind, crowd, effort, seed, empty, b"", af_idx, af_raw)
+    }
+    won_a - won_b
+}
+
+/// Whether a build spec asks for the shared board table (`atlas`).
+pub fn wants_atlas(spec: str) -> bool {
+    for part in spec.split(",") { if part == "atlas" { return true } }
+    false
+}
+
 /// A build from a folder, and after commas what is switched on: `models/a,atlas,apart,doubt=0.5,reach=250`.
 pub fn build(spec: str) -> svan.engine.Brain needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let parts = spec.split(",")
     let b = svan.sim.arena.load_brain("${parts[0]}/policy.net")?
     for i in 1..parts.len() {
         if parts[i] == "apart" { b.apart = true }
-        else if parts[i] == "atlas" { b.atlas = .Some(atlas(b)?) }
+        else if parts[i] == "atlas" { () }
         else if parts[i].starts_with("doubt=") { b.doubt = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_f32() }
         else if parts[i].starts_with("reach=") { b.reach = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_i32() }
         else { fail std.sys.io(std.sys.IoKind.Invalid, spec) }
@@ -99,7 +123,12 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     }
     // The opponents take `atlas` too: the same players, looked up instead of ranked each time.
     let field = svan.sim.arena.load_brain(args[3].split(",")[0])?
-    if args[3].ends_with(",atlas") { field.atlas = .Some(atlas(field)?) }
+    let a_atlas = wants_atlas(args[1])
+    let b_atlas = wants_atlas(args[2])
+    let f_atlas = args[3].ends_with(",atlas")
+    let (shared_idx, shared_map) = (if a_atlas || b_atlas || f_atlas { atlas(a)? } else { svan.engine.Atlas.empty() }).into_parts()
+    defer { std.ReadMap.close(move shared_map) ?? () }
+    let shared_raw = shared_map.view_of()
     let count = std.num.parse_u64(args[4]) ?? 1000
     // To measure the counted river alone: A counts, B samples.
     if args.len() > 5 && args[5] == "river" { a.count = true }
@@ -136,7 +165,9 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let first = if args.len() > 6 { std.num.parse_u64(args[6]) ?? 0 } else { 0 }
     for i in first..first + count { jobs.push(i) }
     let t0 = std.perf.now_ns()
-    let diffs = std.tasks.par_map_dynamic(jobs, 8, { i => difference(a, b, field, all[i * 7919 % all.len()], crowd, more, effort, i) })
+    let diffs = std.tasks.par_map_dynamic(jobs, 8, { i =>
+        difference_on(a, b, field, all[i * 7919 % all.len()], crowd, more, effort, i, a_atlas, b_atlas, f_atlas, shared_idx, shared_raw)
+    })
     let v = judge(diffs)
     std.sys.Stdio.write_out("A minus B over ${v.tables} tables: ${v.mean} chips a table, 95% interval ${v.low} to ${v.high} (error ${v.error})\n")?
     std.sys.Stdio.write_out("So many tables see a gain of ${sees(v)} chips or more, four times out of five\n")?

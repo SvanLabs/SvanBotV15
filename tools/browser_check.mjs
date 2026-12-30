@@ -8,8 +8,9 @@ import { readFileSync, readdirSync, existsSync, writeFileSync, mkdtempSync, rmSy
 import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = new URL("../src/web/page/", import.meta.url).pathname, pictures = process.argv[2];
+const root = fileURLToPath(new URL("../src/web/page/", import.meta.url)), pictures = process.argv[2];
 function chrome() {
   if (process.env.CHROME) return process.env.CHROME;
   const at = join(homedir(), ".cache/ms-playwright");

@@ -10,6 +10,7 @@ fn work() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let c = svan.engine.Combos.new()
     let t0 = std.perf.now_ns()
     let a = svan.engine.Atlas.new(c)
+    defer a.close()
     std.sys.Stdio.write_out("atlas worked out in ${(std.perf.now_ns() - t0) / 1000000} ms\n")?
     let r = svan.poker.Rng.new(1)
     let best: [f32; 1326] = [0.0f32; 1326]

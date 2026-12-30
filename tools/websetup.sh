@@ -163,6 +163,20 @@ if [ "$DRY_RUN" = "1" ]; then
     exit 0
 fi
 
+# Guard that personal data and the removable app prefix never overlap before cloning or building.
+case "$DATA_DIR/" in
+    "$PREFIX/"*)
+        echo "Refusing to place personal data inside app prefix ($PREFIX). Choose a separate --data-dir." >&2
+        exit 2
+        ;;
+esac
+case "$PREFIX/" in
+    "$DATA_DIR/"*)
+        echo "Refusing to place app prefix inside personal data ($DATA_DIR). Choose a separate --prefix." >&2
+        exit 2
+        ;;
+esac
+
 # Locate source tree (current clone if invoked from repo, otherwise clone into $PREFIX/src).
 SRC_DIR=""
 if [ -f "./package.blood" ] && [ -f "./tools/uninstall.sh" ]; then
@@ -181,21 +195,10 @@ fi
 
 if [ "$BUILD" = "1" ]; then
     "$SRC_DIR/tools/setup.sh"
+elif [ ! -f "$SRC_DIR/target/svan" ] && [ ! -f "$SRC_DIR/target/svan-web" ]; then
+    echo "No built binaries found in $SRC_DIR/target/ with --no-build." >&2
+    exit 1
 fi
-
-# Guard that personal data and the removable app prefix never overlap (checked again after canonicalizing).
-case "$DATA_DIR/" in
-    "$PREFIX/"*)
-        echo "Refusing to place personal data inside app prefix ($PREFIX). Choose a separate --data-dir." >&2
-        exit 2
-        ;;
-esac
-case "$PREFIX/" in
-    "$DATA_DIR/"*)
-        echo "Refusing to place app prefix inside personal data ($DATA_DIR). Choose a separate --prefix." >&2
-        exit 2
-        ;;
-esac
 
 umask 077
 mkdir -p "$PREFIX" "$BIN_DIR"
@@ -341,7 +344,11 @@ record "file:$BIN_DIR/svan-uninstall"
 # Optional polite systemd --user services on Linux (never touches system units or other users).
 if [ "$OS" = "Linux" ] && [ "$SERVICE_MODE" != "no" ] && command -v systemctl >/dev/null 2>&1; then
     if [ "$SERVICE_MODE" = "yes" ] || systemctl --user status >/dev/null 2>&1; then
+        case "$BIN_DIR" in
+            *\"*|*\\*) echo "Refusing unsafe quotes/backslashes in systemd ExecStart path: $BIN_DIR" >&2; exit 2 ;;
+        esac
         UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+        SYS_BIN_DIR=$(printf '%s' "$BIN_DIR" | sed 's/%/%%/g')
         mkdir -p "$UNIT_DIR"
         IO_LINE=""
         [ "$IONICE" -eq 1 ] && IO_LINE="IOSchedulingClass=idle"
@@ -352,7 +359,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart="$BIN_DIR/svan"
+ExecStart="$SYS_BIN_DIR/svan"
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=60
@@ -373,7 +380,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart="$BIN_DIR/svan-web"
+ExecStart="$SYS_BIN_DIR/svan-web"
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10

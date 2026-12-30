@@ -19,8 +19,10 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
         if rest < 0 || post < 0 || rest > 500_000_000 || post > 500_000_000 {
             let _ = std.json.Cursor.new(b"").as_i64()?
         }
+        let seat = p.index(0)?.as_u64()?
+        if seat > 15 { let _ = std.json.Cursor.new(b"").as_i64()? }
         players.push(svan.api.Player {
-            seat: p.index(0)?.as_u64()?.to_u8(),
+            seat: seat.to_u8(),
             name: p.index(1)?.as_str()?,
             // The file has the stack after the blind went in.
             stack: rest + post,
@@ -40,8 +42,10 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
     while a.next_elem()? is .Some(v) {
         let i = acts.len()
         let kind = v.index(1)?.as_str_raw()?
+        let seat = v.index(0)?.as_u64()?
+        if seat > 15 { let _ = std.json.Cursor.new(b"").as_i64()? }
         acts.push(svan.api.Act {
-            seat: v.index(0)?.as_u64()?.to_u8(),
+            seat: seat.to_u8(),
             street: street_of(cuts, i),
             kind: if kind == b"f" { .Fold } else if kind == b"x" { .Check } else if kind == b"c" { .Call } else { .Raise },
             added: v.index(2)?.as_i64()?,
@@ -63,10 +67,16 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
     // Missing in some hands. Nothing here depends on it.
     if root.get_field("won")? is .Some(found) {
         let w = found
-        while w.next_elem()? is .Some(v) { winners.push(v.as_u64()?.to_u8()) }
+        while w.next_elem()? is .Some(v) {
+            let winner = v.as_u64()?
+            if winner > 255 { let _ = std.json.Cursor.new(b"").as_i64()? }
+            winners.push(winner.to_u8())
+        }
     }
+    let btn = deal.field("btn")?.as_u64()?
+    if btn > 255 { let _ = std.json.Cursor.new(b"").as_i64()? }
     svan.api.Record {
-        button: deal.field("btn")?.as_u64()?.to_u8(),
+        button: btn.to_u8(),
         big_blind: root.i64_or("bb", 20)?,
         players,
         board: svan.poker.parse_cards(root.field("b")?.as_str_raw()?) ?? [],

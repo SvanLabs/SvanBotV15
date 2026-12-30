@@ -84,7 +84,8 @@ fn signed_until(req: http.Request, key: str, now: i64, data: str) -> i64 needs {
     if !word.starts_with("owner ") { return 0 }
     let until = std.num.parse_i64(word["owner ".len()..word.len()]) ?? 0
     // Signed in before the owner signed out everywhere.
-    if until - SIGNED_MS < signed_out_at(data) { return 0 }
+    let out_at = signed_out_at(data)
+    if out_at > 0 && until - SIGNED_MS <= out_at { return 0 }
     if until > now { until } else { 0 }
 }
 

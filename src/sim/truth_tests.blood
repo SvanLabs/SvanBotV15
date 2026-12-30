@@ -54,3 +54,17 @@ test "cases guards zero-pot terminal river call against NaN" {
     for m in ["check", "check", "check", "check"] { log.push("${say.replace("MOVE", m)}\n") }
     for c in cases("$hand\n", log, ["alfa"]) { assert std.f64.is_finite(c.share) }
 }
+
+test "report emits cross-bucket street x size, position, and equity x size leak rows" {
+    assert report([]).contains("0 checks, calls and raises")
+    let sample: Vec<Case> = [
+        Case { street: 2, did: 3, said: 500.0, got: 200.0, size: 1.5, win: 0.8, last: false, share: 0.0, place: 0 },
+        Case { street: 3, did: 3, said: 100.0, got: 50.0, size: 0.5, win: 0.25, last: false, share: 0.0, place: 5 },
+    ]
+    let out = report(sample)
+    assert out.contains("turn, raise one to two pots: 1 times")
+    assert out.contains("raise after the flop, BTN: 1 times")
+    assert out.contains("raise after the flop, BB: 1 times")
+    assert out.contains("raise after the flop, ahead (win>=70%), over 1 pot: 1 times")
+    assert out.contains("raise after the flop, bluff (win<40%), up to 1 pot: 1 times")
+}

@@ -44,11 +44,20 @@ fn in_order(c: Combos, board: u64, best: [f32]) -> bool {
     true
 }
 
+fn read_is_none(c: Combos, path: str) -> bool needs { std.sys.Fs } {
+    match Atlas.read(c, path) {
+        .Some(a) => { a.close(); false }
+        .None => true
+    }
+}
+
 test "the atlas agrees with ranking a board by hand" {
     provide { std.tasks.PoolTasks } {
         let c = Combos.new()
         let a = Atlas.new(c)
-        for s in 0..3u64 { assert a.now[s].len() == BOARDS[s] * COMBOS }
+        defer a.close()
+        let (_, total) = atlas_offsets()
+        assert a.map.len() == total
         let r = svan.poker.Rng.new(5)
         let best: [f32; 1326] = [0.0f32; 1326]
         let now: [f32; 1326] = [0.0f32; 1326]
@@ -63,21 +72,51 @@ test "the atlas agrees with ranking a board by hand" {
             for h in 0..COMBOS { assert now[h] == by_hand[h] }
             if x < 6 { assert in_order(c, board, best) }
         }
+        // Round-trip through Atlas.write -> Atlas.read (std.sys.Fs.mmap_ro_fd).
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("svan-atlas")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = "${dir.path()}/boards.bin"
+            a.write(path)?
+            {
+                let .Some(mapped) = Atlas.read(c, path) else { assert false; return }
+                defer mapped.close()
+                let best_m: [f32; 1326] = [0.0f32; 1326]
+                let now_m: [f32; 1326] = [0.0f32; 1326]
+                for x in 0..20u64 {
+                    let board: u64 = 0
+                    while board.popcount() < 3 + x % 3 { board |= svan.poker.card_bit(r.below(52).to_u8()) }
+                    a.shares(board, true, mut best)
+                    a.shares(board, false, mut now)
+                    mapped.shares(board, true, mut best_m)
+                    mapped.shares(board, false, mut now_m)
+                    for h in 0..COMBOS { assert best[h] == best_m[h] && now[h] == now_m[h] }
+                }
+            }
+            // Corrupt magic header at exact file length is rejected cleanly without leaking the map.
+            {
+                let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.WriteOnly, 0)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let zero: [u8; 8] = [0u8; 8]
+                let _ = std.sys.Fs.write_at(fd, 0, zero)?
+            }
+            assert read_is_none(c, path)
+        }
     }
 }
 
 test "a file that is no atlas, or a cut one, is not taken for one" {
     let c = Combos.new()
     provide { std.sys.MemFs() } {
-        assert Atlas.read(c, "none.bin").is_none()
+        assert read_is_none(c, "none.bin")
         std.sys.Fs.write("text.bin", std.bytes.of_str("not an atlas at all"))?
-        assert Atlas.read(c, "text.bin").is_none()
+        assert read_is_none(c, "text.bin")
         // The right mark, and nothing after it but a few bytes.
         let cut: Vec<u8> = []
         for i in 0..8u64 { cut.push((MARK >> (i * 8) & 255).to_u8()) }
         for _ in 0..8u64 { cut.push(7) }
         std.sys.Fs.write("cut.bin", cut)?
-        assert Atlas.read(c, "cut.bin").is_none()
+        assert read_is_none(c, "cut.bin")
     }
 }
 
@@ -88,7 +127,8 @@ test "a table of boards that does not fit on the disk leaves no piece behind to 
         defer std.r#test.TempDir.close_quiet(move dir)
         // Every byte written to this device fails as on a full disk.
         std.sys.Fs.symlink("/dev/full", "${dir.path()}/boards.bin.tmp")?
-        let a = Atlas { keys: [[], [], []], best: [[], []], now: [[], [], []], moved: [] }
+        let a = Atlas.empty()
+        defer a.close()
         let full = false
         try { a.write("${dir.path()}/boards.bin")? } catch { std.sys.IoError { .. } => { full = true } }
         assert full && std.sys.Fs.list(dir.path())?.is_empty()

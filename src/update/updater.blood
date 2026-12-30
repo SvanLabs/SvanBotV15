@@ -166,6 +166,7 @@ struct Known { season: Option<Season> = .None }
 pub struct Updater {
     pub at: Places
     pub s: Status
+    pause_logged: i64 = 0
 }
 
 /// Carries on from the journal. One we can't read now is no reason to begin a new one: that would forget
@@ -269,16 +270,22 @@ priv fn Updater.rest(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio
         u.save()?
     }
     let offer = id_of(first_line("${u.at.next}/version")) ?? ""
+    let no_updates = std.sys.Fs.exists("${u.at.data}/no-updates") ?? false
     if u.order() is .Some(o) {
         if o.act == "auto" || o.act == "manual" {
             u.s.auto = o.act == "auto"
             return u.save()?
         }
-        if o.act == "install" && !offer.is_empty() && o.id == offer || o.act == "back" { return u.prepare(o.id, o.act == "back", now)? }
+        if o.act == "back" { return u.prepare(o.id, true, now)? }
+        if o.act == "install" && no_updates {
+            u.note(now, "note", "Updates are disabled: ${u.at.data}/no-updates is present.")
+            return u.save()?
+        }
+        if o.act == "install" && !offer.is_empty() && o.id == offer { return u.prepare(o.id, false, now)? }
         u.note(now, "note", "Nothing was installed: that version is not offered any more.")
         return u.save()?
     }
-    if u.s.auto && !offer.is_empty() && offer != running(u.at.home) && !u.s.bad.contains(offer) && !u.s.kept_id(offer) {
+    if !no_updates && u.s.auto && !offer.is_empty() && offer != running(u.at.home) && !u.s.bad.contains(offer) && !u.s.kept_id(offer) {
         u.prepare(offer, false, now)?
     }
 }
@@ -321,14 +328,23 @@ priv fn Updater.spares_bots(u: Updater) -> bool needs { std.sys.Fs } { same_bots
 
 /// Between hands, and not around a season change, unless the bots don't notice.
 priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
-    if std.sys.Fs.exists("${u.at.data}/no-trials") ?? false {
-        std.sys.Stdio.eprintln("trial paused: ${u.at.data}/no-trials present")
+    let no_trials = std.sys.Fs.exists("${u.at.data}/no-trials") ?? false
+    let no_updates = std.sys.Fs.exists("${u.at.data}/no-updates") ?? false
+    if no_trials || no_updates {
+        if u.pause_logged == 0 || now - u.pause_logged >= NOTED {
+            let reason = if no_updates { "no-updates" } else { "no-trials" }
+            std.sys.Stdio.eprintln("trial paused: ${u.at.data}/$reason present")
+            u.pause_logged = now
+        }
         u.s.since = now
+        u.s.seen_at = now
         return
     }
+    u.pause_logged = 0
     let spared = u.spares_bots()
     if !spared && u.season_change(now) {
         u.s.since = now
+        u.s.seen_at = now
         return
     }
     let (on, busy) = if spared { (0u64, 0u64) } else { u.table(now) }
@@ -370,16 +386,10 @@ priv fn Updater.switch(mut u: Updater, id: str, phase: str, now: i64) needs { st
     u.s.running_since = now
     u.enter(phase, now)
     u.save()?
+    let old_bots = u.s.old_bots
+    let old_site = u.s.old_site
     point_at(u.at.home, id)?
-    // Between two starts just now? Persist any newly seen old PID so watch() stops it cleanly instead of counting a crash.
-    let bots = if spared || u.s.old_bots != 0 { u.s.old_bots } else { Machine.pid(BOTS) }
-    let site = if u.s.old_site != 0 { u.s.old_site } else { Machine.pid(SITE) }
-    if bots != u.s.old_bots || site != u.s.old_site {
-        u.s.old_bots = bots
-        u.s.old_site = site
-        u.save()?
-    }
-    for pid in [bots, site] { if pid != 0 { Machine.stop(pid, false) } }
+    for pid in [old_bots, old_site] { if pid != 0 { Machine.stop(pid, false) } }
 }
 
 priv fn Updater.watch(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {

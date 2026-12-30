@@ -141,8 +141,10 @@ function raceOf(b) {
 
 // Speed per hour over the last day, or less when we know less. Nothing under an hour.
 function speed(b) {
-  const all = raceOf(b), last = all.at(-1), start = all.find(p => p.at >= last.at - DAY);
-  const hours = last ? (last.at - start.at) / HOUR : 0;
+  const all = raceOf(b), last = all.at(-1);
+  if (!last) return null;
+  const start = all.find(p => p.at >= last.at - DAY);
+  const hours = (last.at - start.at) / HOUR;
   if (hours < 1) return null;
   const per = key => (last[key] - start[key]) / hours;
   return { hours: Math.round(hours), hands: per("hands"), won: per("won"), catching: hours < 6 ? null : per("score") - per("first") };
@@ -345,8 +347,9 @@ function outlook(b) {
   const gap = s.top[0].score - r.score, rate = speed(b)?.catching, there = state.now + gap / rate * HOUR;
   const words = rate == null ? "" : rate <= 0 ? `The distance grew by ${num(-rate * 24)} a day lately.`
     : `The distance shrank by ${num(rate * 24)} a day lately. ${there < s.ends ? `At that speed it is first on ${DATE_ONLY.format(there)}.` : "That is not enough for first place this season."}`;
-  const track = s.top.slice(0, 3).reverse().map(x => `<i class="puck ${x.rank === 1 ? "one" : ""}" style="--at:${100 * x.score / s.top[0].score}%" title="${esc(x.name)}: ${num(x.score)}">${x.rank}</i>`).join("");
-  return `<span class="chase"><b class="rank">#${r.rank}</b><span class="track" style="--us:${Math.max(0, 100 * r.score / s.top[0].score)}%">${track}<svg aria-hidden="true"><use href="#bird"/></svg></span></span><b>${esc(r.name)} needs ${num(gap)} more chips for first place.</b> <span class="dim">${words}</span>`;
+  const lead = Math.max(1, s.top[0].score);
+  const track = s.top.slice(0, 3).reverse().map(x => `<i class="puck ${x.rank === 1 ? "one" : ""}" style="--at:${100 * x.score / lead}%" title="${esc(x.name)}: ${num(x.score)}">${x.rank}</i>`).join("");
+  return `<span class="chase"><b class="rank">#${r.rank}</b><span class="track" style="--us:${Math.max(0, 100 * r.score / lead)}%">${track}<svg aria-hidden="true"><use href="#bird"/></svg></span></span><b>${esc(r.name)} needs ${num(gap)} more chips for first place.</b> <span class="dim">${words}</span>`;
 }
 
 let moments = [], picked = -1;
@@ -1244,7 +1247,8 @@ function checks(h) {
       : ["wait", "Nightly copy off this server", "no note of one yet"],
   ];
   if (h.doubles) list.push(["wait", "Hands saved twice", num(h.doubles)]);
-  const grown = trend.length > 6 ? (trend.at(-1).logs - trend[0].logs) / (trend.at(-1).at - trend[0].at) * DAY : 0;
+  const span = trend.length > 6 ? trend.at(-1).at - trend[0].at : 0;
+  const grown = span > 0 ? (trend.at(-1).logs - trend[0].logs) / span * DAY : 0;
   if (copy?.room) list.push([copy.room < 20e9 ? "bad" : copy.room < 60e9 ? "wait" : "good", "Room on the disk", `${size(copy.room)} at the last copy; the records are ${size(h.logs)}${grown > 0 ? ` and grow by ${size(grown * 1e6)} a day` : ""}`]);
   if (h.total) list.push([h.free < h.total / 10 ? "bad" : "good", "Memory", `${size(h.free)} of ${size(h.total)} free${h.used ? `, the bots use ${size(h.used)}` : ""}`]);
   if (h.started) list.push(["good", "The bots' program", `started ${before(h.started)}`]);
@@ -1795,6 +1799,7 @@ function told(kind, message) {
   if (message.now < state.now) return;
   ahead = message.now - Date.now();
   if (kind === "rest") news({ ...state, ...message.rest, now: message.now });
+  else if (kind === "bots") news({ ...state, now: message.now, bots: state.bots.filter(b => message.names.includes(b.bot)) });
   else {
     const i = state.bots.findIndex(b => b.bot === message.bot.bot);
     news({ ...state, now: message.now, bots: i < 0 ? [...state.bots, message.bot] : state.bots.with(i, message.bot) });
@@ -1809,7 +1814,7 @@ function listen() {
   let early = [];
   const mine = stream = new EventSource("/api/stream");
   const hear = kind => event => { const message = JSON.parse(event.data); if (early) early.push([kind, message]); else told(kind, message); };
-  for (const kind of ["bot", "rest"]) mine.addEventListener(kind, hear(kind));
+  for (const kind of ["bot", "rest", "bots"]) mine.addEventListener(kind, hear(kind));
   const fail = async () => {
     if (mine !== stream) return;
     mine.close();

@@ -13,8 +13,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { spawn } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const repoRoot = resolve(new URL("..", import.meta.url).pathname);
+const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const webBin = process.env.SVAN_WEB_BIN ? resolve(process.env.SVAN_WEB_BIN) : join(repoRoot, "target", "svan-web");
 const pageDir = join(repoRoot, "src", "web", "page");
 
@@ -557,7 +558,11 @@ try {
     // CSV export download.
     const csvPath = join(downloadDir, "svan-hands.csv");
     await js(`document.getElementById("keep").click()`);
-    await waitFor(() => existsSync(csvPath) && readFileSync(csvPath, "utf8").length > 0, "svan-hands.csv download");
+    await waitFor(() => {
+      if (!existsSync(csvPath)) return false;
+      const text = readFileSync(csvPath, "utf8");
+      return text.endsWith("\n") && text.trim().split("\n").length === 7;
+    }, "svan-hands.csv download");
     const csv = readFileSync(csvPath, "utf8").trim().split("\n");
     assert(csv[0] === "time,bot,place,players,cards,board,big blind,pot,won or lost,ended,version,id", `unexpected CSV header: ${csv[0]}`);
     assert(csv.length === 7, `expected 1 header + 6 rows in CSV, got ${csv.length}`);
