@@ -52,7 +52,15 @@ pub fn AtlasIndex.shares(a: AtlasIndex, raw: [u8], board: u64, ends: bool, mut o
     let to = a.moved.view_of()[turn * COMBOS..(turn + 1) * COMBOS]
     let part = if ends && street < 2 { street } else { 2 + street }
     let base = a.offsets[part] + row * 2
-    for h in 0..COMBOS { out[h] = std.bytes.load_u16_le(raw, base + to[h].to_u64() * 2).to_f32() * 0.5 * all }
+    if base + COMBOS * 2 <= raw.len && out.len >= COMBOS && to.len >= COMBOS {
+        let table = raw[base..base + COMBOS * 2]
+        for h in 0..COMBOS {
+            let idx = to[h].to_u64() * 2
+            out[h] = std.bytes.load_u16_le(table, idx).to_f32() * 0.5 * all
+        }
+    } else {
+        for h in 0..COMBOS { out[h] = std.bytes.load_u16_le(raw, base + to[h].to_u64() * 2).to_f32() * 0.5 * all }
+    }
 }
 
 pub linear struct Atlas {

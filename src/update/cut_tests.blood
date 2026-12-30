@@ -76,9 +76,16 @@ priv fn dying_step(home: str, left: std.sync.Atomic<i64>, now: i64) -> bool need
         try {
             let u = Updater.open(places(home))?
             u.step(now)?
-        } catch { std.sys.IoError { .. } => () }
+            left.load(std.sync.Ordering.Relaxed) >= 0
+        } catch {
+            e => {
+                // Only expected when Cut exhausts `left`; log unexpected I/O errors.
+                let alive_now = left.load(std.sync.Ordering.Relaxed) >= 0
+                if alive_now { std.sys.Stdio.eprintln("dying_step: $e") }
+                alive_now
+            },
+        }
     }
-    left.load(std.sync.Ordering.Relaxed) >= 0
 }
 
 /// The computer starts again: every program has a new number and runs what `current` points to.

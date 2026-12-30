@@ -140,10 +140,9 @@ pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<
         if t.bots[i].len() > files.len() { t.bots[i].truncate(files.len()) }
     }
     let cur_names = bot_names(files.view_of())
-    let dropped = false
-    for old in t.names {
-        if !cur_names.contains(old) { dropped = true; break }
-    }
+    let dropped = for old in t.names {
+        if !cur_names.contains(old) { break true }
+    } else { false }
     if dropped {
         let payload = "{\"now\":$now,\"names\":${std.json.encode(cur_names)}}"
         for i in 0..2u64 {

@@ -70,7 +70,7 @@ jobs:
           fi
           count=$(printf '%s\n' "$out" | grep -c 'warning lint\[' || true)
           echo "lint_warnings=$count"
-          test "$count" -le 22
+          test "$count" -le 0
 
       - name: Test
         run: blood test --release --guard

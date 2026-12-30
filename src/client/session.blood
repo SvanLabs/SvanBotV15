@@ -165,6 +165,17 @@ pub fn Session.connected(mut s: Session, now: u64) -> Vec<Out> {
     out
 }
 
+priv fn keep_last(move list: Vec<str>, limit: u64) -> Vec<str> {
+    if list.len() <= limit { return move list }
+    let skip = list.len() - limit
+    let keep: Vec<str> = []
+    for item in move list {
+        if skip > 0 { skip -= 1; continue }
+        keep.push(move item)
+    }
+    keep
+}
+
 /// Goes on from the last `view` before a restart: what the website counts and lists, and our cards in the
 /// running hand. The venue shows a player their cards again only when it is their turn, and asking for them
 /// on our turn did not bring them.
@@ -179,7 +190,7 @@ pub fn Session.recall(mut s: Session, view: str) {
         let key = item.as_str() ?? ""
         if key.contains("|") { s.before.push(key.clone()) }
     }
-    while s.before.len() > TURNS { let _ = s.before.remove(0) ?? "" }
+    s.before = keep_last(std.mem.take(mut s.before), TURNS)
     let hole = svan.poker.parse_cards(str_of(v, "hole")) ?? []
     if hole.len() != 2 || hole[0] == hole[1] { return }
     s.past_hand = str_of(v, "hand")
@@ -389,7 +400,13 @@ priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out>
                 let hk = str_of(s.held[i], "type")
                 if hk != "your_turn" && hk != "hole_cards" { drop_at = i; break }
             }
-            let _ = s.held.remove(drop_at) ?? m.clone()
+            let keep: Vec<std.json.Value> = []
+            let idx: u64 = 0
+            for item in move std.mem.take(mut s.held) {
+                if idx != drop_at { keep.push(move item) }
+                idx += 1
+            }
+            s.held = keep
         }
         s.held.push(m.clone())
         return []
@@ -692,12 +709,12 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
         // It ended while we were away, at a restart most often: it counts like any other. One we did
         // not follow from its start, or whose actions miss chips of the pot, is left out.
         if kind == "hand_result" {
-            if s.finished.len() >= TURNS { let _ = s.finished.remove(0) ?? "" }
             s.finished.push(str_of(e, "hand_id"))
             s.table.mend()
             ended.append_move(s.hand_result(e))
         }
     }
+    s.finished = keep_last(std.mem.take(mut s.finished), TURNS)
     let hand_id = str_of(snapshot, "hand_id")
     let id = if hand_id.is_empty() { str_of(m, "hand_id") } else { hand_id }
     s.table.state(snapshot, id)

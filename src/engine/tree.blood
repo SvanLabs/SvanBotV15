@@ -22,13 +22,13 @@ struct Fork {
 }
 
 /// Default baseline capacities per street (avoids repeated doubling in `Tree.note`).
-const BASE_FORKS: [u64; 4] = [4096, 1024, 256, 64]
-const BASE_CURVES: [u64; 4] = [2048, 512, 128, 64]
-const BASE_DEALS: [u64; 4] = [2048, 1024, 512, 0]
+const BASE_FORKS: [u64; 4] = [49152, 24576, 4096, 64]
+const BASE_CURVES: [u64; 4] = [40960, 20480, 2560, 64]
+const BASE_DEALS: [u64; 4] = [327680, 98304, 512, 0]
 /// High-water reclaim thresholds so rare preflop `TREE_MOST` spikes do not stay pinned in RSS.
-const HIGH_WATER_FORKS: u64 = 16384
-const HIGH_WATER_CURVES: u64 = 8192
-const HIGH_WATER_DEALS: u64 = 8192
+const HIGH_WATER_FORKS: u64 = 65536
+const HIGH_WATER_CURVES: u64 = 49152
+const HIGH_WATER_DEALS: u64 = 524288
 
 struct Tree {
     forks: Vec<Fork>
@@ -95,8 +95,12 @@ fn run_out(mut g: Game) {
 
 /// The actor's curves: our own net for us, the opponents' net with their habits for them.
 fn Scene.curve(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64) -> [f32; 128] {
-    let view = s.outs[out].views[g.t.street]
-    if g.t.actor != s.hero { return b.heard(s.voice, g, view, looks[g.t.actor], s.push) }
+    s.curve_with(b, own, looks, g, out, s.push.view_of())
+}
+
+fn Scene.curve_with(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64, push: [f32]) -> [f32; 128] {
+    let view = s.outs.view_of()[out].views[g.t.street]
+    if g.t.actor != s.hero { return b.heard(s.voice, g, view, looks[g.t.actor], push) }
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
     own.run(inputs(g, view, company(g.t, looks, s.hero)), mut h1, mut h2)
@@ -104,15 +108,21 @@ fn Scene.curve(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, 
 
 /// Notes a situation and says where.
 fn Tree.note(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], start: Game, out: u64) -> u32 {
+    t.note_with(s, b, own, looks, start, out, s.push.view_of())
+}
+
+fn Tree.note_with(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], start: Game, out: u64, push: [f32]) -> u32 {
     let g = start
     run_out(mut g)
     let f = Fork { g, next: [NOWHERE; 10], curve: NOWHERE, deal: NOWHERE }
     if g.t.actor < g.t.n && !g.t.won_early() {
         f.curve = t.curves.len().to_u32()
-        t.curves.push(s.curve(b, own, looks, g, out))
+        t.curves.push(s.curve_with(b, own, looks, g, out, push))
     } else if g.t.street < 3 && !g.t.won_early() {
+        let outs_len = s.outs.view_of().len
         f.deal = t.deals.len().to_u32()
-        for _ in 0..s.outs.len() { t.deals.push(NOWHERE) }
+        t.deals.reserve(outs_len)
+        for _ in 0..outs_len { t.deals.push(NOWHERE) }
     }
     t.forks.push(f)
     (t.forks.len() - 1).to_u32()
@@ -132,39 +142,79 @@ fn Scene.settle(s: Scene, g: Game, made: [u32; 6]) -> f32 {
 
 /// Plays one imagined hand to the end from `at`. Same dice, same result as `Scene.finish`.
 fn Tree.play(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], from: u32, hands: [u64; 6], made: [u32; 6], out: u64, dice: svan.poker.Rng) -> f32 {
-    let rng = dice
-    let at = from.to_u64()
+    t.play_with(s, b, own, looks, from, hands, made, out, dice, s.push.view_of())
+}
+
+/// Walk read-only slice views until the hand ends or hits an unnoted node (`NOWHERE`).
+/// Returning the miss avoids COW checks on `t.forks` and `t.deals` across the hot path.
+enum Step {
+    Done(f32)
+    MissDeal(u64, u64, Game)
+    MissAct(u64, u64, Game)
+}
+
+fn walk_tree(forks: [Fork], curves: [[f32; 128]], deals: [u32], s: Scene, place: [f32], ca: [u8], cb: [u8], from: u64, hands: [u64; 6], made: [u32; 6], out: u64, mut rng: svan.poker.Rng) -> Step {
+    let at = from
+    let hero = s.hero
+    if hero >= 6 { return .Done(0.0) }
+    let hero_start = s.start.t.stack[hero]
     loop {
-        if at >= t.forks.len() { return 0.0 }
-        let curve = t.forks[at].curve
+        if at >= forks.len { return .Done(0.0) }
+        let curve = forks[at].curve
         if curve == NOWHERE {
-            let deal = t.forks[at].deal
-            if deal == NOWHERE { return s.settle(t.forks[at].g, made) }
+            let deal = forks[at].deal
+            if deal == NOWHERE { return .Done(s.settle(forks[at].g, made)) }
             let row = deal.to_u64() + out
-            if row >= t.deals.len() { return 0.0 }
-            if t.deals[row] == NOWHERE {
-                let g = t.forks[at].g
+            if row >= deals.len { return .Done(0.0) }
+            let next = deals[row]
+            if next == NOWHERE {
+                let g = forks[at].g
                 g.next_street()
-                if t.full() { return s.finish(b, looks, g, rng, hands, NOBODY, out) }
-                t.deals[row] = t.note(s, b, own, looks, g, out)
+                return .MissDeal(row, at, g)
             }
-            at = t.deals[row].to_u64()
+            at = next.to_u64()
             continue
         }
-        let g_now = t.forks[at].g
+        let g_now = forks[at].g
         let i = g_now.t.actor
-        if i >= 6 || curve.to_u64() >= t.curves.len() { return 0.0 }
+        let cidx = curve.to_u64()
+        if i >= 6 || cidx >= curves.len { return .Done(0.0) }
         let facing = g_now.t.to_call() > 0
-        let p = choose(t.curves[curve.to_u64()], s.traits(b, out, g_now.t.street, hands[i]), facing, g_now.t.can_raise())
+        let p = choose(curves[cidx], traits_at(g_now.t.street, place, ca, cb, hands[i]), facing, g_now.t.can_raise())
         let act = draw(p, rng.unit())
-        if act >= 10 { return 0.0 }
-        if act == 0 && i == s.hero { return (g_now.t.stack[i] - s.start.t.stack[i]).to_f32() }
-        if t.forks[at].next[act] == NOWHERE {
+        if act >= 10 { return .Done(0.0) }
+        if act == 0 && i == hero { return .Done((g_now.t.stack[i] - hero_start).to_f32()) }
+        let next = forks[at].next[act]
+        if next == NOWHERE {
             let g = g_now
             if act == 0 { g.fold() } else if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
-            if t.full() { return s.finish(b, looks, g, rng, hands, NOBODY, out) }
-            t.forks[at].next[act] = t.note(s, b, own, looks, g, out)
+            return .MissAct(act, at, g)
         }
-        at = t.forks[at].next[act].to_u64()
+        at = next.to_u64()
+    }
+}
+
+fn Tree.play_with(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], from: u32, hands: [u64; 6], made: [u32; 6], out: u64, dice: svan.poker.Rng, push: [f32]) -> f32 {
+    let rng = dice
+    let at = from.to_u64()
+    let place = s.outs.view_of()[out].place.view_of()
+    let ca = b.combos.a.view_of()
+    let cb = b.combos.b.view_of()
+    loop {
+        match walk_tree(t.forks.view_of(), t.curves.view_of(), t.deals.view_of(), s, place, ca, cb, at, hands, made, out, mut rng) {
+            .Done(v) => return v
+            .MissDeal(row, _, g) => {
+                if t.full() { return s.finish_with(b, looks, g, rng, hands, NOBODY, out, push) }
+                let created = t.note_with(s, b, own, looks, g, out, push)
+                t.deals[row] = created
+                at = created.to_u64()
+            }
+            .MissAct(act, parent, g) => {
+                if t.full() { return s.finish_with(b, looks, g, rng, hands, NOBODY, out, push) }
+                let created = t.note_with(s, b, own, looks, g, out, push)
+                t.forks[parent].next[act] = created
+                at = created.to_u64()
+            }
+        }
     }
 }
