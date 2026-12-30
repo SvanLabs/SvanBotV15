@@ -45,6 +45,8 @@ pub struct Track {
     pub looks: [[f32; 19]; 6]
     /// Everyone's pushes, a `PUSH` each, or empty. See `lean.blood`.
     pub push: Vec<f32> = []
+    /// How likely the last action was under the player's range. 0 until an action is seen.
+    pub surprise: f32 = 0.0
     pub rng: svan.poker.Rng
 }
 
@@ -142,6 +144,9 @@ pub fn Track.street(mut k: Track, brain: Brain, board: [u8], runs: u64) {
 
 /// Share of every action we put down to the net being wrong rather than to the hand.
 const SLACK: f32 = 0.03
+/// Reset a player's range when their action is very unlikely under it. Left off until proven.
+pub const RESET_ON_SURPRISE: bool = false
+const SURPRISE_FLOOR: f32 = 0.02
 
 /// The actor acts, and their range narrows. `did` is 0 fold, 1 passive, 2 raise to `to`.
 pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
@@ -170,9 +175,13 @@ pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
         sum += w * chance[h]
         all += w
     }
+    k.surprise = sum / std.f32.max(all, 1.0e-20)
     let extra = SLACK * sum / all
     // Keep the weights near 1, so long hands don't run out of digits.
     let scale = all / std.f32.max(sum, 1.0e-20)
     for h in 0..COMBOS { k.weight[row + h] *= std.f32.max((chance[h] * (1.0 - SLACK) + extra) * scale, 0.0) }
+    if RESET_ON_SURPRISE && k.surprise < SURPRISE_FLOOR {
+        for h in 0..COMBOS { k.weight[row + h] = (k.weight[row + h] + 1.0) * 0.5 }
+    }
     if raising { k.g.raise_to(to) } else { k.g.call() }
 }

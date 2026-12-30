@@ -244,7 +244,8 @@ priv fn our_turn_in_noise(mut s: Session, mut e: svan.engine.Engine, mut d: Deal
     for o in outs {
         match o {
             .Think(spot) => {
-                let (sent, thought) = s.consult(mut e, spot)
+                let choice = e.decide(spot)
+                let (sent, thought) = s.explain(e, choice)
                 if thought { tally.followed += 1 }
                 answer = move sent
             },
@@ -271,12 +272,15 @@ priv fn our_turn(mut s: Session, mut e: svan.engine.Engine, mut d: Deal, mut tal
     if d.restart { tally.at_our_turn += 1 }
     let outs = if d.restart { come_back(mut s, mut d) } else { hear(mut s, tally.noise, d.turn()) }
     let spot: Option<svan.api.Spot> = .None
+    let note: str = ""
     for o in outs {
         if o is .Think(it) { spot = .Some(it.clone()) }
+        if o is .Note(t) { note = t.clone() }
     }
-    let .Some(ready) = move spot else { return "no spot for hand ${d.hand_id}" }
+    let .Some(ready) = move spot else { return "no spot for hand ${d.hand_id}: $note" }
     let players = ready.players.len()
-    let (answer, thought) = s.consult(mut e, ready)
+    let choice = e.decide(ready)
+    let (answer, thought) = s.explain(e, choice)
     if thought {
         let line = std.json.Value.parse(s.decision_line(ready, 1, 2, "ab12cd3"))?
         assert str_of(line, "hand") == d.hand_id
@@ -390,6 +394,104 @@ test "a program that starts again at any moment of any hand plays on with its ca
     assert tally.followed == tally.turns
     // Restarts while others were to act and while we were.
     assert tally.at_our_turn > 5 && tally.came_back > tally.at_our_turn + 20
+}
+
+/// The end of `twin_hand`: the stacks at the table, and whether the restart we asked for happened.
+struct TwinOut {
+    finals: Vec<i32> = [],
+    wrong: str = "",
+    restarted: bool = false,
+    at_turn: u64 = 0,
+}
+
+/// One hand from a fresh start, dealt from `r`'s first deal, with our program stopping and starting
+/// again (through `come_back`) just before action number `restart_at` (-1 for never). The deal and
+/// every random choice before and after come from `r` alone, so two runs with the same seed see the
+/// same cards and the same opponents; only the restart differs.
+priv fn twin_hand(mut r: svan.poker.Rng, number: u64, restart_at: i64) -> TwinOut fails { std.json.Bad } {
+    let s = Session.new(5000, "t")
+    let e = svan.engine.Engine.new()
+    e.patience_ms = 0
+    let tally = Tally {}
+    let d = deal(mut r, number)
+    let hero = d.sitter(d.hero)
+    let _ = hear(mut s, tally.noise, "{\"type\":\"table_joined\",\"table_id\":\"t1\",\"seat\":${hero.seat},\"players\":[]}")
+    let _ = hear(mut s, tally.noise, d.state(false))
+    let button = d.button_seat()
+    let start = "{\"type\":\"hand_start\",\"table_id\":\"t1\",\"hand_id\":\"${d.hand_id}\",\"seat\":SEAT,\"dealer_seat\":$button,\"blinds\":{\"small_blind\":10,\"big_blind\":20}}"
+    d.told.push(start.replace("SEAT", "${r.below(6)}"))
+    let _ = hear(mut s, tally.noise, start.replace("SEAT", "${hero.seat}"))
+    if d.hand_id.len() % 2 == 0 || r.below(3) > 0 { let _ = hear(mut s, tally.noise, d.state(true)) }
+    let hole = d.hole()
+    let _ = hear(mut s, tally.noise, "{\"type\":\"hole_cards\",\"hand_id\":\"${d.hand_id}\",\"cards\":${cards(hole.view_of())}}")
+    let out = TwinOut {}
+    let step: i64 = 0
+    while !d.table.won_early() {
+        while d.table.actor < d.table.n {
+            if step == restart_at {
+                out.restarted = true
+                if d.table.actor == d.hero {
+                    d.restart = true
+                } else {
+                    let _ = come_back(mut s, mut d)
+                }
+            }
+            if d.table.actor == d.hero {
+                let wrong = our_turn(mut s, mut e, mut d, mut tally)?
+                if !wrong.is_empty() {
+                    out.wrong = wrong
+                    return out
+                }
+            } else {
+                someone_else(mut r, mut s, mut d, tally)
+            }
+            step += 1
+        }
+        if d.table.won_early() || d.table.street == 3 { break }
+        d.table.next_street()
+        let had = d.board.len()
+        let want = d.table.street + 2
+        let fresh: Vec<u8> = []
+        for i in had..want {
+            d.board.push(d.deck[20 + i])
+            fresh.push(d.deck[20 + i])
+        }
+        let news = "{\"type\":\"community_cards\",\"table_id\":\"t1\",\"hand_id\":\"${d.hand_id}\",\"cards\":${cards(fresh.view_of())}}"
+        d.told.push(news.clone())
+        let _ = hear(mut s, tally.noise, news)
+    }
+    out.at_turn = tally.at_our_turn
+    let finals: Vec<str> = []
+    for p in 0u64..d.dealt.len() {
+        out.finals.push(d.table.stack[p])
+        finals.push("\"${d.sitter(p).seat}\":${d.table.stack[p]}")
+    }
+    let _ = hear(mut s, tally.noise, "{\"type\":\"hand_result\",\"hand_id\":\"${d.hand_id}\",\"winners\":[],\"final_stacks\":{${std.text.join(finals, ",")}}}")
+    out
+}
+
+@timeout(ms: 180000)
+test "a hand restarted in the middle ends with the same stacks as uninterrupted" {
+    let points: [i64] = [-1, 0, 1, 2, 3, 5, 8]
+    let restarted: u64 = 0
+    let at_turn: u64 = 0
+    for number in 1u64..=12u64 {
+        let base_r = svan.poker.Rng.new(41)
+        let base = twin_hand(mut base_r, number, -1)?
+        assert base.wrong == "" && base.finals.len() > 1
+        for i in 0u64..points.len() {
+            let point = points[i]
+            if point < 0 { continue }
+            let r = svan.poker.Rng.new(41)
+            let got = twin_hand(mut r, number, point)?
+            assert got.wrong == ""
+            assert got.finals == base.finals
+            if got.restarted { restarted += 1 }
+            at_turn += got.at_turn
+        }
+    }
+    // Action 0 always lands, and some restarts fall on our own turn.
+    assert restarted > 12 && at_turn > 0
 }
 
 @timeout(ms: 180000)

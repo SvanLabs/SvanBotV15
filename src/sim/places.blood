@@ -87,7 +87,7 @@ pub fn Places.kept(c: svan.engine.Combos, hands: [svan.api.Record], path: str) -
     try {
         std.sys.Fs.write(own, p.bytes)?
         std.sys.Fs.rename(own, path)?
-    } catch { std.sys.IoError { .. } => () }
+    } catch { std.sys.IoError { .. } => { let _ = 0u64 } }
     p
 }
 

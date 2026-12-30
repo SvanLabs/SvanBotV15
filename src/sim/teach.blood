@@ -88,7 +88,7 @@ pub fn read(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.
         for i in 0..h.players.len() {
             if mine[i].len() == 0 { continue }
             let hand: u64 = 9999
-            for s in h.shown { if s.seat == h.players[i].seat && s.cards[0] != s.cards[1] { hand = c.of(s.cards[0], s.cards[1]) } }
+            for s in h.shown { if s.seat == h.players[i].seat && s.cards.len() == 2 && s.cards[0] != s.cards[1] { hand = c.of(s.cards[0], s.cards[1]) } }
             let from = p.moves.len()
             for m in mine[i] { p.moves.push(m) }
             // The board as far as this player saw it.
@@ -268,13 +268,16 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let cut = if on { hands.len() } else { svan.sim.train.unseen_from(hands.len()) }
     // To learn from, and the last seventh to be examined on.
     let jobs: [Vec<Job>; 2] = [[], []]
+    let train_book = svan.engine.Book.new()
     for x in 0..hands.len() {
+        if !on && x == cut { train_book = book.clone() }
         let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
         for i in 0..std.num.min(hands[x].players.len(), 6) { looks[i] = book.get(hands[x].players[i].name).look() }
         let j = Job { record: x, looks }
         if x >= cut { jobs[1].push(j) } else if (on && x + recent >= hands.len()) || (!on && picked(part, x)) { jobs[0].push(j) }
         book.learn(hands[x])
     }
+    if !on && cut == hands.len() { train_book = book.clone() }
     let began = std.perf.now_ns()
     let places = svan.sim.places.Places.kept(c, hands, "${args[0]}.places")
     let data = gather(c, places, hands, jobs[0])
@@ -311,7 +314,8 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
             }
             adam.move_on(mut net.w, mut g, rate, 1.0 / (EACH * WORKERS).to_f32())
         }
-        std.sys.Stdio.write_out("pass $pass: ${(sum / (steps * EACH * WORKERS).to_f64()).to_f32()}, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
+        let batch_total = std.f64.max((steps * EACH * WORKERS).to_f64(), 1.0)
+        std.sys.Stdio.write_out("pass $pass: ${(sum / batch_total).to_f32()}, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
         if pass % 4 == 3 || pass + 1 == passes {
             let v = std.tasks.par_map_dynamic(ranges, 1, { r => if on { (0.0f64, 1.0f64, 0.0f64, 1.0f64) } else { check(c, places, unseen, r.0, r.1, net) } })
             let t: [f64; 4] = [0.0f64; 4]
@@ -321,7 +325,9 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
                 t[2] += q.2
                 t[3] += q.3
             }
-            std.sys.Stdio.write_out("   unseen: ${(t[0] / t[1]).to_f32()} a line, shown hands ${(t[2] / t[3]).to_f32()} nats over a guess (${t[3]})\n")?
+            let line_avg = if t[1] > 0.0 { (t[0] / t[1]).to_f32() } else { 0.0 }
+            let shown_avg = if t[3] > 0.0 { (t[2] / t[3]).to_f32() } else { 0.0 }
+            std.sys.Stdio.write_out("   unseen: $line_avg a line, shown hands $shown_avg nats over a guess (${t[3]})\n")?
             // The weights as they are: their mean over the last passes foresaw real players worse
             // on four sets of unseen hands out of four.
             let text = net.save()
@@ -330,7 +336,9 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         }
     }
     if !on && args.len() > 5 && args[5] == "keep" {
-        std.sys.write_text("models/players.book", book.save())?
+        // Save only the training-split book so exam-split hands never leak into models/players.book.
+        // Use svan.sim.acquaint when intentionally building a full-history live seed book.
+        std.sys.write_text("models/players.book", train_book.save())?
         std.sys.Stdio.write_out("To build the net into the program: tools/build_nets.py\n")?
     }
 }

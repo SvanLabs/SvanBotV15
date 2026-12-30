@@ -20,6 +20,31 @@ test "a damaged memory of the season is kept beside the new one, and a missing o
     }
 }
 
+test "a damaged known.json reads as empty for the page and is left where it is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("web")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/web/known.json"
+        std.sys.Fs.make_dir_all("${dir.path()}/web")?
+        assert load_known(dir.path()).race.points.is_empty()
+        std.sys.write_text(path, r#"{"race":{"names":["me"],"points":[[1,2,3,4,5]]}}"#)?
+        assert load_known(dir.path()).race.points.len() == 1
+        // Cut short, as a kill in the middle of a write used to leave it: the page's reader
+        // sees an empty memory and the file stays for `start_from` to set aside at the next start.
+        std.sys.write_text(path, r#"{"race":{"names":["me"],"poi"#)?
+        assert load_known(dir.path()).race.points.is_empty()
+        assert std.sys.Fs.read_text(path)?.ends_with("poi")
+        // The keeper's whole-file writes are atomic replaces: the new text is all there or the
+        // old text is, and no piece is left behind.
+        std.sys.write_text(path, "old")?
+        std.sys.Fs.write_atomic(path, "new whole")?
+        assert std.sys.Fs.read_text(path)? == "new whole"
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("${dir.path()}/web")? { names.push(e.name.clone()) }
+        assert names.len() == 1 && names[0] == "known.json"
+    }
+}
+
 /// The keeper reads logs in chunks and carries the offset between reads, so a chunk must
 /// consume whole lines only: a line cut by the chunk end is left for the next read, never
 /// half-counted (TKT-0055 gaps G3/G6, stored-lines side).

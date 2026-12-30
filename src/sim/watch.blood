@@ -7,6 +7,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
     let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
     let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
     let rng = svan.poker.Rng.new(77)
     let effort = svan.engine.Effort { boards: 32, samples: 640, runs: 6 }
     for x in 0..std.num.parse_u64(args[2]) ?? 5 {

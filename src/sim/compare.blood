@@ -105,6 +105,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     if args.len() > 5 && args[5] == "river" { a.count = true }
     let from = svan.sim.train.unseen_from(hands.len())
     let all = svan.sim.arena.setups(hands, from)
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
     // What knowing each person brings: A knows them, B goes by habits. In "people" the stand-ins
     // are those persons too, each as seen by their own net; in "strangers" they are not.
     if args.len() > 5 && (args[5] == "people" || args[5] == "strangers" || args[5] == "crowd") {

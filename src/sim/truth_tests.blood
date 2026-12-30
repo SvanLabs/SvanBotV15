@@ -46,3 +46,11 @@ test "one odd row is not called clear" {
     for c in mut some { c.got += 10.0 }
     assert row("flop, check", some).contains("clear")
 }
+
+test "cases guards zero-pot terminal river call against NaN" {
+    let hand = r#"{"deal":{"btn":0,"seats":[[0,"alfa",1000,0],[1,"bravo",1000,0]]},"bb":20,"b":"Kh7d4s2c9d","a":[[1,"x",0],[0,"x",0],[0,"x",0],[1,"x",0],[0,"x",0],[1,"x",0],[0,"x",0],[1,"x",0]],"cuts":[2,4,6],"sd":{"0":"AhAs","1":"QcJc"},"won":[0],"id":"h3","v":"v1"}"#
+    let say = r#"{"hand":"h3","think":{"move":"MOVE","win":0.8,"options":[["MOVE",0,1]]}}"#
+    let log = ""
+    for m in ["check", "check", "check", "check"] { log.push("${say.replace("MOVE", m)}\n") }
+    for c in cases("$hand\n", log, ["alfa"]) { assert std.f64.is_finite(c.share) }
+}

@@ -104,3 +104,16 @@ What a bot won, with and without the luck of all-ins, per version, and turns it 
 `blood run --release svan.sim.results.main -- <data>/hands-<bot>.jsonl <data>/decisions-<bot>.jsonl <name>`.
 
 Two of our bots never play each other: between hands, the one whose name sorts later leaves the table.
+
+## Daily self-check timer
+
+The daily report (`tools/daily.sh`) can run on a timer instead of by hand:
+
+```sh
+cp deploy/svan-daily.timer deploy/svan-daily.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now svan-daily.timer
+```
+
+The timer is disabled by default in the repository; the owner enables it. Output goes to the report file
+(`~/reports/daily.md`) and the journal (`journalctl --user -u svan-daily`).

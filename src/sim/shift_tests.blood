@@ -26,3 +26,10 @@ test "names only as many players as a tenth of false ones allows" {
     assert named([0.04, 0.3, 0.5, 0.9]) == 0
     assert named([]) == 0
 }
+
+test "mixed handles zero block size and empty input" {
+    let rng = svan.poker.Rng.new(1)
+    assert mixed([], 0, mut rng).is_empty()
+    let s = hands(3, 0.2, 0.5, 1)
+    assert mixed(s, 0, mut rng).len() == 3
+}

@@ -84,3 +84,9 @@ test "turns played without thinking are counted by the reason the bot gave" {
     assert excuses(log) == "played safe, no cards: 2 times\n"
     assert thoughts(log).len() == 1
 }
+
+test "row guards zero big_blind against NaN" {
+    let p = Played { net: 0, fair: 0.0, allin: false, big_blind: 0, id: "h0", version: "v1", turns: 1, mended: false }
+    let out = row("zero-bb", [p], .None)
+    assert !out.contains("NaN") && !out.contains("inf")
+}

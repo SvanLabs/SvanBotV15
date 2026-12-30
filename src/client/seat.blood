@@ -46,7 +46,7 @@ pub const HOLD_MS: u64 = 120_000
 pub const QUEUE_MS: u64 = 60_000
 
 pub fn Seat.held(s: Seat, now: u64) -> bool {
-    s.state == SeatState.Seated && now - s.last_seen < HOLD_MS
+    s.state == SeatState.Seated && (now < s.last_seen || now - s.last_seen < HOLD_MS)
 }
 
 fn Seat.resync(s: Seat) -> Vec<Ask> {

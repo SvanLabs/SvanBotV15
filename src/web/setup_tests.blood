@@ -1,0 +1,87 @@
+namespace svan.web
+
+test "recommend_tuning picks gentle desktop defaults and dedicated server defaults" {
+    let small = recommend_tuning(HostSpecs { cores: 2, ram_mib: 4096, avail_mib: 2048 }, false)
+    assert small.profile == "gentle" && small.workers == 1 && !small.atlas && small.nice == 10 && small.cpu_quota == 50 && small.mem_max_mib == 512
+
+    let mid = recommend_tuning(HostSpecs { cores: 4, ram_mib: 8192, avail_mib: 4096 }, false)
+    assert mid.workers == 2 && mid.atlas && mid.mem_max_mib == 2048
+
+    let big = recommend_tuning(HostSpecs { cores: 16, ram_mib: 32768, avail_mib: 24000 }, false)
+    assert big.workers == 6 && big.atlas && big.mem_max_mib == 4096
+
+    let ded = recommend_tuning(HostSpecs { cores: 16, ram_mib: 32768, avail_mib: 24000 }, true)
+    assert ded.profile == "dedicated" && ded.workers == 15 && ded.atlas && ded.nice == 0 && ded.cpu_quota == 90 && ded.mem_max_mib == 22528
+
+    let unknown_g = recommend_tuning(HostSpecs {}, false)
+    assert unknown_g.workers == 2 && !unknown_g.atlas && unknown_g.nice == 10
+    let unknown_d = recommend_tuning(HostSpecs {}, true)
+    assert unknown_d.workers == 8 && unknown_d.atlas && unknown_d.mem_max_mib == 8192
+}
+
+test "parse_cpuinfo_cores and parse_meminfo_mib parse Linux proc text" {
+    let cpu = "processor\t: 0\nmodel name\t: Test\nprocessor\t: 1\nprocessor : 2\n"
+    assert parse_cpuinfo_cores(cpu) == 3
+    let mem = "MemTotal:       16384000 kB\nMemFree:        1024000 kB\nMemAvailable:   8192000 kB\n"
+    let (total, avail) = parse_meminfo_mib(mem)
+    assert total == 16000 && avail == 8000
+}
+
+test "setup.env round-trips and keys never leak from setup_json" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("setup")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        let keys = "$data/secrets/keys"
+        let t = Tuning { profile: "gentle", workers: 3, atlas: false, nice: 10, cpu_quota: 50, mem_max_mib: 512, buy_in: 3000 }
+        save_setup_env(data, t)?
+        let got = load_setup_env(data) ?? Tuning {}
+        assert got.profile == "gentle" && got.workers == 3 && !got.atlas && got.buy_in == 3000
+
+        assert add_bot_key(keys, "bad/name", "sk-one").is_some()
+        assert add_bot_key(keys, "bad:name", "sk-one").is_some()
+        assert add_bot_key(keys, "TooLong", "k".repeat(513)).is_some()
+        assert add_bot_key(keys, "BotOne", "sk-secret-1").is_none()
+        assert add_bot_key(keys, "BotOne", "sk-secret-2").is_some()
+        assert add_bot_key(keys, "botone", "sk-secret-2").is_some()
+        assert add_bot_key(keys, "BotTwo", "sk-secret-1").is_some()
+        assert add_bot_key(keys, "BotTwo", "sk-secret-2").is_none()
+
+        let names = configured_bot_names(keys)
+        assert names.len() == 2 && names[0] == "BotOne" && names[1] == "BotTwo"
+        let json = setup_json(data, keys)
+        assert json.contains("BotOne") && json.contains("BotTwo")
+        assert !json.contains("sk-secret-1") && !json.contains("sk-secret-2")
+    }
+}
+
+test "setup routes require owner and origin check and never leak keys" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("websetup")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        let keys = "$data/secrets/keys"
+        std.sys.Fs.make_dir_all("$data/web")?
+        provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json", keys) } {
+            let mine = "Host: svanbot\r\nOrigin: http://svanbot\r\n${signed_in()}\r\n$FORM"
+            assert http.call(.Get, "/api/setup").status == 403
+            assert http.call(.Post, "/setup", "Host: svanbot\r\nOrigin: http://svanbot\r\n$FORM", "profile=gentle").status == 403
+            assert http.call(.Post, "/setup", "Host: svanbot\r\nOrigin: http://evil.example\r\n${signed_in()}\r\n$FORM", "profile=gentle").status == 403
+
+            let saved = http.call(.Post, "/setup", mine, "profile=dedicated&workers=4&atlas=1&buy_in=4000&bot_name=Alpha&bot_key=sk-alpha-xyz")
+            assert saved.status == 200
+            let log = doors(data)
+            assert !log.is_empty() && log[log.len() - 1].what == "setup"
+            let txt = body(saved)
+            assert txt.contains("Alpha") && txt.contains(r#""workers":4"#) && !txt.contains("sk-alpha-xyz")
+            assert txt.contains("svanbot-paths.txt") && txt.contains("wss://openpoker.ai/ws") && txt.contains("zero third-party network calls") && txt.contains("data_files")
+            assert std.sys.Fs.exists("$data/svanbot-paths.txt")?
+            let paths_txt = std.sys.Fs.read_text("$data/svanbot-paths.txt")?
+            assert paths_txt.contains(data) && paths_txt.contains(keys) && !paths_txt.contains("sk-alpha-xyz")
+            let get = http.call(.Get, "/api/setup", signed_in())
+            assert get.status == 200 && body(get).contains("Alpha") && !body(get).contains("sk-alpha-xyz")
+            assert http.call(.Post, "/setup", mine, "profile=turbo").status == 400
+            assert http.call(.Post, "/setup", mine, "profile=gentle&workers=99").status == 400
+        }
+    }
+}

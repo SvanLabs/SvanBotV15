@@ -93,8 +93,16 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let start = std.num.parse_u64(args[3]) ?? 0
     let builds: Vec<svan.engine.Brain> = []
     for a in 5..std.num.min(args.len(), 5 + MOST) { builds.push(svan.sim.compare.build(args[a])?) }
+    if builds.is_empty() {
+        std.sys.Stdio.write_out("usage: regret HANDS COUNT SAMPLES START JUDGES BUILD...\n")?
+        return
+    }
     let effort = if samples >= 1200 { svan.engine.Effort { boards: 48, samples, runs: 8 } } else { svan.engine.Effort { boards: 24, samples, runs: 4 } }
     let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
     for path in args[4].split(",") {
         let judge = svan.sim.arena.load_brain(path)?
         if builds[0].own is .Some(o) { judge.own = .Some(svan.engine.Policy { w: o.w.clone() }) }
@@ -109,17 +117,20 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
             let other: f32 = 0.0
             let took: f32 = 0.0
             let by: [f32; 4] = [0.0f32; 4]
+            let denom_count = std.f32.max(count.to_f32(), 1.0)
             for q in got {
                 lost.push(q.lost[w])
                 gain.push(q.gain[0][w] + q.gain[1][w] + q.gain[2][w] + q.gain[3][w])
-                for k in 0..4u64 { by[k] += q.gain[k][w] / count.to_f32() }
+                for k in 0..4u64 { by[k] += q.gain[k][w] / denom_count }
                 turns += q.turns
                 other += q.other[w]
                 took += q.took[w]
             }
             let (l, le, _) = svan.sim.arena.sum_up(lost)
             let (g, ge, _) = svan.sim.arena.sum_up(gain)
-            std.sys.Stdio.write_out("  ${args[5 + w]}: gives up $l ± $le a table, better than the first by $g ± $ge (streets ${by[0]} ${by[1]} ${by[2]} ${by[3]}), other choice ${other / turns}, ${took / turns / 1000.0} us a turn, $turns turns\n")?
+            let other_rate = if turns > 0.0 { other / turns } else { 0.0 }
+            let took_us = if turns > 0.0 { took / turns / 1000.0 } else { 0.0 }
+            std.sys.Stdio.write_out("  ${args[5 + w]}: gives up $l ± $le a table, better than the first by $g ± $ge (streets ${by[0]} ${by[1]} ${by[2]} ${by[3]}), other choice $other_rate, $took_us us a turn, $turns turns\n")?
         }
     }
 }

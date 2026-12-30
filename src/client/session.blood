@@ -171,6 +171,13 @@ pub fn Session.connected(mut s: Session, now: u64) -> Vec<Out> {
 pub fn Session.recall(mut s: Session, view: str) {
     let v = try { std.json.Value.parse(view)? } catch { std.json.Bad { .. } => return }
     s.recall_counts(v)
+    // Turns answered before the restart stay answered even if the running-hand file is lost:
+    // the view is rewritten every loop iteration, the running hand at most every few seconds.
+    for item in list_of(v, "answered") {
+        let key = item.as_str() ?? ""
+        if key.contains("|") { s.before.push(key.clone()) }
+    }
+    while s.before.len() > TURNS { let _ = s.before.remove(0) ?? "" }
     let hole = svan.poker.parse_cards(str_of(v, "hole")) ?? []
     if hole.len() != 2 || hole[0] == hole[1] { return }
     s.past_hand = str_of(v, "hand")
@@ -194,6 +201,9 @@ struct Running {
     id: str,
     seq: i64,
     table: Table,
+    /// Turn keys (`hand|token`) already answered on earlier lines. A restarted program must not
+    /// answer one of these again when the venue sends the turn once more after the reconnect.
+    answered: Vec<str> = [],
 }
 
 /// The venue holds a seat for two minutes. What is older is of no use.
@@ -203,7 +213,10 @@ const HELD_MS: i64 = 110_000
 /// one may start while we are away, and then only its missed events must be asked for.
 pub fn Session.running(s: Session, now: i64) -> str {
     if s.seat.table.is_empty() { return "" }
-    std.json.encode(Running { at: now, id: s.seat.table.clone(), seq: s.seat.seq, table: s.table.clone() })
+    let answered: Vec<str> = []
+    for key in s.before { answered.push(key.clone()) }
+    for key in s.answered { answered.push(key.clone()) }
+    std.json.encode(Running { at: now, id: s.seat.table.clone(), seq: s.seat.seq, table: s.table.clone(), answered })
 }
 
 /// Goes on in the hand we were restarted in, as after a lost connection: the venue is asked only for what
@@ -219,6 +232,9 @@ pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
     s.seat.last_seen = if clock > age { clock - age } else { 0 }
     s.table = r.table.clone()
     if r.table.hand is .Some(h) { s.hole = h.hole.clone() }
+    // Turns answered before the restart stay answered, as after a lost connection (union with
+    // what `recall` took from the view, which may be newer or older than this file).
+    s.before.append_move(r.answered.clone())
 }
 
 pub fn Session.wake(mut s: Session, now: u64) -> Vec<Out> {
@@ -668,7 +684,8 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
         s.seat.told = std.num.max(s.seat.told, newest)
     }
     let turn = s.resumed_turn(snapshot, id)
-    // The snapshot has the turn that still waits. All others we answered before the line broke are over.
+    // The snapshot has the turn that still waits: if it offers a token, our earlier answer was
+    // lost with the line and is given again. All others we answered before the line broke are over.
     s.answered.append_move(std.mem.take(mut s.before))
     let answered = !turn.is_empty()
     ended.append_move(move turn)

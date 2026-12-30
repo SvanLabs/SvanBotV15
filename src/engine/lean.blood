@@ -35,6 +35,15 @@ pub fn Lean.evidence(l: Lean) -> f32 {
     sum
 }
 
+/// Scales accumulated evidence by `factor` (clamped to `[0, 1]`), e.g. `0.5` on a new season.
+pub fn Lean.decay(mut l: Lean, factor: f32) {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    for i in 0..LEANS {
+        l.base_sure[i] *= f
+        l.grow_sure[i] *= f
+    }
+}
+
 /// "lean" and whole thousandths, which is finer than anything we can know.
 pub fn Lean.save(l: Lean) -> str {
     let out: str = "lean"

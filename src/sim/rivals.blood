@@ -270,6 +270,7 @@ fn halves(field: Option<Style>, who: Pilot, seed: u64) -> (f32, f32) {
 
 /// bb/100 and its 95% interval, taking each sitting as one sample.
 fn rate(v: [f32]) -> str {
+    if v.is_empty() { return "0 ± 0 bb/100" }
     let n = v.len().to_f64()
     let mean: f64 = 0.0
     for x in v { mean += x.to_f64() / n }

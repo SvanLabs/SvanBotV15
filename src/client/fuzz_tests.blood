@@ -1,0 +1,145 @@
+/// Deterministic high-iteration adversarial fuzzing for `svan.client` wire JSON decoding
+/// (TKT-0146). Covers `str_of`, `int_of`, `chips_of`, `flag_of`, `seat_of`, `seat_number`,
+/// `list_of`, `cards_of`, `tidy`, and `Session.handle` with 10,000+ mutated/truncated/malformed/
+/// nested/huge/negative inputs per boundary. Helpers are prefixed `cfz_`.
+namespace svan.client
+
+const CFZ_ITERS: u64 = 10_000
+
+priv fn cfz_rand_ascii(mut r: svan.poker.Rng, max_len: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = r.below(max_len + 1)
+    for _ in 0..n { b.push_byte((1 + r.below(126)).to_u8()) }
+    b.to_str() ?? ""
+}
+
+priv fn cfz_key(mut r: svan.poker.Rng) -> str {
+    let keys = ["k", "seat", "stack", "pot", "cards", "name", "flag", "list", "", "a\nb"]
+    keys[r.below(keys.len())].clone()
+}
+
+priv fn cfz_val_token(mut r: svan.poker.Rng) -> str {
+    let fixed = [
+        "null", "true", "false", "0", "-1", "9", "10", "-999999999999999999",
+        "1000000000", "1000000001", "9223372036854775807", "-9223372036854775808",
+        "1.5", "-0.0", "1e308", "1e-308", "\"\"", "\"Ah\"", "\"ZZ\"", "\"é\"",
+        "\"a\\nb\\rc\\td\"", "[]", "{}", "[\"Ah\",\"Kd\"]", "[\"Ah\",\"Ah\"]",
+        "[\"Ah\",\"Kd\",\"Qs\",\"Jc\",\"Th\",\"2s\"]", "[1,2,3]", "[\"é\"]",
+        "[[[[[1]]]]]", "{\"k\":{\"k\":{\"k\":1}}}",
+    ]
+    match r.below(4) {
+        0 => fixed[r.below(fixed.len())].clone(),
+        1 => "${r.below(2000).to_i64() - 1000}",
+        2 => "\"${cfz_rand_ascii(mut r, 24).replace("\\", "").replace("\"", "")}\"",
+        _ => fixed[r.below(fixed.len())].clone(),
+    }
+}
+
+priv fn cfz_check_json_helpers(v: std.json.Value, key: str, missing_flag: bool) {
+    let _ = str_of(v, key)
+    let _ = int_of(v, key)
+    if chips_of(v, key) is .Some(c) { assert c >= 0 && c <= 1_000_000_000 }
+    let _ = flag_of(v, key, missing_flag)
+    if seat_of(v, key) is .Some(s) { assert s.to_i64() >= 0 && s.to_i64() < MAX_SEATS }
+    let _ = list_of(v, key)
+    let cards = cards_of(v, key)
+    assert cards.len() <= 5
+    for i in 0u64..cards.len() {
+        assert cards[i] <= 51
+        for j in (i + 1)..cards.len() { assert cards[i] != cards[j] }
+    }
+}
+
+test "fuzz client msg json helpers over 10000 mutated values" {
+    let r = svan.poker.Rng.new(0xC11E_7001)
+    for i in 0..CFZ_ITERS {
+        let key = cfz_key(mut r)
+        let val = cfz_val_token(mut r)
+        let doc = "{\"$key\":$val,\"other\":${cfz_val_token(mut r)}}"
+        if (try std.json.Value.parse(doc)) is .Ok(v) {
+            cfz_check_json_helpers(v, key, i % 2 == 0)
+            cfz_check_json_helpers(v, "missing", i % 3 == 0)
+        }
+        // Directly fuzz seat_number across extreme i64 bounds.
+        let n: i64 = match i % 5 {
+            0 => std.i64.MIN,
+            1 => std.i64.MAX,
+            2 => r.below(40).to_i64() - 15,
+            3 => r.next().to_i64(),
+            _ => i.to_i64() - 5000,
+        }
+        match seat_number(n) {
+            .Some(s) => assert n >= 0 && n < MAX_SEATS && s.to_i64() == n,
+            .None => assert n < 0 || n >= MAX_SEATS,
+        }
+    }
+}
+
+test "fuzz client msg nested oversized and truncated json inputs" {
+    let r = svan.poker.Rng.new(0xC11E_7002)
+    let deep_arr = "${"[".repeat(64)}1${"]".repeat(64)}"
+    let deep_obj = "${"{\"a\":".repeat(48)}1${"}".repeat(48)}"
+    let huge_str = "\"${"x".repeat(4096)}\""
+    let bases = [deep_arr, deep_obj, "{\"k\":$huge_str}", "{\"cards\":[\"Ah\",\"Kd\",\"Qs\",\"Jc\",\"Th\"]}"]
+    let parsed: u64 = 0
+    for i in 0..CFZ_ITERS {
+        let base = bases[i % bases.len()]
+        let cut = if i % 3 == 0 { base[0..r.below(base.len() + 1)].clone() } else { base.clone() }
+        if (try std.json.Value.parse(cut)) is .Ok(v) {
+            parsed += 1
+            cfz_check_json_helpers(v, "k", false)
+            cfz_check_json_helpers(v, "cards", true)
+            cfz_check_json_helpers(v, "a", false)
+        }
+    }
+    assert parsed > 0
+}
+
+test "fuzz client tidy strips line breaks and tabs over 10000 inputs" {
+    let r = svan.poker.Rng.new(0xC11E_7003)
+    let chunks = ["a", "\n", "\r", "\t", "é", "♠", "\\", "\"", "\r\n", "  ", "player"]
+    for _ in 0..CFZ_ITERS {
+        let s = ""
+        let n = r.below(24)
+        for _j in 0..n { s.push(chunks[r.below(chunks.len())]) }
+        let out = tidy(s)
+        assert !out.contains("\n") && !out.contains("\r") && !out.contains("\t")
+    }
+}
+
+test "fuzz client Session.handle over 10000 malformed and truncated frames" {
+    let r = svan.poker.Rng.new(0xC11E_7004)
+    let s = fz_dealt()
+    let templates = [
+        r#"{"type":"lobby_joined","position":1}"#,
+        r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"a","stack":2000}]}"#,
+        r#"{"type":"hand_start","hand_id":"h1","table_id":"t1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#,
+        r#"{"type":"hole_cards","hand_id":"h1","cards":["Ah","Kd"]}"#,
+        r#"{"type":"player_action","hand_id":"h1","seat":0,"name":"a","action":"raise","amount":60,"street":"preflop","stack":1940,"pot":90}"#,
+        r#"{"type":"hand_complete","hand_id":"h1","winners":[{"seat":0,"amount":90}]}"#,
+        r#"{"type":"error","code":"bad","message":"oops"}"#,
+        r#"{"type":"your_turn","hand_id":"","turn_token":"","valid_actions":[],"pot":-5,"community_cards":["ZZ"],"players":[]}"#,
+        r#"{"type":"unknown_msg","x":[1,2,3]}"#,
+        r#"{"type":123,"hand_id":null,"seat":-99}"#,
+    ]
+    let fed: u64 = 0
+    for i in 0..CFZ_ITERS {
+        let frame = match i % 4 {
+            0 => {
+                let t = templates[r.below(templates.len())]
+                t[0..r.below(t.len() + 1)].clone()
+            },
+            1 => cfz_rand_ascii(mut r, 96),
+            2 => "{\"type\":\"player_action\",\"hand_id\":\"h1\",\"seat\":${r.below(20).to_i64() - 5},\"amount\":${r.next().to_i64()},\"pot\":${r.below(1000).to_i64() - 500}}",
+            _ => templates[r.below(templates.len())].replace("1", "${r.below(100)}"),
+        }
+        let outs = s.handle(frame, 10_000 + i)
+        fed += 1
+        for o in outs {
+            if o is .Send(text) {
+                assert text.contains("\"hand_id\":\"h1\"") || !text.contains("your_turn")
+            }
+        }
+    }
+    assert fed == CFZ_ITERS
+}

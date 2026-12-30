@@ -143,8 +143,41 @@ fn holds(hole: str, want: str) -> bool {
 
 /// The day (UTC) of a moment in Unix milliseconds, as "2026-12-28".
 fn day_of(at: i64) -> str {
-    if at <= 0 || at > 253_402_300_799_000 { return "" }
+    // Upper bound keeps `at * 1_000_000` within signed i64 (found by TKT-0146 fuzz harness).
+    if at <= 0 || at > 9_223_372_036_854 { return "" }
     std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000 })[0..10].clone()
+}
+
+/// Inclusive UTC millisecond bounds `[start, end]` for a "YYYY-MM-DD" day string.
+priv fn day_range_ms(day: str) -> Option<(i64, i64)> {
+    if day.len() != 10 { return .None }
+    let ts = try std.time.parse_rfc3339("${day}T00:00:00Z")
+    let .Ok(start) = ts else { return .None }
+    let start_ms = start.ns / 1_000_000
+    .Some((start_ms, start_ms + 86_399_999))
+}
+
+/// Fast byte scan for `"t":<digits>` inside a raw JSONL line slice without allocating a `str`.
+priv fn line_time_bytes(line: [u8]) -> i64 {
+    if line.len < 6 { return 0 }
+    let i: u64 = 0
+    while i + 5 < line.len {
+        if line[i] == 34 && line[i + 1] == 116 && line[i + 2] == 34 && line[i + 3] == 58 && (i == 0 || line[i - 1] == 123 || line[i - 1] == 44) {
+            let j = i + 4
+            while j < line.len && line[j] == 32 { j += 1 }
+            let val: i64 = 0
+            let any = false
+            while j < line.len && line[j] >= 48 && line[j] <= 57 {
+                val = val * 10 + (line[j] - 48).to_i64()
+                if val > 9_223_372_036_854 { return 0 }
+                any = true
+                j += 1
+            }
+            if any { return val }
+        }
+        i += 1
+    }
+    0
 }
 
 fn Wanted.fits(w: Wanted, h: Hand) -> bool {
@@ -182,14 +215,21 @@ fn Reel.back(mut r: Reel, before: i64) {
     r.at = 0
 }
 
-/// Reads all complete (and final trailing) lines of a file in `CHUNK` reads without one huge string copy.
-priv fn read_log_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+/// Reads all complete (and final trailing) lines of a file in `CHUNK` reads, skipping lines whose
+/// `"t"` timestamp falls outside `[min_ms, max_ms]` before decoding UTF-8 `str` copies (when
+/// `min_ms > 0 || max_ms < std.i64.MAX`). Returns `(lines, skipped_lines)`.
+priv fn read_log_lines_indexed(path: str, min_ms: i64, max_ms: i64) -> (Vec<str>, u64) needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return out
+    let skipped: u64 = 0
+    let filtered = min_ms > 0 || max_ms < std.i64.MAX
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return (out, 0)
     defer std.sys.Fs.close_quiet(move fd)
     let off: u64 = 0
     let carry: Vec<u8> = []
+    // Cap total read so a huge or hostile log cannot exhaust memory.
+    let MAX_LOG_BYTES: u64 = 100 * 1024 * 1024
     loop {
+        if off >= MAX_LOG_BYTES { break }
         let buf = std.bytes.Bytes.new()
         let got = std.sys.Fs.read_at(fd, off, CHUNK, mut buf) ?? 0
         if got == 0 { break }
@@ -199,9 +239,20 @@ priv fn read_log_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
         for i in 0u64..b.len {
             if b[i] != 10 { continue }
             if carry.is_empty() {
-                if i > from { out.push(std.text.from_utf8_slice(b[from..i]) ?? "") }
+                if i > from {
+                    let raw = b[from..i]
+                    if filtered {
+                        let t = line_time_bytes(raw)
+                        if t > 0 && (t < min_ms || t > max_ms) { skipped += 1; from = i + 1; continue }
+                    }
+                    out.push(std.text.from_utf8_slice(raw) ?? "")
+                }
             } else {
                 for j in from..i { carry.push(b[j]) }
+                if filtered {
+                    let t = line_time_bytes(carry.view_of())
+                    if t > 0 && (t < min_ms || t > max_ms) { skipped += 1; carry.clear(); from = i + 1; continue }
+                }
                 out.push(std.text.from_utf8_slice(carry.view_of()) ?? "")
                 carry.clear()
             }
@@ -209,15 +260,37 @@ priv fn read_log_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
         }
         for j in from..b.len { carry.push(b[j]) }
     }
-    if !carry.is_empty() { out.push(std.text.from_utf8_slice(carry.view_of()) ?? "") }
-    out
+    if !carry.is_empty() {
+        let keep = true
+        if filtered {
+            let t = line_time_bytes(carry.view_of())
+            if t > 0 && (t < min_ms || t > max_ms) { skipped += 1; keep = false }
+        }
+        if keep { out.push(std.text.from_utf8_slice(carry.view_of()) ?? "") }
+    }
+    (out, skipped)
+}
+
+priv fn read_log_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    read_log_lines_indexed(path, 0, std.i64.MAX).0
 }
 
 pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.Fs } {
+    let min_ms: i64 = 0
+    let max_ms: i64 = std.i64.MAX
+    if !w.day.is_empty() {
+        if day_range_ms(w.day) is .Some((lo, hi)) {
+            min_ms = lo
+            max_ms = hi
+        } else {
+            return std.json.encode(Leaf { hands: [], more: false })
+        }
+    }
+    if w.before > 0 && w.before - 1 < max_ms { max_ms = w.before - 1 }
     let reels: Vec<Reel> = []
     for e in std.sys.Fs.list(data) ?? [] {
         if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
-        let lines = read_log_lines("$data/${e.name}")
+        let lines = read_log_lines_indexed("$data/${e.name}", min_ms, max_ms).0
         let r = Reel { log: e.name["hands-".len()..e.name.len() - ".jsonl".len()].clone(), left: lines.len(), lines }
         r.back(w.before)
         reels.push(r)
@@ -260,7 +333,9 @@ pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.F
 /// The log line of hand `id` as it is, and the lines of all decisions the bot took in it. `log` is
 /// the name in the file names, and must be one of a log that is there.
 pub fn hand_json(data: str, log: str, id: str) -> Option<str> needs { std.sys.Fs } {
-    if id.is_empty() { return .None }
+    if id.is_empty() || id.len() > 256 || log.is_empty() || log.len() > 128 || log.contains("/") || log.contains("\\") || log.contains("..") {
+        return .None
+    }
     let there = false
     for e in std.sys.Fs.list(data) ?? [] { if e.name == "hands-$log.jsonl" { there = true } }
     if !there { return .None }

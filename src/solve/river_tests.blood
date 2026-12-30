@@ -79,7 +79,8 @@ test "the sweep equals counting every pair of hands, at every end of the round" 
         if nd.kind == PLAY { continue }
         ends += 1
         for who in 0..2 {
-            let got = terminal(g, nd, who, g.side(1 - who).weight)
+            let got: Vec<f64> = Vec.filled<f64>(g.side(who).hands.len(), 0.0)
+            terminal_into(g, nd, who, g.side(1 - who).weight, mut got)
             let want = by_pairs(g, nd, who)
             for i in 0..got.len() { assert std.f64.abs(got[i] - want[i]) < 1.0e-9 }
         }
@@ -94,4 +95,80 @@ test "a full river with every hand on both sides solves to within 1% of the pot"
     let run = solve(g, 100)
     let gap = exploitability(g, mut run)
     assert gap < 0.2
+}
+
+test "SolveScratch: full river exploitability matches baseline bit-for-bit" {
+    let board = svan.poker.parse_cards("AsKd7c2h9s") ?? []
+    let all = hands_on(board)
+    let one: Vec<f64> = Vec.filled<f64>(all.len(), 1.0)
+    let sp = Spot { stack: 100.0, sizes: [0.33, 0.75, 1.5], raises: [1.0], max_raises: 2 }
+    let g = river(board, 20.0, sp, all.clone(), one.clone(), all.clone(), one.clone())
+    let run = solve(g, 100)
+    let gap_pct = exploitability(g, mut run) / 20.0 * 100.0
+    assert gap_pct == 0.6034802700238378
+}
+
+test "SolveScratch: steady-state heap allocations stay zero after warmup" {
+    let g = test_spot()
+    let scratch = new_scratch(64)
+    let run = new_run(g)
+    // Warm up per-depth scratch pools for both TRAIN and BEST modes.
+    for it in 1..=3 {
+        run.t = it.to_f64()
+        for who in 0..2 {
+            run.mode = TRAIN
+            run.who = who
+            from_top(g, mut run, mut scratch)
+        }
+    }
+    let _ = exploitability_with(g, mut run, mut scratch)
+
+    let before_train = std.perf.heap_allocs()
+    for it in 4..=23 {
+        run.t = it.to_f64()
+        for who in 0..2 {
+            run.mode = TRAIN
+            run.who = who
+            from_top(g, mut run, mut scratch)
+        }
+    }
+    let after_train = std.perf.heap_allocs()
+    assert after_train == before_train
+
+    let before_exp = std.perf.heap_allocs()
+    let gap = exploitability_with(g, mut run, mut scratch)
+    let after_exp = std.perf.heap_allocs()
+    assert gap.black_box() >= 0.0
+    assert after_exp == before_exp
+
+    // Fast-path reset below high-water mark calls clear() without reallocating.
+    let before_fast_reset = std.perf.heap_allocs()
+    scratch.reset(100_000)
+    let after_fast_reset = std.perf.heap_allocs()
+    assert after_fast_reset == before_fast_reset
+    assert scratch_peak(scratch) == 0
+}
+
+test "SolveScratch: high-water reclaim shrinks oversized buffers cleanly" {
+    let g = test_spot()
+    let scratch = new_scratch(8)
+    let run1 = solve_with(g, 2, mut scratch)
+    let peak_big = scratch_peak(scratch)
+    assert peak_big > 32
+    let gap1 = exploitability_with(g, mut run1, mut scratch)
+
+    // Reclaim replaces buffers whose tracked peak exceeds high_water=16 with cap=min(8, 16).
+    let bytes_before_reclaim = std.perf.heap_bytes()
+    scratch.reset(16)
+    let bytes_after_reclaim = std.perf.heap_bytes()
+    assert scratch_peak(scratch) == 0
+    assert bytes_after_reclaim > bytes_before_reclaim
+
+    // Re-running after reclaim re-grows only as needed and produces identical exploitability.
+    let allocs_before_rerun = std.perf.heap_allocs()
+    let run2 = solve_with(g, 2, mut scratch)
+    let allocs_after_rerun = std.perf.heap_allocs()
+    assert allocs_after_rerun > allocs_before_rerun
+    let gap2 = exploitability_with(g, mut run2, mut scratch)
+    assert gap2 == gap1
 }

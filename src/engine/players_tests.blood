@@ -91,9 +91,14 @@ test "a damaged book is told from a whole one, and never yields a wrong number" 
     assert !Book.sound("\n\n\n")
     assert !Book.sound(text.replace("svan book 1", "svan book 2"))
     assert !Book.sound(text[0..text.len() - 1])
-    for wrong in ["nan", "inf", "-1", "x"] {
+    for wrong in ["nan", "inf", "-1", "1e38", "x"] {
         assert Book.load(text.replace("alice\t7", "alice\t$wrong")).len() == 0
     }
+    // Impossible count where hit exceeds had is rejected.
+    let bad_line = "svan book 1\nbad\t10 5 1"
+    for _ in 1..HABITS { bad_line.push(" 0 0") }
+    bad_line.push("\n")
+    assert Book.load(bad_line).len() == 0
 }
 
 test "of two books that saw a person equally often, our own keeps its word" {
@@ -113,4 +118,55 @@ test "of two books that saw a person equally often, our own keeps its word" {
     b.know("dave", theirs)
     a.fill(b)
     assert a.lean("dave").base[0] == -0.75
+}
+
+test "a player who changes style mid-session is detected" {
+    let s = Stats.new()
+    s.turn_z = 1.5
+    s.turn_fade = 0.9
+    // first half: enters almost always
+    for _ in 0..20 { s.count(ENTER, 1.0) }
+    // detection not triggered while steady
+    assert !s.turned(ENTER)
+    // second half: stops entering
+    for _ in 0..15 { s.count(ENTER, 0.0) }
+    assert s.turned(ENTER)
+}
+
+test "a steady player is not flagged as changed" {
+    let s = Stats.new()
+    for _ in 0..40 { s.count(ENTER, 1.0) }
+    assert !s.turned(ENTER)
+}
+
+test "slower forgetting keeps more of the old count" {
+    assert FADE_SLOW > FADE
+    assert SLOWER_FORGETTING == false
+    assert CHANGE_POINT == false
+}
+
+test "Book.decay halves counts, hands, recent counters, and lean evidence" {
+    let b = Book.new()
+    let s = Stats.new()
+    s.hands = 20.0
+    s.hit[ENTER] = 8.0
+    s.had[ENTER] = 16.0
+    s.hit_new[ENTER] = 4.0
+    s.had_new[ENTER] = 6.0
+    b.put("alice", s)
+    let l = Lean.new()
+    l.base_sure[0] = 10.0
+    l.grow_sure[0] = 4.0
+    b.know("alice", l)
+    b.decay(0.5)
+    let got = b.get("alice")
+    assert got.hands == 10.0 && got.hit[ENTER] == 4.0 && got.had[ENTER] == 8.0
+    assert got.hit_new[ENTER] == 2.0 && got.had_new[ENTER] == 3.0
+    assert b.lean("alice").evidence() == 5.0
+    assert b.lean("alice").grow_sure[0] == 2.0
+    // Clamps negative/huge factors safely.
+    b.decay(2.0)
+    assert b.get("alice").hands == 10.0
+    b.decay(-1.0)
+    assert b.get("alice").hands == 0.0
 }

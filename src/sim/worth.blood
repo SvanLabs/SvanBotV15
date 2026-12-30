@@ -159,7 +159,7 @@ fn teach(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails
         for p in parts { for w in 0..svan.engine.POLICY_WEIGHTS { g[w] += p[w] } }
         let left = 1.0 - s.to_f32() / steps.to_f32()
         adam.move_on(mut net.w, mut g, 0.002 * left * left + 0.00003, 1.0 / 512.0)
-        if (s + 1) % (steps / 5) == 0 { check(net, all.view_of()[0..std.num.min(kept.len(), all.len())], kept)? }
+        if (s + 1) % std.num.max(steps / 5, 1) == 0 { check(net, all.view_of()[0..std.num.min(kept.len(), all.len())], kept)? }
     }
     std.sys.write_text(args[7], net.save())?
     std.sys.Stdio.write_out("done after ${(std.perf.now_ns() - began) / 1_000_000_000} s\n")?
@@ -181,7 +181,9 @@ fn check(net: svan.engine.Policy, seen: [svan.engine.Ended], kept: [svan.engine.
             square += w * e.got.to_f64() * e.got.to_f64()
             all += w
         }
-        out.push(" $name ${(1.0 - off / (square - sum * sum / all)).to_f32()}")
+        let denom = if all > 0.0 { square - sum * sum / all } else { 0.0 }
+        let explained = if denom > 0.0 { (1.0 - off / denom).to_f32() } else { 0.0 }
+        out.push(" $name $explained")
     }
     std.sys.Stdio.write_out("explained:$out\n")?
 }
@@ -211,6 +213,7 @@ fn error(k: svan.engine.Track, truth: svan.engine.Thought, t: svan.engine.Though
         sum += d * d
         n += 1.0
     }
+    if n == 0.0 { return 0.0 }
     std.f32.sqrt(sum / n)
 }
 
@@ -245,7 +248,8 @@ fn mark(b: svan.engine.Brain, worth: svan.engine.Policy, hands: [Hand], j: Job, 
     let t1 = std.perf.now_ns()
     let short = b.think_short(worth, k, j.hand, samples, seed + 501)
     let t2 = std.perf.now_ns()
-    let pot = k.g.t.pot.to_f32()
+    let pot = std.f32.max(k.g.t.pot.to_f32(), 1.0)
+    let bb = std.f32.max(k.g.t.big_blind.to_f32(), 1.0)
     let out = Mark { street: k.g.t.street, off: [0.0f32; 5], lost: [0.0f32; 5], blinds: [0.0f32; 5], ms: [0.0f32; 5], truth: truth.spread[1] / pot }
     let mended = b.think_mended(worth, k, j.hand, ROUND, samples, seed + 502)
     let t3 = std.perf.now_ns()
@@ -258,7 +262,7 @@ fn mark(b: svan.engine.Brain, worth: svan.engine.Policy, hands: [Hand], j: Job, 
         out.off[w] = error(k, truth, said[w])
         let loss = truth.chips[truth.best] - truth.chips[said[w].best]
         out.lost[w] = loss / pot
-        out.blinds[w] = loss / k.g.t.big_blind.to_f32()
+        out.blinds[w] = loss / bb
     }
     .Some(out)
 }

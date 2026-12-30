@@ -262,6 +262,7 @@ fn Atlas.right(a: Atlas, c: Combos) -> bool {
     for part in 0..5u64 {
         let street = if part < 2 { part } else { part - 2 }
         for k in 0..6u64 {
+            if a.keys[street].is_empty() { return false }
             let i = (a.keys[street].len() - 1) * k / 5
             let row = a.work_out(c, street, i, part < 2)
             let have: [u16] = if part < 2 { a.best[part].view_of() } else { a.now[street].view_of() }

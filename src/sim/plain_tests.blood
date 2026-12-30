@@ -44,3 +44,9 @@ test "a person who does a thing oftener than expected is expected to do it more"
     // In another kind of spot nothing is known of them yet.
     assert bent(p, seen, hoped, 1, 5.0)[2] == 0.5
 }
+
+test "Score.line handles empty score without NaN" {
+    let s = Score.new("empty")
+    let out = s.line()
+    assert out.contains("empty:") && !out.contains("NaN")
+}

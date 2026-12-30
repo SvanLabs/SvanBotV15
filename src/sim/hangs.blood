@@ -103,7 +103,7 @@ fn study(brains: Vec<svan.engine.Brain>, t: Turn, seed: u64) -> Vec<Shift> {
         if k.g.t.actor != k.g.t.n || t.record.board.len() < k.g.t.street + 3 { return out }
         k.street(b, t.record.board.view_of()[0..k.g.t.street + 3], 48)
     }
-    if k.g.t.actor >= k.g.t.n || r.at[mine.seat.to_u64()].to_u64() != k.g.t.actor { return out }
+    if k.g.t.actor >= k.g.t.n || mine.seat > 15 || r.at[mine.seat.to_u64()].to_u64() != k.g.t.actor { return out }
     let hand = b.combos.of(t.hole[0], t.hole[1])
     let e = svan.engine.Effort { boards: 24, samples: 1500, runs: 4 }
     let first = b.think(k, hand, e, seed)

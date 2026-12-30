@@ -17,7 +17,7 @@ function fake() {
   return node;
 }
 const nodes = new Map();
-const PAGES = ["home", "table", "players", "hands", "stats", "health", "lab", "command", "help", "about", "updates"];
+const PAGES = ["home", "table", "players", "hands", "stats", "health", "lab", "command", "help", "about", "setup", "updates"];
 const document = {
   hidden: true, title: "", addEventListener() {}, createElement: fake, querySelector: fake,
   getElementById: id => nodes.get(id) ?? nodes.set(id, fake()).get(id),
@@ -75,6 +75,7 @@ vm.runInContext(`
   const line = { deal: { btn: 1, seats: [[0, "a" + evil.text, 980, 20], [1, evil.text, 990, 10]] }, bb: 20, b: "Td2s6d", a: [[1, "c", 10], [0, "x", 0], [1, "r", 40], [0, "f", 0]], cuts: [2], sd: { 1: evil.text }, won: [1], t: 5, id: evil.text, v: evil.text, h: "AhKs" };
   once = { hand: line, bot: "a" + evil.text, net: 5, at: 0, thinks: [{ hole: "AhKs", think: state.bots[0].think }, { hole: "AhKs", think: state.bots[0].think }] };
   for (once.at = 0; once.at <= 5; once.at++) drawOnce();
+  fillSetup({ specs: { cores: 4, ram_mib: 8192 }, gentle: { profile: "gentle", workers: 2, buy_in: 5000, atlas: true, nice: 10, cpu_quota: 50, mem_max_mib: 2048 }, dedicated: { profile: "dedicated", workers: 3, buy_in: 5000, atlas: true, nice: 0, cpu_quota: 90, mem_max_mib: 6144 }, saved: null, bots: [evil.text], data_dir: evil.text, keys_path: evil.text, paths_file: evil.text, preserved_note: evil.text, endpoints: [evil.text], telemetry: evil.text, data_files: [{ name: evil.text, bytes: 42 }] });
 `, page);
 
 const bad = made.filter(html => /<img/i.test(html));

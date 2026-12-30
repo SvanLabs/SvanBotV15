@@ -41,7 +41,7 @@ blood lint >"$log/lint.log" 2>&1
 number lint_warnings "$(grep -c ': warning lint' "$log/lint.log")" most
 for p in "svan.main svan" "svan.web.main svan-web" "svan.update.main svan-update" "svan.sim.replaycheck.main v-replay" \
          "svan.sim.checks.main v-checks" "svan.sim.compare.main v-compare" "svan.sim.pace.main v-pace" "svan.solve.speed.main v-solve" \
-         "svan.sim.referee.main v-referee" "svan.sim.fulldisk.main v-full"; do
+         "svan.sim.referee.main v-referee" "svan.sim.fulldisk.main v-full" "svan.sim.equitycheck.main v-equitycheck"; do
     set -- $p; run "build-$2" blood build --release "$1" -o "target/$2" || exit 1
 done
 ok "all programs build"
@@ -64,6 +64,7 @@ run nets tools/build_nets.py check && ok "$(tail -1 "$log/nets.log")"
 
 # Cards, betting rules and side pots against a second opinion that shares no code with ours.
 run referee tools/referee.py target/v-referee 100000 && ok "the referee agrees: $(grep -c " 0 wrong" "$log/referee.log") of 2 parts"
+run equitycheck tools/equity_referee.py target/v-equitycheck && ok "the equity differential verifier agrees"
 # The players of the field tests stand on the same referee.
 run field tools/independent_field.py check && ok "the field tests' own players keep the rules"
 # Not random orders of what can happen to a bot and to the updater but all of them, in rows of four. Without the

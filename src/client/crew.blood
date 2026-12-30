@@ -60,7 +60,7 @@ const DIALS_MS: u64 = 62_000
 
 /// Whether one more of our bots may connect now. If so, it is counted.
 priv fn Crew.dial(mut c: Crew, now: u64) -> bool {
-    c.dials.retain { at => now - at < DIALS_MS }
+    c.dials.retain { at => now < at || now - at < DIALS_MS }
     if c.dials.len() >= MOST_DIALS { return false }
     c.dials.push(now)
     true
@@ -112,7 +112,7 @@ pub fn Door.next(d: Door, mut c: Crew, i: u64, stop: bool, paused: bool, now: u6
 
 /// A connection of bot number `i` that began at `started` has ended. Returns the seconds until the next.
 pub fn Door.closed(mut d: Door, mut c: Crew, i: u64, end: End, started: u64, now: u64) -> u64 {
-    if now - started > STABLE_MS {
+    if now > started && now - started > STABLE_MS {
         d.backoff = FIRST_BACKOFF_S
         d.refusals = 0
     }
@@ -168,6 +168,7 @@ priv fn pause(seconds: u64, stop: std.sync.Atomic<bool>) needs { std.sys.Clock }
 
 /// Our season chips and whether we have Pro, from the venue's REST API.
 priv fn season_entry(api: str, key: str) -> Option<SeasonEntry> needs { http.Client } {
+    if api.is_empty() { return .None }
     try {
         let req = http.ClientRequest.get("$api/season/me").with_bearer(key)?.with_timeout(http.ClientTimeout { total_ms: 15_000 })
         read_entry(std.json.Value.parse(http.Client.execute(req)?.text()?)?)

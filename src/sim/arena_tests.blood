@@ -1,6 +1,16 @@
 namespace svan.sim.arena
 
-test "sum_up of empty is nan-ish but of one value" {
+test "sum_up of empty returns zeros" {
+    let (m, e, c) = sum_up([])
+    assert m == 0.0 && e == 0.0 && c == 0.0
+}
+
+test "sum_up handles negative rounding variance without NaN" {
+    let (m, e, c) = sum_up([100000.3f32, 100000.3f32, 100000.3f32, 100000.3f32, 100000.3f32, 100000.3f32, 100000.3f32])
+    assert std.f32.is_finite(m) && std.f32.is_finite(e) && e >= 0.0 && std.f32.is_finite(c)
+}
+
+test "sum_up of one value" {
     let (m, e, c) = sum_up([5.0f32])
     assert m == 5.0
     assert e == 0.0

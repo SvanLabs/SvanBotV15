@@ -224,19 +224,22 @@ pub fn Table.next_street(mut t: Table) {
 /// Side pots are paid layer by layer; an odd chip goes to the first winner after the button.
 pub fn Table.payout(t: Table, value: [u32; 6]) -> [i32; 6] {
     let out: [i32; 6] = [0i32; 6]
+    let n = std.num.min(t.n, 6)
+    if n == 0 { return out }
     if t.live_count() == 1 {
-        for i in 0..t.n { if t.live(i) { out[i] = t.pot } }
+        for i in 0..n { if t.live(i) { out[i] = t.pot } }
         return out
     }
     let left = t.total_in
+    let total_in = t.total_in
     let base: i32 = 0
     loop {
         // The next layer reaches up to the smallest live stake above the last one.
         let cap: i32 = std.i32.MAX
         let best: u32 = 0
-        for i in 0..t.n {
-            if t.live(i) && t.total_in[i] > base {
-                if t.total_in[i] < cap { cap = t.total_in[i] }
+        for i in 0..n {
+            if t.live(i) && total_in[i] > base {
+                if total_in[i] < cap { cap = total_in[i] }
                 if value[i] > best { best = value[i] }
             }
         }
@@ -244,21 +247,22 @@ pub fn Table.payout(t: Table, value: [u32; 6]) -> [i32; 6] {
         let pot: i32 = 0
         let winners: i32 = 0
         let last = true
-        for i in 0..t.n {
-            if t.live(i) && t.total_in[i] > cap { last = false }
-            if t.live(i) && t.total_in[i] > base && value[i] == best { winners += 1 }
+        for i in 0..n {
+            if t.live(i) && total_in[i] > cap { last = false }
+            if t.live(i) && total_in[i] > base && value[i] == best { winners += 1 }
         }
-        for i in 0..t.n {
+        for i in 0..n {
             // Folded chips above the last live stake belong to the last layer.
             let take = if last { left[i] } else { std.num.min(left[i], cap - base) }
             left[i] -= take
             pot += take
         }
+        if winners <= 0 { break }
         let share = pot / winners
         let odd = pot - share * winners
-        for k in 1..=t.n {
-            let i = (t.button + k) % t.n
-            if t.live(i) && t.total_in[i] > base && value[i] == best {
+        for k in 1..=n {
+            let i = (t.button + k) % n
+            if t.live(i) && total_in[i] > base && value[i] == best {
                 out[i] += share
                 if odd > 0 {
                     out[i] += 1

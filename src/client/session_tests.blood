@@ -279,7 +279,8 @@ test "heads-up the button is the big blind, as at the real venue" {
     assert spot.players[0].post == 20
     assert spot.players[1].post == 10
     let e = svan.engine.Engine.new()
-    let (_, thought) = s.consult(mut e, spot)
+    let choice = e.decide(spot)
+    let (_, thought) = s.explain(e, choice)
     assert thought
 }
 
@@ -302,7 +303,8 @@ priv fn crowded(joined: str, players: str) -> Option<svan.api.Spot> {
     let outs = feed(mut s, "{\"type\":\"your_turn\",\"hand_id\":\"h1\",\"turn_token\":\"k1\",\"valid_actions\":[{\"action\":\"fold\"},{\"action\":\"call\",\"amount\":60},{\"action\":\"raise\",\"min\":100,\"max\":2000}],\"pot\":90,\"players\":[$players]}")
     let .Some(spot) = spot_of(outs) else { return .None }
     let e = svan.engine.Engine.new()
-    let (_, thought) = s.consult(mut e, spot)
+    let choice = e.decide(spot)
+    let (_, thought) = s.explain(e, choice)
     if thought { .Some(spot) } else { .None }
 }
 
@@ -375,7 +377,8 @@ test "a turn card without the flop does not stop the program" {
     let _ = feed(mut s, r#"{"type":"community_cards","hand_id":"h1","cards":["9c"],"street":"turn"}"#)
     let .Some(spot) = spot_of(feed(mut s, TURN)) else { assert false; return }
     let e = svan.engine.Engine.new()
-    let _ = s.consult(mut e, spot)
+    let choice = e.decide(spot)
+    let _ = s.explain(e, choice)
     assert spot.board.is_empty()
 }
 
@@ -768,6 +771,52 @@ test "a restarted bot goes on in the running hand as after a lost connection" {
     assert Session.new(5000, "t").running(5) == ""
 }
 
+test "a restarted bot does not answer a turn it already answered, sent again on the new line" {
+    let s = dealt()
+    let _ = s.seat.seen("t1", 7, 2_000)
+    let _ = feed(mut s, TURN)
+    let kept = s.running(1_000_000)
+    let again = Session.new(5000, "u")
+    let clock: u64 = 500_000_000
+    again.resume(kept, 1_030_000, clock)
+    let _ = again.connected(clock + 5_000)
+    // The venue took the answer before the restart: the snapshot offers no turn, and the turn
+    // itself sent again on the new line (late) gets no second answer.
+    let taken = BACK.replace(r#","turn_token":"k1","valid_actions":[{"action":"fold"},{"action":"call","amount":50}]"#, "")
+    assert spot_of(again.handle(taken, clock + 5_100)).is_none()
+    assert again.handle(TURN, clock + 5_200).is_empty()
+    // But a turn never answered is still thought about: a kept picture from before it was fed.
+    let s2 = dealt()
+    let _ = s2.seat.seen("t1", 7, 2_000)
+    let fresh = Session.new(5000, "u")
+    fresh.resume(s2.running(1_000_000), 1_030_000, clock)
+    let _ = fresh.connected(clock + 5_000)
+    assert spot_of(fresh.handle(BACK, clock + 5_100)).is_some()
+}
+
+test "answered turns also survive in the last view, if the running hand file is lost" {
+    let s = dealt()
+    let _ = feed(mut s, TURN)
+    let picture = s.view("me", 5, false)
+    let again = Session.new(5000, "u")
+    again.recall(picture)
+    let _ = again.connected(5_000)
+    let taken = BACK.replace(r#","turn_token":"k1","valid_actions":[{"action":"fold"},{"action":"call","amount":50}]"#, "")
+    assert spot_of(again.handle(taken, 5_100)).is_none()
+    assert again.handle(TURN, 5_200).is_empty()
+}
+
+test "a running hand file from before answered turns were kept still resumes" {
+    let s = dealt()
+    let _ = s.seat.seen("t1", 7, 2_000)
+    let kept = s.running(1_000_000)
+    let parts = kept.split(",\"answered\":")
+    assert parts.len() == 2
+    let again = Session.new(5000, "u")
+    again.resume("${parts[0]}}", 1_030_000, 500_000_000)
+    assert again.seat.table == "t1" && again.table.hand.is_some() && again.before.is_empty()
+}
+
 test "a hand that ended while we restarted is recorded and counted" {
     // Our call, carol's fold, the board and the end all came while we were away, and the next hand began.
     let call = r#"{"type":"player_action","hand_id":"h1","table_seq":8,"seat":2,"name":"me","action":"call","amount":50,"stack_before":1990,"stack_after":1940,"pot":140},"#
@@ -1008,4 +1057,32 @@ test "Table.spot sets call amount for lone all_in without call option" {
     let o = Offer { all_in: 60 }
     let .Some(sp) = s.table.spot(o) else { assert false; return }
     assert sp.call == 50
+}
+
+test "Session.decision_line is secret-free, bounded, and consistent across streets" {
+    let s = dealt()
+    let .Some(base) = s.table.spot(Offer { all_in: 60 }) else { assert false; return }
+    let boards = ["", "2c3d4h", "2c3d4h5s", "2c3d4h5s9c"]
+    let prev_pot: i64 = -1
+    let prev_street: i64 = -1
+    for st in 0u64..4 {
+        let sp = base.clone()
+        sp.board = svan.poker.parse_cards(boards[st]) ?? []
+        sp.acts.push(svan.api.Act { seat: 0, street: st.to_u8(), kind: .Call, added: (st + 1).to_i64() * 20, forced: false })
+        base.acts = sp.acts.clone()
+        let raw = s.decision_line(sp, 1_700_000_000_000 + st.to_i64(), 42, "v15-test")
+        assert raw.len() < 4096 && !raw.contains("key") && !raw.contains("Bearer") && !raw.contains("token")
+        let v = std.json.Value.parse(raw)?
+        let street = int_of(v, "street") ?? -1
+        let pot = int_of(v, "pot") ?? -1
+        assert street == st.to_i64() && street > prev_street
+        assert pot > prev_pot
+        assert int_of(v, "hero") == .Some(base.hero.to_i64())
+        assert int_of(v, "button") == .Some(base.button.to_i64())
+        assert int_of(v, "bb") == .Some(base.big_blind)
+        assert int_of(v, "players") == .Some(base.players.len().to_i64())
+        assert int_of(v, "ms") == .Some(42)
+        prev_pot = pot
+        prev_street = street
+    }
 }

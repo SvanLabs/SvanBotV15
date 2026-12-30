@@ -24,11 +24,18 @@ pub fn doors(data: str) -> Vec<Door> needs { std.sys.Fs } {
     out
 }
 
-/// The first 120 letters. A browser's name is plain ASCII; anything else is left out whole.
+/// The first 120 bytes, stripped of ASCII control chars and stepped back to a UTF-8 codepoint
+/// boundary so multi-byte text is not lost.
 fn short(text: str) -> str {
-    if text.len() <= 120 { return text.clone() }
-    let bytes = std.bytes.of_str(text)
-    std.text.from_utf8_slice(bytes.view_of()[0..120]) ?? ""
+    let clean: Vec<u8> = []
+    for b in std.bytes.of_str(text).view_of() {
+        if b >= 32 && b != 127 { clean.push(b) }
+    }
+    let view = clean.view_of()
+    if view.len <= 120 { return std.text.from_utf8_slice(view) ?? "" }
+    let end: u64 = 120
+    while end > 0 && (view[end] & 192) == 128 { end -= 1 }
+    std.text.from_utf8_slice(view[0..end]) ?? ""
 }
 
 pub fn note_door(data: str, what: str, by: str, now: i64) needs { std.sys.Fs } {

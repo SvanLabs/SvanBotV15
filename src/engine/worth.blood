@@ -215,7 +215,7 @@ pub fn Brain.endings(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -
         let (ours, theirs) = scene.facing(b, g, hands, o)
         out.push(Ended {
             x: ending(scene, g, k.looks, o), mine: ours, theirs,
-            got: (chips - (g.t.stack[hero] - k.g.t.stack[hero]).to_f32()) / pot, deep: g.t.stack[hero].to_f32() / pot,
+            got: (chips - (g.t.stack[hero] - k.g.t.stack[hero]).to_f32()) / std.f32.max(pot, 1.0), deep: g.t.stack[hero].to_f32() / std.f32.max(pot, 1.0),
         })
     }
     out
@@ -282,7 +282,7 @@ pub fn Brain.think_short(b: Brain, worth: Policy, k: Track, hand: u64, samples: 
     let count = t.samples.to_f64()
     for m in 1..t.count {
         t.chips[m] = (sum[m] / count).to_f32()
-        t.spread[m] = std.f64.sqrt((square[m] / count - (sum[m] / count) * (sum[m] / count)) / count).to_f32()
+        t.spread[m] = std.f64.sqrt(std.f64.max(square[m] / count - (sum[m] / count) * (sum[m] / count), 0.0) / count).to_f32()
     }
     t.best = if t.facing { 0 } else { 1 }
     for m in 1..t.count { if t.chips[m] > t.chips[t.best] { t.best = m } }
@@ -328,7 +328,7 @@ pub fn Brain.think_mended(b: Brain, worth: Policy, k: Track, hand: u64, effort: 
     if count == 0.0 { return t }
     for m in 1..t.count {
         t.chips[m] += (sum[m] / count).to_f32()
-        let v = (square[m] / count - (sum[m] / count) * (sum[m] / count)) / count
+        let v = std.f64.max(square[m] / count - (sum[m] / count) * (sum[m] / count), 0.0) / count
         t.spread[m] = std.f32.sqrt(t.spread[m] * t.spread[m] + v.to_f32())
     }
     t.best = if t.facing { 0 } else { 1 }

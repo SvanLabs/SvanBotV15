@@ -7,3 +7,13 @@ test "a mix is a share from 0 to 1" {
     assert share("mix=x").is_none()
     assert share("keep").is_none()
 }
+
+test "lesson takeover gate requires z >= 2.5 and non-weak field" {
+    assert should_take_over(25.0, 10.0, false)
+    assert should_take_over(30.0, 10.0, false)
+    assert !should_take_over(24.9, 10.0, false)
+    assert !should_take_over(50.0, 10.0, true)
+    assert !should_take_over(50.0, 0.0, false)
+    assert !should_take_over(50.0, -1.0, false)
+    assert !should_take_over(0.0 / 0.0, 10.0, false)
+}

@@ -743,9 +743,11 @@ el("tabs").addEventListener("click", event => {
   if (tab) watch(tab.dataset.bot);
 });
 addEventListener("keydown", event => {
-  if (event.target.closest?.("input, select, textarea") || document.querySelector("dialog[open]")) return;
+  if (event.target.closest?.("input, select, textarea") || document.querySelector("dialog[open]") || event.ctrlKey || event.metaKey || event.altKey) return;
   const b = state?.bots[Number(event.key) - 1];
-  if (b && location.hash === "#table" && !event.ctrlKey && !event.metaKey && !event.altKey) watch(b.bot);
+  if (b && location.hash === "#table") watch(b.bot);
+  else if (event.key === "t" && state) cycleTheme();
+  else if (event.key === "?" && state) location.hash = "#help";
 });
 
 /* ---- players ---- */
@@ -1095,6 +1097,7 @@ el("replay").addEventListener("click", event => {
   const running = ticking;
   pause();
   if (what === "close") { once = null; drawOnce(); }
+  else if (what === "copy") { navigator.clipboard?.writeText(location.href).then(() => tell("Link copied", 2500), () => tell("Could not copy link.", 2500)); }
   else if (what === "play" && !running) { if (once.at > once.hand.a.length) once.at = 0; ticking = setInterval(() => go(once.at + 1), 1100); drawOnce(); }
   else go({ first: 0, back: once.at - 1, next: once.at + 1, last: Infinity }[what] ?? once.at);
 });
@@ -1296,7 +1299,7 @@ function drawHealth() {
   ], fit.habits, { key: h => h[0] });
 }
 const SORTS = { data: ["safe", "lost", "broken", "copy-late", "copy-missing"], machine: ["slow", "slower", "leak", "memory", "disk", "update"] };
-const DID = { "in": "Signed in", "wrong key": "Tried a wrong key", "out everywhere": "Signed out everywhere", pause: "Paused the bots", play: "Let the bots play", update: "Pressed an update button" };
+const DID = { "in": "Signed in", "wrong key": "Tried a wrong key", "out everywhere": "Signed out everywhere", pause: "Paused the bots", play: "Let the bots play", update: "Pressed an update button", setup: "Changed setup" };
 function drawIncidents() {
   const want = el("inckind").value, open_ = entries.incidents.filter(x => !x.until);
   const rows = entries.incidents.filter(x => !want || (want === "now" ? !x.until : want === "bot" ? x.kind.startsWith("bot ") : SORTS[want]?.includes(x.kind))).slice(0, 40);
@@ -1497,8 +1500,8 @@ function drawUpdates() {
   if (page === "updates" && state.owner && Date.now() - counted > 2 * MINUTE) askStats();
   const v = state.version, phase = step(v), busy = phase !== "idle", off = busy ? "disabled" : "";
   el("mark").hidden = !busy && !v.ready;
-  el("notice").hidden = !busy && !v.ready;
-  draw(el("notice"), busy ? `<div class="offer"><div><h3>${HEAD[phase]}</h3>${v.since ? `<p class="dim">for ${timer(v.since)}</p>` : ""}</div><a class="button" href="#updates">Follow the update</a></div>` : v.ready ? offer(v) : "");
+  el("notice").hidden = !busy && !v.ready && !(state.owner && state.bots.length === 0);
+  draw(el("notice"), busy ? `<div class="offer"><div><h3>${HEAD[phase]}</h3>${v.since ? `<p class="dim">for ${timer(v.since)}</p>` : ""}</div><a class="button" href="#updates">Follow the update</a></div>` : v.ready ? offer(v) : state.owner && state.bots.length === 0 ? `<div class="offer"><div><h3>First-run setup</h3><p>No bots are running yet. Auto-tune settings and add a bot key.</p></div><a class="button go" href="#setup">Open setup</a></div>` : "");
   draw(el("version"), v.live ? `, version ${esc(idOf(v.live))}` : "");
   for (const id of ["totals", "more"]) el(id).hidden = !v.live;
   if (!v.live) { draw(el("now"), `<h2>No updater here</h2><p class="dim">It has not reported yet, or is not set up on this machine.</p>`); return; }
@@ -1514,9 +1517,18 @@ function drawUpdates() {
   draw(el("auto"), `<div><h2 id="autoname">Update by itself</h2><p class="dim">${v.auto ? "New versions go in without asking. One that failed is not tried again." : "New versions wait for the owner."}</p></div>${state.owner ? `<button role="switch" aria-checked="${v.auto}" aria-labelledby="autoname" data-act="${v.auto ? "manual" : "auto"}" ${off}></button>` : `<b>${v.auto ? "On" : "Off"}</b>`}`);
   draw(el("kept"), v.kept.map(line => `<li><span>${versionText(line)}</span>${state.owner ? `<button data-act="back" data-id="${esc(idOf(line))}" aria-label="Go back to ${esc(idOf(line))}" ${off}>Go back</button>` : "<i></i>"}</li>`).join("") || "<li><span>None yet. From the next update on, the version before is kept.</span></li>");
 }
-function tell(text) {
+let tellTimer = 0;
+function tell(text, ms = 0) {
+  clearTimeout(tellTimer);
   el("note").textContent = text;
   el("note").hidden = !text;
+  if (text && ms > 0) tellTimer = setTimeout(() => { el("note").hidden = true; }, ms);
+}
+function cycleTheme() {
+  const list = LOOKS.theme;
+  const next = list[(list.indexOf(look_.now.theme) + 1) % list.length];
+  look_.set("theme", next);
+  tell(`Theme: ${WAYS.theme[1][next]}`, 2500);
 }
 let sending = false;
 document.addEventListener("click", async event => {
@@ -1570,10 +1582,88 @@ document.addEventListener("fullscreenchange", () => { el("wholescreen").textCont
 
 /* ---- pages and news ---- */
 const PAGES = Array.from(document.querySelectorAll("article"), a => a.id);
+let setupData = null, setupProfile = "gentle";
+function showSetupProfile(profile) {
+  setupProfile = profile === "dedicated" ? "dedicated" : "gentle";
+  for (const btn of document.querySelectorAll("#setup-profiles button")) btn.ariaPressed = String(btn.dataset.profile === setupProfile);
+  if (!setupData) return;
+  const t = setupProfile === "dedicated" ? setupData.dedicated : setupData.gentle;
+  el("setup-workers").value = t.workers;
+  el("setup-buyin").value = t.buy_in;
+  el("setup-atlas").checked = Boolean(t.atlas);
+  el("setup-explain").textContent = setupProfile === "dedicated"
+    ? `Dedicated: ${t.workers} workers, nice ${t.nice}, up to ${t.cpu_quota}% CPU, ${t.mem_max_mib} MiB cap.`
+    : `Gentle desktop: ${t.workers} workers, nice ${t.nice} + idle I/O, up to ${t.cpu_quota}% CPU, ${t.mem_max_mib} MiB cap.`;
+}
+function fillSetup(d) {
+  setupData = d;
+  const ram = d.specs.ram_mib ? `${(d.specs.ram_mib / 1024).toFixed(1)} GiB RAM` : "RAM unknown";
+  const cpus = d.specs.cores ? `${d.specs.cores} CPU cores` : "CPU cores unknown";
+  el("setup-specs").textContent = `Detected: ${cpus}, ${ram}. Data folder (preserved on uninstall): ${d.data_dir}`;
+  el("setup-panel").hidden = false;
+  el("setup-bots").textContent = d.bots.length ? d.bots.join(", ") : "none";
+  el("setup-preserved").textContent = d.preserved_note;
+  el("setup-paths").textContent = d.paths_file ? `Full file path list: ${d.paths_file}` : "";
+  const net = d.endpoints?.length ? d.endpoints.join(", ") : "configured OpenPoker endpoints";
+  el("setup-net").textContent = `Endpoints: ${net}. Telemetry: ${d.telemetry || "none"}.`;
+  draw(el("setup-files"), (d.data_files || []).map(f => `<li><span>${esc(f.name)}</span><small class="n">${num(f.bytes)} B</small></li>`).join("") || "<li><span class=\"dim\">No data files yet.</span></li>");
+  const active = d.saved || d.gentle;
+  showSetupProfile(active.profile);
+  el("setup-workers").value = active.workers;
+  el("setup-buyin").value = active.buy_in;
+  el("setup-atlas").checked = Boolean(active.atlas);
+}
+async function drawSetup() {
+  if (!state?.owner) {
+    el("setup-specs").textContent = "Sign in as owner to view detected specs and tune settings.";
+    el("setup-panel").hidden = true;
+    return;
+  }
+  try {
+    const r = await fetch("/api/setup");
+    if (!r.ok) { el("setup-specs").textContent = await r.text(); return; }
+    fillSetup(await r.json());
+  } catch { el("setup-specs").textContent = "Could not load setup info."; }
+}
+el("setup-profiles").addEventListener("click", event => {
+  const btn = event.target.closest("button[data-profile]");
+  if (btn) showSetupProfile(btn.dataset.profile);
+});
+el("setup-copy-uninstall").addEventListener("click", () => {
+  navigator.clipboard?.writeText("svan-uninstall").then(() => tell("Copied: svan-uninstall", 2500), () => tell("Could not copy command.", 2500));
+});
+el("setup-copy-paths").addEventListener("click", () => {
+  const path = setupData?.paths_file || "data/svanbot-paths.txt";
+  navigator.clipboard?.writeText(path).then(() => tell(`Copied: ${path}`, 2500), () => tell("Could not copy path.", 2500));
+});
+el("setup-look").addEventListener("click", () => { drawLooks(); drawRate(); el("looks").showModal(); });
+el("setup-home").addEventListener("click", () => { drawChoices(); el("chooser").showModal(); });
+el("setup-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const status = el("setup-status");
+  status.textContent = "Saving...";
+  const body = new URLSearchParams({
+    profile: setupProfile,
+    workers: el("setup-workers").value,
+    buy_in: el("setup-buyin").value,
+    atlas: el("setup-atlas").checked ? "1" : "0",
+    bot_name: el("setup-botname").value,
+    bot_key: el("setup-botkey").value,
+  });
+  try {
+    const r = await fetch("/setup", { method: "POST", body });
+    if (!r.ok) { status.textContent = await r.text(); return; }
+    el("setup-botname").value = "";
+    el("setup-botkey").value = "";
+    fillSetup(await r.json());
+    status.textContent = "Saved to setup.env. Restart svan to apply.";
+  } catch { status.textContent = "Could not reach the server."; }
+});
+
 const DRAW = {
   command: drawCommand,
   home() { const b = leader(); if (el("scene").parentNode !== el("hero")) el("hero").prepend(el("scene")); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawDays(); drawFoes(); },
-  table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, lab: drawLab, help() {}, about() {}, updates: drawUpdates,
+  table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, lab: drawLab, setup: drawSetup, help() {}, about() {}, updates: drawUpdates,
 };
 let page = "home", asked = 0, linked = null;
 function drawAll() {
@@ -1589,16 +1679,18 @@ function drawAll() {
 // However many changes arrive, one picture per frame is enough.
 const redraw = () => { asked ||= requestAnimationFrame(drawAll); };
 function openPage() {
-  // "#hands/Svanar/one-id" opens that hand.
+  // "#hands/Svanar/one-id" opens that hand; "#settings" opens the Settings/Setup page.
   const [name, log, id] = location.hash.slice(1).split("/").map(x => { try { return decodeURIComponent(x); } catch { return ""; } });
-  page = PAGES.includes(name) ? name : "home";
+  const mapped = name === "settings" ? "setup" : name;
+  page = PAGES.includes(mapped) ? mapped : "home";
   if (page === "hands" && log && id) { if (state) replay(log, id); else linked = [log, id]; }
-  document.title = page === "home" ? "Svan" : `${upper(page)} | Svan`;
+  document.title = page === "home" ? "Svan" : page === "setup" ? "Settings | Svan" : `${upper(page)} | Svan`;
   const turn = () => {
     for (const id of PAGES) el(id).hidden = id !== page;
     for (const link of document.querySelectorAll("nav a")) {
       if (link.hash === `#${page}`) link.ariaCurrent = "page"; else link.ariaCurrent = null;
     }
+    el("settings").ariaCurrent = page === "setup" ? "page" : null;
     drawAll();
     scrollTo(0, 0);
   };
@@ -1623,7 +1715,7 @@ new ResizeObserver(redraw).observe(el("main"));
 /* ---- look and motion ---- */
 const moving = () => !still.matches && look_.now.motion !== "off";
 const WAYS = {
-  theme: ["Colours", { night: "Night", day: "Day", contrast: "High contrast" }], scene: ["Scene on Home", { auto: "By this computer", max: "Best", balanced: "Lighter", light: "Still picture" }],
+  theme: ["Colours", { night: "Night", olive: "Olive", day: "Day", contrast: "High contrast" }], scene: ["Scene on Home", { auto: "By this computer", max: "Best", balanced: "Lighter", light: "Still picture" }],
   motion: ["Motion", { auto: "As the system asks", off: "Off" }], table: ["Poker table", { space: "In space", flat: "Flat" }],
   sound: ["Sounds for big hands and a bot that stops", { off: "Off", on: "On" }],
 };

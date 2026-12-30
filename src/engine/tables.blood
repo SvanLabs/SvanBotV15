@@ -31,7 +31,8 @@ pub fn Engine.table_worth(e: Engine, others: [svan.api.Player], ours: i64) -> f3
     if others.len == 0 { return 0.0 }
     let sum: f32 = 0.0
     for p in others {
-        let stack = std.num.max(std.num.min(p.stack, ours), 20).to_f32()
+        // The log + linear fit peaks near 16,254 chips; clamp so deeper stacks never extrapolate downward.
+        let stack = std.num.clamp(std.num.min(p.stack, ours), 20, 16_000).to_f32()
         sum += DEEP * std.f32.log2(stack / 2000.0) + LONG * stack / 5000.0
         if stack < 600.0 { sum += TINY }
         let s = e.book.get(p.name)

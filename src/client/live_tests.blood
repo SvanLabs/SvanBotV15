@@ -113,7 +113,7 @@ priv fn venue(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.
 test "plays a hand over sockets, looks up the balance and survives the hang-up" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
         let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
-        provide { http.Client.Reactor(rest) } {
+        provide { tls.Disabled, http.Client.Reactor(rest) } {
             let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
             let base = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -156,6 +156,66 @@ test "plays a hand over sockets, looks up the balance and survives the hang-up" 
             assert wire.contains(r#"{"type":"hand_start","hand_id":"h1""#) && !wire.contains("test-key")
             assert std.os.target() is .Windows || std.sys.Fs.stat("${cfg.data_dir}/wire-me.log")?.mode & 511 == 384
             assert std.os.target() is .Windows || std.sys.Fs.stat("${cfg.data_dir}/live/me.json")?.mode & 511 == 384
+        }
+    }
+}
+
+/// A venue that connects, answers the balance lookups, and then says nothing until the bot leaves.
+priv fn silent_venue(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let p = accept(listener)?
+    defer Peer.close(move p)
+    let _ = upgrade(mut p)?
+    p.say(r#"{"type":"connected","agent_id":"a1","name":"me"}"#)?
+    // The bot's first two frames, then its one balance lookup before it settles into the loop.
+    let _ = p.read()?
+    let _ = p.read()?
+    let _ = balance_request(listener)?
+    while p.read()? != "" {}
+    ""
+}
+
+test "a bot asked to stop while connected at a silent table stops cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+        provide { tls.Disabled, http.Client.Reactor(rest) } {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let base = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            let dir = std.r#test.TempDir.with_prefix("svan")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            std.sys.Fs.make_dir_all("${dir.path()}/live")?
+            let cfg = Settings { url: "ws://$base/ws", api: "http://$base/api", data_dir: dir.path().clone(), local: true }
+            scope {
+                let server: std.tasks.Task<str, std.tasks.NoError> = fork {
+                    silent_venue(listener) ?? "silent venue error"
+                }
+                let stop = std.sync.Atomic.new(false)
+                let crew = std.sync.Mutex.new<Crew>(Crew { size: 1 })
+                let began = std.sys.Clock.now()
+                let bot: std.tasks.Task<str, std.tasks.NoError> = fork {
+                    let player = Player {
+                        bot: Bot { name: "me", key: "test-key" },
+                        cfg: cfg.clone(),
+                        session: Session.new(5000, "t"),
+                        engine: svan.engine.Engine.new(),
+                    }
+                    player.remember()
+                    player.connection(stop, crew)
+                }
+                // Wait until the bot is publishing from its serve loop: connected and settled.
+                let settled: u64 = 0
+                while settled < 30 {
+                    if std.sys.Fs.exists("${dir.path()}/live/me.json") ?? false { break }
+                    settled += 1
+                    pause(1, stop)
+                }
+                stop.store(true, std.sync.Ordering.Relaxed)
+                let why = std.tasks.Task.join_ok(move bot)
+                let _ = std.sync.Mutex.into_inner(move crew)
+                let took_ms = (std.sys.Clock.now() - began) / 1_000_000
+                assert why == "stopping" && took_ms < 20_000
+                assert std.tasks.Task.join_ok(move server) == ""
+            }
         }
     }
 }
@@ -225,6 +285,72 @@ test "of a damaged memory the whole lines are kept, and the one cut short is not
     }
 }
 
+/// A session in the middle of hand h1: we hold AhKd, alice has raised to 60, our turn is next.
+priv fn rb_session() -> Session {
+    let s = Session.new(5000, "t")
+    let _ = s.connected(0)
+    let _ = s.handle(r#"{"type":"lobby_joined","position":1}"#, 1_000)
+    let _ = s.handle(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":2,"name":"me","stack":2000},{"seat":4,"name":"carol","stack":3000}]}"#, 1_000)
+    let _ = s.handle(r#"{"type":"hand_start","hand_id":"h1","table_id":"t1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#, 1_000)
+    let _ = s.handle(r#"{"type":"hole_cards","hand_id":"h1","cards":["Ah","Kd"]}"#, 1_000)
+    let _ = s.handle(r#"{"type":"player_action","hand_id":"h1","table_id":"t1","seat":0,"name":"alice","action":"raise","amount":60,"street":"preflop","stack_before":2000,"stack_after":1940,"pot":90}"#, 1_000)
+    let _ = s.seat.seen("t1", 7, 2_000)
+    s
+}
+
+/// The venue's answer to a restarted bot, on its turn. It does not repeat our cards.
+priv const RB_BACK: str = r#"{"type":"resync_response","table_id":"t1","replayed_events":[],"snapshot":{"hand_id":"h1","street":"preflop","dealer_seat":0,"big_blind":20,"pot":90,"actor_seat":2,"board":[],"seats":[{"seat":0,"name":"alice","stack":1940,"bet":60,"status":"active","in_hand":true},{"seat":2,"name":"me","stack":1990,"bet":10,"status":"active","in_hand":true},{"seat":4,"name":"carol","stack":2980,"bet":20,"status":"active","in_hand":true}],"hero":{"seat":2,"turn_token":"k1","valid_actions":[{"action":"fold"},{"action":"call","amount":50}]}}}"#
+
+priv fn rb_spot(outs: Vec<Out>) -> Option<svan.api.Spot> {
+    for o in outs {
+        if o is .Think(spot) { return .Some(spot.clone()) }
+    }
+    .None
+}
+
+test "a bot restarted mid-hand rebuilds from its own files and plays the waiting turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/live")?
+        let cfg = Settings { data_dir: dir.path().clone(), local: true, seed_book: "none" }
+        let first = Player {
+            bot: Bot { name: "me", key: "test-key" },
+            cfg: cfg.clone(),
+            session: rb_session(),
+            engine: svan.engine.Engine.new(),
+        }
+        first.session.hands = 3
+        // The files a running bot leaves behind: its live picture and the running hand, with the
+        // contents `Player.publish` and `Player.keep_running` write.
+        std.sys.write_text("${dir.path()}/live/me.json", first.session.view("me", 5, false))?
+        std.sys.write_text("${dir.path()}/running-me.json", first.session.running(std.sys.Clock.wall().ns / 1_000_000))?
+        let view = std.sys.Fs.read_text("${dir.path()}/live/me.json")?
+        assert view.contains(r#""hand":"h1""#) && view.contains(r#""hole":"AhKd""#)
+        assert std.sys.Fs.read_text("${dir.path()}/running-me.json")?.contains("h1")
+        // A new program reads them back the way `run_bot` does on a restart.
+        let again = Player {
+            bot: Bot { name: "me", key: "test-key" },
+            cfg: cfg.clone(),
+            session: Session.new(5000, "t"),
+            engine: svan.engine.Engine.new(),
+        }
+        again.remember()
+        assert again.session.hands == 3
+        assert again.session.past_hand == "h1"
+        assert svan.poker.cards_text(again.session.past_hole.view_of()) == "AhKd"
+        assert again.session.hole_text() == "AhKd"
+        assert again.session.seat.table == "t1" && again.session.seat.seq == 7
+        // The waiting turn: the snapshot holds no cards, so they must come from our own notes.
+        let .Some(ready) = rb_spot(again.session.handle(RB_BACK, 31_000)) else { assert false; return }
+        assert ready.hero == 2 && ready.hole == [50u8, 45u8] && ready.call == 50 && ready.acts.len() == 1
+        // The same turn without a restart is the same spot.
+        let plain = rb_session()
+        let .Some(same) = rb_spot(plain.handle(RB_BACK, 31_000)) else { assert false; return }
+        assert "$ready" == "$same"
+    }
+}
+
 test "a restarted bot reads its last picture back" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("svan")?
@@ -252,7 +378,7 @@ priv fn probe_venue(listener: std.os.Fd, size: u64) -> str needs { std.sys.Net }
     ""
 }
 
-priv fn probe_client(base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError } {
+priv fn probe_client(base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.WsConnError } {
     let ws = http.WsConn.connect("ws://$base/ws", [("Authorization", "Bearer x")], .None, dial_config(true))?
     defer http.WsConn.abort(move ws)
     try {
@@ -265,7 +391,7 @@ priv fn probe_client(base: str) -> str needs { std.sys.Net, std.sys.Clock, std.s
 
 /// What our side makes of one message of `size` letters.
 priv fn probe(listener: std.os.Fd, size: u64) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let base = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
@@ -282,7 +408,7 @@ priv fn probe(listener: std.os.Fd, size: u64) -> str
 test "a big venue message arrives, one over 5 MB is refused and not held in memory" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
         let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
-        provide { http.Client.Reactor(rest) } {
+        provide { tls.Disabled, http.Client.Reactor(rest) } {
             let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
             defer std.sys.Net.close_quiet(move listener)
             // Compared as text, so a failure shows what came back.
@@ -296,7 +422,7 @@ test "a big venue message arrives, one over 5 MB is refused and not held in memo
 test "a paused bot leaves between hands and does not come back until the pause is over" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
         let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
-        provide { http.Client.Reactor(rest) } {
+        provide { tls.Disabled, http.Client.Reactor(rest) } {
             let dir = std.r#test.TempDir.with_prefix("svan")?
             defer std.r#test.TempDir.close_quiet(move dir)
             for d in ["live", "web"] { std.sys.Fs.make_dir_all("${dir.path()}/$d")? }

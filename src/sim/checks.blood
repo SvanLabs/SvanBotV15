@@ -150,15 +150,16 @@ fn score(b: svan.engine.Brain, book: svan.engine.Book, h: svan.api.Record, mut o
             k.street(b, h.board.view_of()[0..k.g.t.street + 3], 24)
         }
         let i = k.g.t.actor
-        if i >= k.g.t.n || r.at[a.seat.to_u64()].to_u64() != i { return }
+        if i >= k.g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i { return }
         let to = k.g.t.street_in[i] + a.added.to_i32()
         let did: u64 = if a.kind is .Fold { 0 } else if to > k.g.t.high && k.g.t.can_raise() { 2 } else { 1 }
         k.act(b, did, to)
         last = a.street.to_u64()
     }
     for s in h.shown {
-        if s.seat > 15 || s.cards.len() != 2 || svan.sim.train.ours(h.players[r.at[s.seat.to_u64()].to_u64()].name) { continue }
+        if s.seat > 15 || s.cards.len() != 2 { continue }
         let i = r.at[s.seat.to_u64()].to_u64()
+        if i >= h.players.len() || svan.sim.train.ours(h.players[i].name) { continue }
         let hand = b.combos.of(s.cards[0], s.cards[1])
         let sum: f64 = 0.0
         let live: f64 = 0.0

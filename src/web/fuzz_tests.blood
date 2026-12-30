@@ -1,0 +1,147 @@
+/// Deterministic high-iteration adversarial fuzzing for `svan.web` request, query, JSON,
+/// card filter, date, hand traversal, and cookie/form boundaries (TKT-0146). Helpers prefixed `wfz_`.
+namespace svan.web
+
+const WFZ_ITERS: u64 = 10_000
+
+priv fn wfz_rand_str(mut r: svan.poker.Rng, max_len: u64) -> str {
+    let alphabet = [
+        "a", "b", "Z", "0", "9", "/", "\\", ".", "..", "%", "?", "&", "=", "+",
+        "-", "_", " ", "\n", "\r", "\t", ";", "\"", "<", ">", "é", "♠",
+    ]
+    let out = ""
+    let n = r.below(max_len + 1)
+    for _ in 0..n { out.push(alphabet[r.below(alphabet.len())]) }
+    out
+}
+
+test "fuzz web Wanted.from and http.Form.parse over 10000 queries" {
+    let r = svan.poker.Rng.new(0xDE8F_0001)
+    let keys = ["bot", "end", "player", "place", "cards", "day", "v", "id", "order", "least", "went", "before", "x"]
+    let vals = [
+        "", "most", "won", "lost", "AK", "AKs", "AKo", "AhKd", "99999999999999999999",
+        "-9223372036854775808", "9223372036854775807", "nan", "inf", "%2F..%2F",
+        "%ZZ", "%", "é", "a&b=c", "${"x".repeat(512)}",
+    ]
+    let seen_most: u64 = 0
+    for i in 0..WFZ_ITERS {
+        let q = match i % 3 {
+            0 => {
+                let parts: Vec<str> = []
+                for _ in 0..r.below(8) {
+                    parts.push("${keys[r.below(keys.len())]}=${vals[r.below(vals.len())]}")
+                }
+                std.text.join(parts, "&")
+            },
+            1 => wfz_rand_str(mut r, 80),
+            _ => "id=${wfz_rand_str(mut r, 40)}&least=${r.next().to_i64()}&before=${r.next().to_i64()}",
+        }
+        let w = Wanted.from(q)
+        if w.most { seen_most += 1 }
+        let _ = w.bot.len() + w.player.len() + w.day.len() + w.id.len()
+        let form = http.Form.parse(q)
+        let _ = http.Form.get_cloned(form, "key")
+        let _ = http.Form.get_cloned(form, "act")
+    }
+    assert seen_most > 0
+}
+
+test "fuzz web whole_json over 10000 malformed nested and oversized inputs" {
+    let r = svan.poker.Rng.new(0xDE8F_0002)
+    let samples = [
+        "", "null", "true", "0", "-1", "1e308", "NaN", "Infinity", "{}", "[]",
+        "\"ok\"", "{\"a\":1", "[1,2,", "  {\"a\":[1,true,null]}  ",
+        "${"[".repeat(64)}0${"]".repeat(64)}",
+        "${"{\"x\":".repeat(48)}0${"}".repeat(48)}",
+        "{\"s\":\"${"a".repeat(2048)}\"}",
+        "\"é♠\"",
+    ]
+    for i in 0..WFZ_ITERS {
+        let raw = match i % 3 {
+            0 => {
+                let s = samples[r.below(samples.len())]
+                let end = s.floor_char_boundary(r.below(s.len() + 1))
+                s[0..end].clone()
+            },
+            1 => wfz_rand_str(mut r, 64),
+            _ => samples[r.below(samples.len())].clone(),
+        }
+        let out = whole_json(raw)
+        assert !out.is_empty()
+        assert (try std.json.Value.parse(out)) is .Ok(_)
+    }
+}
+
+test "fuzz web holds and day_of over 10000 adversarial inputs" {
+    let r = svan.poker.Rng.new(0xDE8F_0003)
+    let holes = ["AhKs", "ahks", "7c7d", "AA", "", "éé", "AhK", "AhKsQ", "1234", "  Ah"]
+    let wants = ["AK", "AKs", "AKo", "KA", "ahks", "ksah", "77", "", "éé", "A", "AKso", "AKs ", "  77  "]
+    let checked_days: u64 = 0
+    for i in 0..WFZ_ITERS {
+        let hole = if i % 2 == 0 { holes[r.below(holes.len())] } else { wfz_rand_str(mut r, 8) }
+        let want = if i % 2 == 0 { wants[r.below(wants.len())] } else { wfz_rand_str(mut r, 10) }
+        let ok = holds(hole, want)
+        if hole.len() != 4 { assert !ok }
+        let at: i64 = match i % 8 {
+            0 => std.i64.MIN,
+            1 => std.i64.MAX,
+            2 => 0,
+            3 => 1,
+            4 => -1,
+            5 => 253_402_300_799_000,
+            6 => 253_402_300_799_001,
+            _ => r.next().to_i64(),
+        }
+        checked_days += 1
+        let day = day_of(at)
+        if at <= 0 || at > 9_223_372_036_854 {
+            assert day.is_empty()
+        } else {
+            assert day.len() == 10
+        }
+    }
+    assert checked_days > 0
+}
+
+test "fuzz web hand_json traversal and oversized paths over 10000 inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("wfz")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.path()
+        let line = r#"{"id":"h1","t":1000,"v":"ab12","h":"AhKd","bb":20,"btn":0,"seats":[[0,"Me",1000,10],[1,"Bo",1000,20]],"a":[],"won":[0]}"#
+        std.sys.Fs.write_atomic("$data/hands-bot.jsonl", "$line\n")?
+        std.sys.Fs.write_atomic("$data/decisions-bot.jsonl", "{\"hand\":\"h1\",\"move\":\"fold\"}\n")?
+        let r = svan.poker.Rng.new(0xDE8F_0004)
+        let logs = ["", "../etc/passwd", "bot/../../x", "bot\\x", "..", "missing", "bot", "a".repeat(129)]
+        let ids = ["", "h1", "h2", "../h1", "a".repeat(257), "\"h1\"", "é"]
+        for i in 0..WFZ_ITERS {
+            let log = if i % 2 == 0 { logs[r.below(logs.len())] } else { wfz_rand_str(mut r, 24) }
+            let id = if i % 2 == 0 { ids[r.below(ids.len())] } else { wfz_rand_str(mut r, 24) }
+            let got = hand_json(data, log, id)
+            let unsafe_log = log.is_empty() || log.len() > 128 || log.contains("/") || log.contains("\\") || log.contains("..")
+            let unsafe_id = id.is_empty() || id.len() > 256
+            if unsafe_log || unsafe_id { assert got.is_none() }
+            if log == "bot" && id == "h1" { assert got.is_some() }
+        }
+    }
+}
+
+test "fuzz web cookie parsing and signature verification over 10000 inputs" {
+    let r = svan.poker.Rng.new(0xDE8F_0005)
+    let key = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let valid = http.Cookie.sign(key, "owner 9999999999999")
+    for i in 0..WFZ_ITERS {
+        let header = match i % 5 {
+            0 => "svan15=$valid",
+            1 => "svan15=${valid[0..r.below(valid.len() + 1)]}",
+            2 => "svan15=${wfz_rand_str(mut r, 64)}",
+            3 => "other=1; svan15=${wfz_rand_str(mut r, 48)}; foo=bar",
+            _ => wfz_rand_str(mut r, 80),
+        }
+        let raw = http.Cookie.get(header, COOKIE) ?? ""
+        let verified = http.Cookie.verify(key, raw)
+        if i % 5 == 0 {
+            assert verified == .Some("owner 9999999999999")
+        }
+    }
+}

@@ -1,15 +1,17 @@
 namespace svan.client
 
 test "one bad line in the keys file does not stop the others, and no key is repeated" {
-    let k = parse_keys("# five bots\n  # Old oldkey\nSvan sk-one\n\nSvanar\tsk-two\nsk-lonely\nSvan sk-three\nOther sk-one\n../x sk-four\nLast extra sk-five\n")
+    let k = parse_keys("# five bots\n  # Old oldkey\nSvan sk-one\n\nSvanar\tsk-two\nsk-lonely\nSvan sk-three\nsvan sk-case\nOther sk-one\n../x sk-four\nbad:name sk-win\nLast extra sk-five\n")
     assert k.bots.len() == 3
     assert k.bots[1].name == "Svanar" && k.bots[1].key == "sk-two"
     assert k.bots[2].name == "Last" && k.bots[2].key == "sk-five"
-    assert k.notes.len() == 5
+    assert k.notes.len() == 7
     assert k.notes[0] == "keys file line 6 has no key (write: name key): left out"
     assert k.notes[1] == "keys file line 7 has the same name as line 3: left out"
-    assert k.notes[2] == "keys file line 8 has the same key as line 3: left out"
+    assert k.notes[2] == "keys file line 8 has the same name as line 3: left out"
+    assert k.notes[3] == "keys file line 9 has the same key as line 3: left out"
     for note in k.notes { assert !note.contains("sk-") }
+    assert !valid_bot_name("bot:1") && !valid_bot_name("bot*2") && !valid_bot_name("bot?3") && valid_bot_name("Svan_15")
 }
 
 test "a bad buy-in plays with the default" {
@@ -39,5 +41,26 @@ test "a bad server address stops; a bad API address does not" {
     let stand_in = check_settings(Typed { url: "wss://stand.in/ws", api: "nonsense" })
     assert stand_in.cfg.is_some()
     let kept = stand_in.cfg ?? Settings {}
-    assert kept.api == "nonsense"
+    assert kept.api == "" && stand_in.notes.len() == 1
+    // A custom venue without SVAN_API must never silently send keys to the live API.
+    let no_api = check_settings(Typed { url: "wss://stand.in/ws" })
+    assert no_api.cfg.is_some() && (no_api.cfg ?? Settings {}).api == "" && no_api.notes.is_empty()
+    // Plain HTTP to a remote stand-in without SVAN_LOCAL is also cleared.
+    let plain_api = check_settings(Typed { url: "wss://stand.in/ws", api: "http://stand.in/api" })
+    assert plain_api.cfg.is_some() && (plain_api.cfg ?? Settings {}).api == "" && plain_api.notes.len() == 1
+}
+
+test "SVAN_ATLAS turns the board table off or keeps it on with a note" {
+    let d = check_settings(Typed {})
+    assert (d.cfg ?? Settings {}).atlas && d.notes.is_empty()
+    for off in ["0", "false", "NO", " off "] {
+        let c = check_settings(Typed { atlas: off.clone() })
+        assert !(c.cfg ?? Settings {}).atlas && c.notes.is_empty()
+    }
+    for on in ["1", "true", "yes", "on"] {
+        let c = check_settings(Typed { atlas: on.clone() })
+        assert (c.cfg ?? Settings {}).atlas && c.notes.is_empty()
+    }
+    let bad = check_settings(Typed { atlas: "maybe" })
+    assert (bad.cfg ?? Settings {}).atlas && bad.notes.len() == 1
 }

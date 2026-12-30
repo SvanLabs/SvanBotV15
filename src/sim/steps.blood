@@ -198,6 +198,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         let field = svan.sim.arena.load_brain(args[3])?
         let hands = svan.sim.train.load_hands(data)
         let tables = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+        if tables.is_empty() {
+            std.sys.Stdio.write_out("No playable tables found.\n")?
+            return
+        }
         let count = std.num.parse_u64(args[4]) ?? 1000
         let first = std.num.parse_u64(args[5]) ?? 0
         let jobs: Vec<u64> = []

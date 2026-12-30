@@ -185,7 +185,7 @@ pub fn known(hands: str, decisions: str, names: Vec<str>) -> Vec<Known> {
         let turn: u64 = 0
         for a in h.acts {
             let i = at[a.seat.to_u64()]
-            if i == 255 { break }
+            if i == 255 || a.street > 3 { break }
             if a.street.to_u64() != street {
                 b = Before {
                     lead: if b.last != 255 { b.last } else { b.lead },

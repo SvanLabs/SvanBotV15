@@ -43,3 +43,25 @@ test "Kuhn poker: exploitability falls as the solve runs longer" {
     let e_long = exploitability(g, mut long)
     assert e_long < e_short
 }
+
+test "oversized bet and raise fractions deduplicate into one all-in child" {
+    let b = builder(10.0, 2, 2)
+    // All three bet sizes exceed the 15-chip stack; only check + one all-in bet should exist at root.
+    let sp = Spot { stack: 15.0, sizes: [1.0, 2.0, 3.0], raises: [1.0, 2.0], max_raises: 2 }
+    let root = build(mut b, sp, [0.0, 0.0], 0, 0)
+    assert b.nodes[root].count == 2
+}
+
+test "zero-weight side and clashing ranges never produce NaN" {
+    let h0: Vec<Hand> = [Hand { a: 0, b: NONE }]
+    let h1: Vec<Hand> = [Hand { a: 0, b: NONE }]
+    let s0 = side(h0, [0.0], [1u32])
+    assert std.f64.is_finite(s0.weight[0]) && s0.weight[0] == 1.0
+    let s1 = side(h1, [1.0], [1u32])
+    let b = builder(1.0, 1, 1)
+    let sp = Spot { stack: 1.0, sizes: [0.5], raises: [], max_raises: 0 }
+    let root = build(mut b, sp, [0.0, 0.0], 0, 0)
+    let g = finish(move b, root, s0, s1)
+    let run = solve(g, 10)
+    assert value(g, mut run) == 0.0 && exploitability(g, mut run) == 0.0
+}

@@ -127,6 +127,79 @@ test "answer and picture include security and immutable font caching headers" {
     let font = picture(Picture { path: "/saira.woff2", kind: "font/woff2", bytes: [] })
     assert font.header("cross-origin-resource-policy") == .Some("same-origin")
     assert font.header("cache-control") == .Some("public, max-age=604800, immutable")
+    let manifest = picture(Picture { path: "/app.webmanifest", kind: "application/manifest+json", bytes: [] })
+    assert manifest.header("cache-control") == .Some("no-store")
+}
+
+test "short steps back to a UTF-8 boundary instead of dropping multi-byte user agents" {
+    let ua = "${"a".repeat(119)}é-browser"
+    let cut = short(ua)
+    assert cut.len() == 119 && cut == "a".repeat(119)
+}
+
+test "short strips ASCII control characters" {
+    assert short("Fox\r\n\t\x1b[31m123\x7f") == "Fox[31m123"
+}
+
+test "web server and SSE hub limits are tightly bounded" {
+    let local = web_serve_options(false)
+    assert local.addr == http.LOOPBACK && local.max_conns == 256
+    assert local.config.max_body == 16_384 && local.config.max_head == 16_384 && local.config.max_headers == 64
+    assert local.config.idle_ms == 15_000 && local.config.read_progress_ms == 5_000 && local.config.write_ms == 15_000
+    assert local.config.max_requests == 500
+    let opened = web_serve_options(true)
+    assert opened.addr == http.ANY_ADDR
+    let hub = web_sse_hub_config()
+    assert hub.max_pending_per_conn == 128 && hub.max_topics == 128 && hub.max_topics_per_conn == 1
+    let sc = sse_config()
+    assert sc.max_queue_bytes == 131_072 && sc.heartbeat_ms == 15_000 && sc.write_timeout_ms == 15_000
+    let sh = sse_head()
+    assert sh.headers.get("x-content-type-options") == .Some("nosniff")
+    assert sh.headers.get("referrer-policy") == .Some("no-referrer")
+    assert sh.headers.get("cross-origin-resource-policy") == .Some("same-origin")
+    assert sh.headers.get("x-accel-buffering") == .Some("no")
+}
+
+test "oversized POST forms and GET queries are rejected before handling" {
+    provide { std.sys.Host } {
+        provide { Site("/nowhere", KEY, assets(), Updates {}, "/nowhere/lab.json", "/nowhere/keys") } {
+            let big_body = "key=${"a".repeat(MAX_FORM_BYTES)}"
+            let too_big = http.call(.Post, "/login", FORM, big_body)
+            assert too_big.status == 413 && too_big.header("x-content-type-options") == .Some("nosniff")
+            let big_query = "/api/hands?player=${"a".repeat(MAX_QUERY_BYTES)}"
+            let too_long = http.call(.Get, big_query)
+            assert too_long.status == 414 && too_long.header("x-content-type-options") == .Some("nosniff")
+        }
+    }
+}
+
+test "hand_json and dossier reject traversal names and oversized lookups" {
+    provide { std.sys.Host } {
+        assert hand_json("/nowhere", "../secrets", "h1").is_none()
+        assert hand_json("/nowhere", "a/b", "h1").is_none()
+        assert hand_json("/nowhere", "a\\b", "h1").is_none()
+        assert hand_json("/nowhere", "bot", "x".repeat(257)).is_none()
+        assert dossier("/nowhere", "").is_none()
+        assert dossier("/nowhere", "x".repeat(257)).is_none()
+    }
+}
+
+test "guest SSE cap returns 503 with headers without blocking the owner stream" {
+    let data = "/nowhere"
+    provide { std.sys.Host, http.SseHub.Memory(web_sse_hub_config()) } {
+        for i in 1u64..=MAX_GUEST_SSE {
+            let c = http.ConnId { slot: i.to_u32(), gen: 1u32 }
+            assert http.SseHub.subscribe(c, "guest")
+        }
+        let now = wall_ms()
+        let cookie = http.Cookie.sign(std.bytes.of_str(KEY), "owner ${now + SIGNED_MS}")
+        provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys"), Live(KEY, data) } {
+            let denied = http.call_exchange(http.TestReq.get("/api/stream"))
+            assert denied.status == 503 && denied.header("x-content-type-options") == .Some("nosniff")
+            let owner_ok = http.call_exchange(http.TestReq.get("/api/stream").header("Cookie", "$COOKIE=$cookie"))
+            assert owner_ok.status == 200
+        }
+    }
 }
 
 test "signing in: a wrong key gets nothing, the right one shows the cards" {
@@ -136,7 +209,7 @@ test "signing in: a wrong key gets nothing, the right one shows the cards" {
         let data = fs.path()
         std.sys.Fs.make_dir_all("$data/live")?
         std.sys.Fs.write_atomic("$data/live/Svanar.json", LIVE.replace("1000000", "${std.sys.Clock.wall().ns / 1_000_000}"))?
-        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json") } {
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json", "$data/keys") } {
             assert http.call(.Get, "/").status == 200
             assert !body(http.call(.Get, "/api/state")).contains("AhKs")
             assert http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded", "key=nope").status == 403
@@ -198,7 +271,7 @@ test "only the owner pauses the bots, not during a trial, and pressing twice cha
         let data = fs.path()
         for dir in ["next", "desk", "web"] { std.sys.Fs.make_dir_all("$data/$dir")? }
         std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(svan.update.Status { live: "aaaa Old" }))?
-        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json") } {
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json", "$data/keys") } {
             let here = "Host: svanbot\r\nOrigin: http://svanbot\r\n"
             let mine = "$here${signed_in()}\r\n$FORM"
             assert http.call(.Post, "/play", "$here$FORM", "act=pause").status == 403 && !svan.client.paused(data)
@@ -219,7 +292,7 @@ test "signing out everywhere ends older sign-ins, and the log tells who came wit
         defer { std.r#test.TempDir.close(move fs) ?? () }
         let data = fs.path()
         std.sys.Fs.make_dir_all("$data/web")?
-        provide { std.sys.Clock.Test, Site(data, KEY, assets(), Updates {}, "$data/lab.json") } {
+        provide { std.sys.Clock.Test, Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys") } {
             let here = "Host: svanbot\r\nOrigin: http://svanbot\r\nUser-Agent: Fox<b>${"x".repeat(300)}\r\n"
             std.sys.Clock.TestControl.advance(std.time.seconds(900))
             let mine = "$here${signed_in()}\r\n$FORM"
@@ -252,7 +325,7 @@ test "another website can't press the owner's buttons" {
         for dir in ["next", "desk"] { std.sys.Fs.make_dir_all("$data/$dir")? }
         std.sys.Fs.write_atomic("$data/desk/status.json", std.json.encode(svan.update.Status { live: "aaaa Old" }))?
         std.sys.Fs.write_atomic("$data/next/version", "bbbb New\n")?
-        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json") } {
+        provide { Site(data, KEY, assets(), Updates { next: "$data/next", desk: "$data/desk" }, "$data/lab.json", "$data/keys") } {
             let mine = "Host: svanbot\r\n${signed_in()}\r\n$FORM"
             for from in ["", "Origin: null\r\n", "Origin: http://evil.example\r\n", "Origin: http://svanbot:9000\r\n", "Origin: http://svanbot.evil.example\r\n"] {
                 assert http.call(.Post, "/update", "$from$mine", "act=install&id=bbbb").status == 403
@@ -270,7 +343,7 @@ test "another website can't press the owner's buttons" {
 
 test "signing in ends after 30 days, says so, and works again with the same key" {
     provide { std.sys.Host } {
-        provide { std.sys.Clock.Test, Site("/nowhere", KEY, assets(), Updates {}, "/nowhere") } {
+        provide { std.sys.Clock.Test, Site("/nowhere", KEY, assets(), Updates {}, "/nowhere", "/nowhere/keys") } {
             let first = signed_in()
             assert body(http.call(.Get, "/api/state", first)).contains(r#""owner":true,"until":2592000000,"ended":false"#)
             std.sys.Clock.TestControl.advance(std.time.seconds(30 * 86_400 - 1))
@@ -289,7 +362,7 @@ test "signing in ends after 30 days, says so, and works again with the same key"
 
 test "signing out takes the cookie away" {
     provide { std.sys.Host } {
-        provide { Site("/nowhere", KEY, assets(), Updates {}, "/nowhere") } {
+        provide { Site("/nowhere", KEY, assets(), Updates {}, "/nowhere", "/nowhere/keys") } {
             let out = http.call(.Post, "/logout", "Host: a\r\nOrigin: http://a\r\n${signed_in()}")
             let cookie = out.header("Set-Cookie") ?? ""
             assert out.status == 204 && cookie.starts_with("svan15=;") && cookie.contains("Max-Age=0") && cookie.contains("Path=/")
@@ -318,7 +391,7 @@ test "a player's profile is for the owner, by any spelling of the name" {
         people.players.insert("<b>eve</b> & co", Profile { hands: 7 })
         people.board.insert("far", Rank { rank: 9, name: "Far", score: 1 })
         std.sys.Fs.write_atomic("$data/web/players.json", std.json.encode(people))?
-        provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json") } {
+        provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys") } {
             let eve = "/api/player?name=%3CB%3EEve%3C%2FB%3E+%26%20co"
             let no = http.call(.Get, eve)
             assert no.status == 403 && !body(no).contains("hands")
@@ -347,10 +420,60 @@ test "the stream tells only what changed, and guests nothing private" {
 
 test "a page that asks for the stream gets one, and the rest of the site still answers" {
     let data = "/nowhere"
-    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}), Site(data, KEY, assets(), Updates {}, "$data/lab.json"), Live(KEY, data) } {
+    provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}), Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys"), Live(KEY, data) } {
         let r = http.call_exchange(http.TestReq.get("/api/stream"))
         assert r.status == 200 && r.header("content-type") == .Some("text/event-stream")
         assert http.call_exchange(http.TestReq.get("/")).status == 200
         assert http.call_exchange(http.TestReq.get("/nothing")).status == 404
+    }
+}
+
+test "secure cookie flag follows SVAN_WEB_SECURE_COOKIE" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        std.sys.Fs.make_dir_all("$data/keys")?
+        // Default (unset): Secure is omitted so plain-HTTP installs work.
+        provide { std.sys.Env.Test } {
+            provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys") } {
+                let ok = http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded", "key=$KEY")
+                let cookie = ok.header("Set-Cookie") ?? ""
+                assert ok.status == 303
+                assert !cookie.contains("Secure")
+                assert cookie.contains("HttpOnly")
+            }
+        }
+        // Opt in: Secure is set for HTTPS reverse proxies.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("SVAN_WEB_SECURE_COOKIE", "1")
+            provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys") } {
+                let ok = http.call(.Post, "/login", "Content-Type: application/x-www-form-urlencoded", "key=$KEY")
+                let cookie = ok.header("Set-Cookie") ?? ""
+                assert ok.status == 303
+                assert cookie.contains("Secure")
+            }
+        }
+    }
+}
+
+test "day_of guards i64 multiplication overflow and indexed reader skips out-of-range days" {
+    assert day_of(0) == ""
+    assert day_of(9_223_372_036_855) == ""
+    assert day_of(253_402_300_799_000) == ""
+    assert day_of(1_798_502_400_000) == "2026-12-29"
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("idx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hands-bot.jsonl"
+        let d1 = "{\"id\":\"h1\",\"t\":1798416000000}\n"
+        let d2 = "{\"id\":\"h2\",\"t\":1798502400000}\n"
+        let d3 = "{\"id\":\"h3\",\"t\":1798588800000}\n"
+        std.sys.Fs.write_atomic(path, "$d1$d2$d3")?
+        let .Some((lo, hi)) = day_range_ms("2026-12-29") else { assert false; return }
+        let (lines, skipped) = read_log_lines_indexed(path, lo, hi)
+        assert lines.len() == 1 && skipped == 2
+        assert lines[0].contains("\"h2\"")
     }
 }

@@ -1,0 +1,336 @@
+/// Auto-tuning recommendations, host spec detection, and first-run setup persistence for `svan-web`.
+/// Detects CPU cores and RAM from `/proc` where available, computes Gentle (desktop-friendly default)
+/// or Dedicated tuning profiles, writes `<data>/setup.env`, and manages bot keys without ever
+/// returning a key over the web API.
+namespace svan.web
+
+@derive(std.Json, Copy)
+pub struct HostSpecs {
+    pub cores: u64 = 0,
+    pub ram_mib: u64 = 0,
+    pub avail_mib: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Tuning {
+    pub profile: str = "gentle",
+    pub workers: u64 = 2,
+    pub atlas: bool = false,
+    pub nice: i64 = 10,
+    pub cpu_quota: u64 = 50,
+    pub mem_max_mib: u64 = 512,
+    pub buy_in: i64 = 5000,
+}
+
+/// Computes a safe, polite tuning profile for the host. Gentle is the default so a user's
+/// desktop stays responsive; Dedicated uses more of a server reserved for the bots.
+pub fn recommend_tuning(specs: HostSpecs, dedicated: bool) -> Tuning {
+    if dedicated {
+        let workers = if specs.cores == 0 { 8 } else { std.num.clamp(if specs.cores > 1 { specs.cores - 1 } else { 1 }, 1, 16) }
+        let atlas = specs.ram_mib == 0 || specs.ram_mib >= 4096
+        let mem_max_mib = if specs.ram_mib == 0 { 8192 } else { std.num.clamp(specs.ram_mib * 3 / 4, 1024, 22528) }
+        return Tuning { profile: "dedicated", workers, atlas, nice: 0, cpu_quota: 90, mem_max_mib, buy_in: 5000 }
+    }
+    let workers = if specs.cores == 0 { 2 } else { std.num.clamp(specs.cores / 2, 1, 6) }
+    let atlas = specs.ram_mib >= 8192
+    let mem_max_mib = if atlas { std.num.clamp(specs.ram_mib / 4, 1024, 4096) } else { 512 }
+    Tuning { profile: "gentle", workers, atlas, nice: 10, cpu_quota: 50, mem_max_mib, buy_in: 5000 }
+}
+
+/// Counts logical CPUs from Linux `/proc/cpuinfo`.
+pub fn parse_cpuinfo_cores(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("processor") && trimmed.contains(":") { count += 1 }
+    }
+    count
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+}
+
+priv fn parse_meminfo_line_mib(line: str, prefix: str) -> Option<u64> {
+    if !line.starts_with(prefix) { return .None }
+    let rest = line[prefix.len()..line.len()].trim()
+    let num_part = rest.split(" ")[0]
+    let kib = parse_u64_opt(num_part.trim())?
+    .Some(kib / 1024)
+}
+
+/// Reads `(MemTotal MiB, MemAvailable MiB)` from Linux `/proc/meminfo`.
+pub fn parse_meminfo_mib(text: str) -> (u64, u64) {
+    let total: u64 = 0
+    let avail: u64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if parse_meminfo_line_mib(trimmed, "MemTotal:") is .Some(v) { total = v }
+        if parse_meminfo_line_mib(trimmed, "MemAvailable:") is .Some(v) { avail = v }
+    }
+    (total, avail)
+}
+
+priv fn read_proc_capped(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 262_144, mut buf)?
+        .Some(std.text.from_utf8_lossy(buf.view_of()))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Detects CPU cores and RAM where `/proc` is present; returns zeros elsewhere.
+pub fn detect_specs() -> HostSpecs needs { std.sys.Fs } {
+    let cores = if read_proc_capped("/proc/cpuinfo") is .Some(t) { parse_cpuinfo_cores(t) } else { 0 }
+    let (ram_mib, avail_mib): (u64, u64) = if read_proc_capped("/proc/meminfo") is .Some(t) { parse_meminfo_mib(t) } else { (0, 0) }
+    HostSpecs { cores, ram_mib, avail_mib }
+}
+
+priv fn setup_env_text(t: Tuning) -> str {
+    let atlas_flag = if t.atlas { "1" } else { "0" }
+    "# Auto-tuned SvanBot V15 settings (managed by svan-web and websetup)\nSVAN_PROFILE=${t.profile}\nSVAN_WORKERS=${t.workers}\nSVAN_ATLAS=$atlas_flag\nSVAN_NICE=${t.nice}\nSVAN_CPU_QUOTA=${t.cpu_quota}\nSVAN_MEM_MAX_MIB=${t.mem_max_mib}\nSVAN_BUY_IN=${t.buy_in}\n"
+}
+
+priv fn replace_setup_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "$path.tmp"
+    errdefer { std.sys.Fs.remove(next) ?? () }
+    {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), std.sys.OpenHow.Truncate, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.rename(next, path)?
+}
+
+pub fn save_setup_env(data: str, t: Tuning) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data)?
+    replace_setup_private("$data/setup.env", setup_env_text(t))?
+}
+
+priv fn ensure_paths_file(data: str, keys_path: str) needs { std.sys.Fs } {
+    let path = "$data/svanbot-paths.txt"
+    if std.sys.Fs.exists(path) ?? false { return }
+    let text = "# SvanBot V15 file locations\n# Keep this file for reference - uninstalling never deletes your personal data folder.\n\n[Personal data - PRESERVED on uninstall]\n  $data\n  $keys_path                        (OpenPoker bot keys)\n  $data/web-key                     (website owner sign-in key)\n  $data/setup.env                   (tuning overrides saved from #setup)\n  $data/hands-<bot>.jsonl           (recorded hand histories)\n  $data/decisions-<bot>.jsonl       (recorded decision logs)\n  $data/players-<bot>.book          (opponent memory books)\n  $path                             (this file)\n"
+    replace_setup_private(path, text) ?? ()
+}
+
+pub fn parse_setup_env(text: str) -> Option<Tuning> {
+    let t = Tuning {}
+    let seen = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let parts = trimmed.split("=")
+        if parts.len() < 2 { continue }
+        let k = parts[0].trim()
+        let v = parts[1].trim()
+        if k == "SVAN_PROFILE" && (v == "gentle" || v == "dedicated") { t.profile = v.clone(); seen = true }
+        else if k == "SVAN_WORKERS" {
+            if parse_u64_opt(v) is .Some(n) { t.workers = std.num.clamp(n, 1, 64); seen = true }
+        } else if k == "SVAN_ATLAS" {
+            t.atlas = !(v == "0" || v == "false" || v == "no" || v == "off"); seen = true
+        } else if k == "SVAN_NICE" {
+            if parse_i64_opt(v) is .Some(n) { t.nice = std.num.clamp(n, 0, 19); seen = true }
+        } else if k == "SVAN_CPU_QUOTA" {
+            if parse_u64_opt(v) is .Some(n) { t.cpu_quota = std.num.clamp(n, 10, 100); seen = true }
+        } else if k == "SVAN_MEM_MAX_MIB" {
+            if parse_u64_opt(v) is .Some(n) { t.mem_max_mib = std.num.clamp(n, 256, 65536); seen = true }
+        } else if k == "SVAN_BUY_IN" {
+            if parse_i64_opt(v) is .Some(n) { t.buy_in = std.num.clamp(n, svan.client.MIN_BUY_IN, 5000); seen = true }
+        }
+    }
+    if seen { .Some(t) } else { .None }
+}
+
+pub fn load_setup_env(data: str) -> Option<Tuning> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$data/setup.env")? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    parse_setup_env(text)
+}
+
+/// Returns only bot names from `keys_path`, never keys.
+pub fn configured_bot_names(keys_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(keys_path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return [],
+    }
+    let parsed = svan.client.parse_keys(text)
+    let out: Vec<str> = []
+    for bot in parsed.bots { out.push(bot.name.clone()) }
+    out
+}
+
+priv fn has_bad_key_chars(s: str) -> bool {
+    for b in std.bytes.of_str(s).view_of() {
+        if b <= 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn parent_dir(path: str) -> str {
+    let last: u64 = 0
+    let found = false
+    let bytes = std.bytes.of_str(path).view_of()
+    for i in 0u64..bytes.len {
+        if bytes[i] == 47 || bytes[i] == 92 { last = i; found = true }
+    }
+    if !found || last == 0 { return "" }
+    path[0..last].clone()
+}
+
+/// Validates and appends a bot `name key` line to `keys_path` without losing existing lines.
+/// Returns `None` on success, or an error message safe to display (never repeating the key).
+pub fn add_bot_key(keys_path: str, raw_name: str, raw_key: str) -> Option<str> needs { std.sys.Fs } {
+    let name = raw_name.trim()
+    let key = raw_key.trim()
+    if !svan.client.valid_bot_name(name) {
+        return .Some("Bot name must be one word with no slashes or special filename characters.")
+    }
+    if key.is_empty() || has_bad_key_chars(key) {
+        return .Some("Bot key must not be empty or contain spaces.")
+    }
+    if key.len() > 512 {
+        return .Some("Bot key is too long.")
+    }
+    let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(keys_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => return .Some("Could not read existing keys file."),
+    }
+    let existing: str = match existing_opt {
+        .Some(t) => t,
+        .None => "",
+    }
+    let parsed = svan.client.parse_keys(existing)
+    let want = std.text.lower(name)
+    for b in parsed.bots {
+        if std.text.lower(b.name) == want { return .Some("A bot with that name already exists.") }
+        if b.key == key { return .Some("That key is already used by another bot.") }
+    }
+    let dir = parent_dir(keys_path)
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) ?? return .Some("Could not create the keys folder.")
+    }
+    let next = if existing.is_empty() || existing.ends_with("\n") {
+        "${existing}${name} ${key}\n"
+    } else {
+        "${existing}\n${name} ${key}\n"
+    }
+    replace_setup_private(keys_path, next) ?? return .Some("Could not save the keys file.")
+    .None
+}
+
+@derive(std.Json)
+struct DataFile {
+    name: str,
+    bytes: u64,
+}
+
+priv fn file_size_opt(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        .Some(std.sys.Fs.size(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Lists filenames and byte sizes in `data` (never reads file contents or secrets).
+priv fn list_data_files(data: str) -> Vec<DataFile> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(data)? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let out: Vec<DataFile> = []
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if file_size_opt("$data/${e.name}") is .Some(bytes) {
+            out.push(DataFile { name: e.name.clone(), bytes })
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+struct SetupPayload {
+    specs: HostSpecs,
+    gentle: Tuning,
+    dedicated: Tuning,
+    saved: Option<Tuning>,
+    bots: Vec<str>,
+    data_dir: str,
+    keys_path: str,
+    paths_file: str,
+    data_files: Vec<DataFile>,
+    endpoints: Vec<str>,
+    telemetry: str,
+    preserved_note: str,
+}
+
+pub fn setup_json(data: str, keys_path: str) -> str needs { std.sys.Fs } {
+    let specs = detect_specs()
+    let payload = SetupPayload {
+        specs,
+        gentle: recommend_tuning(specs, false),
+        dedicated: recommend_tuning(specs, true),
+        saved: load_setup_env(data),
+        bots: configured_bot_names(keys_path),
+        data_dir: data.clone(),
+        keys_path: keys_path.clone(),
+        paths_file: "$data/svanbot-paths.txt",
+        data_files: list_data_files(data),
+        endpoints: ["wss://openpoker.ai/ws", "https://api.openpoker.ai/api"],
+        telemetry: "none (zero third-party network calls)",
+        preserved_note: "Uninstalling removes binaries, services, and config only. Your personal data (hand logs, opponent books, keys, web-key, backups) is never removed.",
+    }
+    std.json.encode(payload)
+}
+
+/// Validates and saves a `POST /setup` form submission.
+priv fn save_setup(req: http.Request, owner: bool, data: str, keys_path: str) -> http.Response needs { std.sys.Fs } {
+    if !owner { return answer(403, "text/plain; charset=utf-8", "Only the owner can change setup. Sign in with the owner's key.\n") }
+    let form = http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? "")
+    let profile = (http.Form.get_cloned(form, "profile") ?? "gentle").trim()
+    if profile != "gentle" && profile != "dedicated" {
+        return answer(400, "text/plain; charset=utf-8", "Profile must be gentle or dedicated.\n")
+    }
+    let dedicated = profile == "dedicated"
+    let base = recommend_tuning(detect_specs(), dedicated)
+    let workers_raw = (http.Form.get_cloned(form, "workers") ?? "").trim()
+    let workers = if workers_raw.is_empty() { base.workers } else {
+        let .Some(n) = parse_i64_opt(workers_raw) else { return answer(400, "text/plain; charset=utf-8", "Workers must be a number from 1 to 64.\n") }
+        if n < 1 || n > 64 { return answer(400, "text/plain; charset=utf-8", "Workers must be a number from 1 to 64.\n") }
+        n.to_u64()
+    }
+    let atlas_raw = std.text.lower((http.Form.get_cloned(form, "atlas") ?? "").trim())
+    let atlas = if atlas_raw.is_empty() { base.atlas }
+        else if atlas_raw == "1" || atlas_raw == "true" || atlas_raw == "on" { true }
+        else if atlas_raw == "0" || atlas_raw == "false" || atlas_raw == "off" { false }
+        else { return answer(400, "text/plain; charset=utf-8", "Atlas must be 0 or 1.\n") }
+    let buy_raw = (http.Form.get_cloned(form, "buy_in") ?? "").trim()
+    let buy_in = if buy_raw.is_empty() { base.buy_in } else {
+        let .Some(c) = parse_i64_opt(buy_raw) else { return answer(400, "text/plain; charset=utf-8", "Buy-in must be a number from ${svan.client.MIN_BUY_IN} to 5000.\n") }
+        if c < svan.client.MIN_BUY_IN || c > 5000 { return answer(400, "text/plain; charset=utf-8", "Buy-in must be a number from ${svan.client.MIN_BUY_IN} to 5000.\n") }
+        c
+    }
+    let bot_name = http.Form.get_cloned(form, "bot_name") ?? ""
+    let bot_key = http.Form.get_cloned(form, "bot_key") ?? ""
+    if !bot_name.trim().is_empty() || !bot_key.trim().is_empty() {
+        if add_bot_key(keys_path, bot_name, bot_key) is .Some(err) {
+            return answer(400, "text/plain; charset=utf-8", "$err\n")
+        }
+    }
+    let saved = Tuning { profile: profile.clone(), workers, atlas, nice: base.nice, cpu_quota: base.cpu_quota, mem_max_mib: base.mem_max_mib, buy_in }
+    save_setup_env(data, saved) ?? return answer(500, "text/plain; charset=utf-8", "Could not save setup settings.\n")
+    ensure_paths_file(data, keys_path)
+    answer(200, "application/json", setup_json(data, keys_path))
+}

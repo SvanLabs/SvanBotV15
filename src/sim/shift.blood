@@ -46,6 +46,7 @@ pub fn jump(v: [Step]) -> f64 {
 
 /// The same hands with their blocks of `size` in another order.
 fn mixed(v: [Step], size: u64, mut rng: svan.poker.Rng) -> Vec<Step> {
+    if size == 0 || v.is_empty() { return v.to_vec() }
     let blocks = (v.len + size - 1) / size
     let order: Vec<u64> = []
     for i in 0..blocks { order.push(i) }
@@ -146,8 +147,8 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
     let read = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
-    let from = std.num.parse_u64(args[2]) ?? 0
     let to = std.num.min(std.num.parse_u64(args[3]) ?? 0, read.len())
+    let from = std.num.min(std.num.parse_u64(args[2]) ?? 0, to)
     let least = std.num.parse_u64(args[4]) ?? 150
     let hands = read.view_of()[from..to]
     let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?

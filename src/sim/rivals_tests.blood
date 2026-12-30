@@ -19,6 +19,10 @@ test "rate of identical values has zero spread" {
     assert r.len() > 0
 }
 
+test "rate handles empty slice without dividing by zero" {
+    assert rate([]) == "0 ± 0 bb/100"
+}
+
 test "rate handles a single sample without dividing by zero" {
     let v: Vec<f32> = [5.0]
     let r = rate(v)

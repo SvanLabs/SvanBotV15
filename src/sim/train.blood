@@ -1,18 +1,26 @@
 /// Reading real hands for training and tests.
 namespace svan.sim.train
 
-/// Hands in the order they were played.
+/// Hands in the order they were played, deduplicated by non-empty `id`.
+/// Millisecond timestamps (`t > 100_000_000_000`) are normalized to seconds.
 pub fn load_hands(data: [u8]) -> Vec<svan.api.Record> {
     let keyed: Vec<(i64, svan.api.Record)> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
     let at: u64 = 0
     while at < data.len() {
         let end = at
         while end < data.len() && data[end] != '\n' { end += 1 }
         let line = data[at..end]
         at = end + 1
-        let time = std.json.Cursor.new(line).i64_or("t", 0) ?? 0
+        let raw_time = std.json.Cursor.new(line).i64_or("t", 0) ?? 0
+        let time = if raw_time > 100_000_000_000 { raw_time / 1000 } else { raw_time }
+        let id = std.json.Cursor.new(line).str_or("id", "") ?? ""
+        if !id.is_empty() && seen.get_view(id) is .Some(_) { continue }
         let parsed = try svan.engine.read_hand(line)
-        if move parsed is .Ok(h) { keyed.push((time, h)) }
+        if move parsed is .Ok(h) {
+            if !id.is_empty() { seen.insert(id, true) }
+            keyed.push((time, h))
+        }
     }
     keyed.sort_by { a, b => a.0.cmp(b.0) }
     let out: Vec<svan.api.Record> = Vec.with_capacity<svan.api.Record>(keyed.len())

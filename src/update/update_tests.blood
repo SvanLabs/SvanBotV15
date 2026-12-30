@@ -452,3 +452,30 @@ test "empty offer install and crooked ids are refused without poisoning bad list
         }
     }
 }
+
+test "data/no-trials pauses trial start until removed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("notrials")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            put("$home/data/no-trials", "")?
+            ask(home, "install", "bbbb")?
+            let s = run_for(home, 1_000_000, 60, "seated")?
+            assert s.phase == "waiting" && running(home) == "aaaa"
+            // Direct step verifies `since` is refreshed while paused so PATIENCE does not expire.
+            let u = Updater.open(places(home))?
+            u.s.since = 1_000_000
+            u.s.looked = 1_060_000
+            u.step(1_062_000)?
+            assert u.s.phase == "waiting" && u.s.since == 1_062_000 && running(home) == "aaaa"
+            std.sys.Fs.remove("$home/data/no-trials")?
+            let s = run_for(home, 1_064_000, 4, "seated")?
+            assert s.phase == "trial" && running(home) == "bbbb"
+            let s = run_for(home, 1_068_000, 120, "seated")?
+            assert s.phase == "idle" && s.live == "bbbb Second" && running(home) == "bbbb"
+        }
+    }
+}

@@ -270,7 +270,7 @@ pub fn row(name: str, hands: Vec<Played>, version: Option<str>) -> str {
     let allins: u64 = 0
     for h in hands {
         if version is .Some(v) { if h.version != v { continue } }
-        let bb = h.big_blind.to_f64()
+        let bb = std.num.max(h.big_blind, 1).to_f64()
         scored.push(svan.stats.Hand { net_bb: h.net.to_f64() / bb, fair_bb: h.fair / bb })
         chips += h.net
         fair += h.fair
