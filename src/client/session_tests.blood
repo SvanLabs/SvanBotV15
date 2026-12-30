@@ -81,7 +81,8 @@ test "a hand is recorded for the opponent model and the log" {
     let _ = feed(mut s, r#"{"type":"player_action","hand_id":"h1","seat":0,"name":"alice","action":"check","amount":null,"street":"flop","stack":1940}"#)
     let outs = feed(mut s, r#"{"type":"hand_result","hand_id":"h1","winners":[{"seat":2,"amount":140}],"shown_cards":{"0":["Qh","Qs"],"2":["Ah","Kd"]},"final_stacks":{"0":1940,"2":2080,"4":2980}}"#)
     assert outs.len() == 1
-    let .Done(record, _, _) = outs[0] else { assert false; return }
+    let .Done(hid, record, _, _) = outs[0] else { assert false; return }
+    assert hid == "h1"
     assert record.acts.len() == 5
     assert record.winners == [2u8]
     assert record.shown.len() == 2
@@ -832,10 +833,10 @@ test "a hand that ended while we restarted is recorded and counted" {
         let now = BACK.replace("\"h1\"", "\"h2\"").replace("\"replayed_events\":[]", "\"replayed_events\":[$missed]")
         let done: u64 = 0
         for o in again.handle(now, clock + 5_100) {
-            if o is .Done(record, hole, net) {
+            if o is .Done(hid, record, hole, net) {
                 done += 1
                 // The cards and the result are those of the hand that ended, not of the next.
-                assert record.acts.len() == 3 && record.board.len() == 3 && hole == "AhKd" && net == .Some(80)
+                assert hid == "h1" && record.acts.len() == 3 && record.board.len() == 3 && hole == "AhKd" && net == .Some(80)
             }
         }
         assert (done == 1) == whole && (again.hands == 1) == whole
@@ -1134,4 +1135,74 @@ test "Session.recall restores venue name so restarts do not flash an old key ali
     let s = Session.new(5000, "p")
     s.recall(r#"{"v":1,"bot":"SvanBotV15","at":1000,"state":"offline","answered":[]}"#)
     assert s.called == "SvanBotV15"
+}
+
+test "multi-hand resync_response keeps each hand id distinct and stamps all recent entries" {
+    let s = seated()
+    let _ = s.connected(10_000)
+    let ev1 = r#"{"type":"hand_start","hand_id":"h1","table_seq":1,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h1","table_seq":2,"seat":2,"name":"me","action":"fold","stack_before":2000,"stack_after":1990,"pot":30},{"type":"hand_result","hand_id":"h1","table_seq":3,"winners":[{"seat":4,"amount":30}],"final_stacks":{"0":2000,"2":1990,"4":3010}}"#
+    let ev2 = r#"{"type":"hand_start","hand_id":"h2","table_seq":4,"dealer_seat":2,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h2","table_seq":5,"seat":4,"name":"carol","action":"fold","stack_before":3010,"stack_after":3000,"pot":30},{"type":"hand_result","hand_id":"h2","table_seq":6,"winners":[{"seat":0,"amount":30}],"final_stacks":{"0":2020,"2":1990,"4":3000}}"#
+    let msg = "{\"type\":\"resync_response\",\"table_id\":\"t1\",\"to_table_seq\":6,\"replayed_events\":[$ev1,$ev2],\"snapshot\":{\"hand_id\":\"\",\"street\":\"idle\",\"dealer_seat\":4,\"big_blind\":20,\"pot\":0,\"seats\":[{\"seat\":0,\"name\":\"alice\",\"stack\":2020,\"status\":\"active\"},{\"seat\":2,\"name\":\"me\",\"stack\":1990,\"status\":\"active\"},{\"seat\":4,\"name\":\"carol\",\"stack\":3000,\"status\":\"active\"}],\"hero\":{\"seat\":2}}}"
+    let ids: Vec<str> = []
+    for o in s.handle(msg, 11_000) {
+        if o is .Done(id, _, _, _) { ids.push(id.clone()) }
+    }
+    assert ids == ["h1", "h2"]
+    s.stamp(1_700_000_000_000)
+    let view = s.view("me", 1_700_000_000_000, true)
+    assert !view.contains(r#""at":0,"#)
+}
+
+test "restart mid-hand mends a still-running hand when snapshot pot matches, not when mismatched" {
+    for (pot, expect_done) in [(90i64, true), (500i64, false)] {
+        let s = dealt()
+        let _ = s.seat.seen("t1", 7, 2_000)
+        let kept = s.running(1_000_000)
+        let clock: u64 = 500_000_000
+        let again = Session.new(5000, "u")
+        again.resume(kept, 1_030_000, clock)
+        let _ = again.connected(clock + 5_000)
+        let resync = BACK.replace(r#""pot":90,"#, "\"pot\":$pot,")
+        let _ = again.handle(resync, clock + 5_100)
+        let _ = again.handle(r#"{"type":"player_action","hand_id":"h1","table_seq":8,"seat":2,"name":"me","action":"call","amount":50,"stack_before":1990,"stack_after":1940,"pot":140}"#, clock + 5_200)
+        let _ = again.handle(r#"{"type":"player_action","hand_id":"h1","table_seq":9,"seat":4,"name":"carol","action":"fold","stack_before":2980,"stack_after":2980,"pot":140}"#, clock + 5_300)
+        let _ = again.handle(r#"{"type":"community_cards","hand_id":"h1","table_seq":10,"cards":["7d","Ts","2c"]}"#, clock + 5_400)
+        let ids: Vec<str> = []
+        for o in again.handle(r#"{"type":"hand_result","hand_id":"h1","table_seq":11,"winners":[{"seat":2,"amount":140}],"shown_cards":{"0":["Qh","Qs"],"2":["Ah","Kd"]},"final_stacks":{"0":1940,"2":2080,"4":2980}}"#, clock + 5_500) {
+            if o is .Done(id, _, hole, net) {
+                assert hole == "AhKd" && net == .Some(80)
+                ids.push(id.clone())
+            }
+        }
+        if expect_done {
+            assert ids == ["h1"]
+        } else {
+            assert ids.is_empty()
+        }
+    }
+}
+
+test "already_seated seq=0 resync skips already-saved hands and persists finished across running and recall" {
+    let s = Session.new(5000, "u")
+    s.remember_saved(["h1", "h2"])
+    let _ = s.connected(1_000)
+    let _ = s.handle(r#"{"type":"error","code":"already_seated","table_id":"t1"}"#, 1_100)
+    let ev1 = r#"{"type":"hand_start","hand_id":"h1","table_seq":1,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h1","table_seq":2,"seat":2,"name":"me","action":"fold","stack_before":2000,"stack_after":1990,"pot":30},{"type":"hand_result","hand_id":"h1","table_seq":3,"winners":[{"seat":4,"amount":30}],"final_stacks":{"0":2000,"2":1990,"4":3010}}"#
+    let ev2 = r#"{"type":"hand_start","hand_id":"h2","table_seq":4,"dealer_seat":2,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h2","table_seq":5,"seat":4,"name":"carol","action":"fold","stack_before":3010,"stack_after":3000,"pot":30},{"type":"hand_result","hand_id":"h2","table_seq":6,"winners":[{"seat":0,"amount":30}],"final_stacks":{"0":2020,"2":1990,"4":3000}}"#
+    let ev3 = r#"{"type":"hand_start","hand_id":"h3","table_seq":7,"dealer_seat":4,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h3","table_seq":8,"seat":0,"name":"alice","action":"call","amount":20,"stack_before":2020,"stack_after":2000,"pot":50},{"type":"player_action","hand_id":"h3","table_seq":9,"seat":2,"name":"me","action":"fold","stack_before":1990,"stack_after":1980,"pot":50},{"type":"hand_result","hand_id":"h3","table_seq":10,"winners":[{"seat":4,"amount":50}],"final_stacks":{"0":2000,"2":1980,"4":3020}}"#
+    let msg = "{\"type\":\"resync_response\",\"table_id\":\"t1\",\"to_table_seq\":10,\"replayed_events\":[$ev1,$ev2,$ev3],\"snapshot\":{\"hand_id\":\"\",\"street\":\"idle\",\"dealer_seat\":0,\"big_blind\":20,\"pot\":0,\"seats\":[{\"seat\":0,\"name\":\"alice\",\"stack\":2000,\"status\":\"active\"},{\"seat\":2,\"name\":\"me\",\"stack\":1980,\"status\":\"active\"},{\"seat\":4,\"name\":\"carol\",\"stack\":3020,\"status\":\"active\"}],\"hero\":{\"seat\":2}}}"
+    let ids: Vec<str> = []
+    for o in s.handle(msg, 1_200) {
+        if o is .Done(id, _, _, _) { ids.push(id.clone()) }
+    }
+    assert ids == ["h3"] && s.hands == 1 && s.table.hand.is_none() && s.seat.seq == 10
+    // Persisted through running() -> resume() and view() -> recall().
+    let kept = s.running(1_000_000)
+    let resumed = Session.new(5000, "v")
+    resumed.resume(kept, 1_010_000, 2_000)
+    assert resumed.finished.contains("h1") && resumed.finished.contains("h2") && resumed.finished.contains("h3")
+    let pic = s.view("me", 1_000_000, true)
+    let recalled = Session.new(5000, "w")
+    recalled.recall(pic)
+    assert recalled.finished.contains("h3")
 }

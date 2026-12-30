@@ -7,9 +7,9 @@ pub enum Out {
     Send(str),
     /// Ask the engine, then give the answer to `Session.answer`.
     Think(svan.api.Spot),
-    /// A finished hand, for the opponent model and the hand log, with our cards in it and the chips it
-    /// brought us: the next hand may have begun by the time this is carried out.
-    Done(svan.api.Record, str, Option<i64>),
+    /// A finished hand, for the opponent model and the hand log, with its hand id, our cards in it
+    /// and the chips it brought us: the next hand may have begun by the time this is carried out.
+    Done(str, svan.api.Record, str, Option<i64>),
     /// Look up our season chips and give them to `Session.balance`.
     Balance,
     /// Drop the connection and start over.
@@ -102,6 +102,8 @@ const AUTO_REBUY: str = r#"{"type":"set_auto_rebuy","enabled":true}"#
 const MIN_BUY_IN: i64 = 1000
 /// So many answered turns are remembered: more than a hand has.
 const TURNS: u64 = 32
+/// So many finished hand IDs are remembered across disconnects, restarts, and `seq=0` resyncs.
+const FINISHED: u64 = 256
 /// Below this a bigger stack is worth the hands missed on the way to it.
 const SHORT: i64 = 2500
 /// What tables brought on average in season 19, in simulated chips a hand.
@@ -184,6 +186,14 @@ pub fn Session.recall(mut s: Session, view: str) {
     let called = str_of(v, "bot")
     if !called.is_empty() { s.called = called }
     s.recall_counts(v)
+    // Remember recently finished hands from the live view in case the running-hand file is absent.
+    let recent_ids: Vec<str> = []
+    let ri = s.recent.len()
+    while ri > 0 {
+        ri -= 1
+        recent_ids.push(s.recent[ri].id.clone())
+    }
+    s.remember_saved(recent_ids)
     // Turns answered before the restart stay answered even if the running-hand file is lost:
     // the view is rewritten every loop iteration, the running hand at most every few seconds.
     for item in list_of(v, "answered") {
@@ -217,6 +227,16 @@ struct Running {
     /// Turn keys (`hand|token`) already answered on earlier lines. A restarted program must not
     /// answer one of these again when the venue sends the turn once more after the reconnect.
     answered: Vec<str> = [],
+    /// Hand IDs already finished and saved on earlier lines, so a `seq=0` resync skips them.
+    finished: Vec<str> = [],
+}
+
+/// Records hand IDs that are already finished/saved, oldest first, capped at `FINISHED`.
+pub fn Session.remember_saved(mut s: Session, ids: Vec<str>) {
+    for id in ids {
+        if !id.is_empty() && !s.finished.contains(id) { s.finished.push(id.clone()) }
+    }
+    s.finished = keep_last(std.mem.take(mut s.finished), FINISHED)
 }
 
 /// The venue holds a seat for two minutes. What is older is of no use.
@@ -229,7 +249,7 @@ pub fn Session.running(s: Session, now: i64) -> str {
     let answered: Vec<str> = []
     for key in s.before { answered.push(key.clone()) }
     for key in s.answered { answered.push(key.clone()) }
-    std.json.encode(Running { at: now, id: s.seat.table.clone(), seq: s.seat.seq, table: s.table.clone(), answered })
+    std.json.encode(Running { at: now, id: s.seat.table.clone(), seq: s.seat.seq, table: s.table.clone(), answered, finished: s.finished.clone() })
 }
 
 /// Goes on in the hand we were restarted in, as after a lost connection: the venue is asked only for what
@@ -245,6 +265,7 @@ pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
     s.seat.last_seen = if clock > age { clock - age } else { 0 }
     s.table = r.table.clone()
     if r.table.hand is .Some(h) { s.hole = h.hole.clone() }
+    s.remember_saved(r.finished)
     // Turns answered before the restart stay answered, as after a lost connection (older
     // running-hand entries go before what `recall` took from the newer live view).
     let merged = r.answered.clone()
@@ -435,8 +456,9 @@ priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out>
         s.sync_profile()
     }
     if kind == "hand_result" {
-        if s.finished.len() >= TURNS { let _ = s.finished.remove(0) ?? "" }
-        s.finished.push(str_of(m, "hand_id"))
+        let hid = str_of(m, "hand_id")
+        if !hid.is_empty() && !s.finished.contains(hid) { s.finished.push(hid) }
+        s.finished = keep_last(std.mem.take(mut s.finished), FINISHED)
     }
     let out = if kind == "hand_result" { s.hand_result(m) } else { s.lobby_event(kind, m, now) }
     if kind == "hand_result" || kind == "table_joined" || kind == "player_joined" { out.append_move(s.make_room(now)) }
@@ -541,10 +563,10 @@ priv fn Session.stale(s: Session, kind: str, hand_id: str) -> bool {
     if kind == "hand_start" {
         // A hand we only adopted from a table_state has no start yet: the start is still news.
         let started = if s.table.hand is .Some(h) { h.from_start } else { false }
-        return hand_id.is_empty() || hand_id == s.table.done || (hand_id == current && started)
+        return hand_id.is_empty() || hand_id == s.table.done || s.finished.contains(hand_id) || (hand_id == current && started)
     }
     if kind == "player_action" || kind == "hole_cards" || kind == "community_cards" || kind == "hand_result" {
-        let done_hit = hand_id == s.table.done || (kind == "hand_result" && s.finished.contains(hand_id))
+        let done_hit = hand_id == s.table.done || s.finished.contains(hand_id)
         return hand_id.is_empty() || (!current.is_empty() && hand_id != current) || done_hit
     }
     // A late picture of a finished hand must not take the running one's place.
@@ -574,6 +596,7 @@ priv fn Session.table_event(mut s: Session, kind: str, m: std.json.Value) {
 priv fn Session.hand_result(mut s: Session, m: std.json.Value) -> Vec<Out> {
     s.turn = .None
     let .Some(record) = s.table.hand_result(m) else { return [] }
+    let id = s.table.done.clone()
     s.last_net = s.won(m, record)
     let net = s.last_net ?? 0
     s.hands += 1
@@ -582,7 +605,7 @@ priv fn Session.hand_result(mut s: Session, m: std.json.Value) -> Vec<Out> {
     s.here_net += net
     s.result = result_json(net, record)
     s.remember(net, m, record)
-    [Out.Done(record, s.hole_text(), s.last_net)]
+    [Out.Done(id, record, s.hole_text(), s.last_net)]
 }
 
 /// Chips we won or lost in a finished hand; 0 when we were not in it.
@@ -700,21 +723,24 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     let last_seq = known
     for e in events {
         let kind = str_of(e, "type")
-        if !replayable(kind) || s.stale(kind, str_of(e, "hand_id")) { continue }
         let seq = int_of(e, "table_seq") ?? 0
-        if seq > 0 && seq <= known { continue }
         if seq > last_seq { last_seq = seq }
+        if !replayable(kind) || s.stale(kind, str_of(e, "hand_id")) { continue }
+        if seq > 0 && seq <= known { continue }
         s.seat.played(now)
         s.table_event(kind, e)
         // It ended while we were away, at a restart most often: it counts like any other. One we did
         // not follow from its start, or whose actions miss chips of the pot, is left out.
         if kind == "hand_result" {
-            s.finished.push(str_of(e, "hand_id"))
+            let hid = str_of(e, "hand_id")
+            if !hid.is_empty() && !s.finished.contains(hid) { s.finished.push(hid) }
+            s.recollect()
+            if s.hole.is_empty() { if s.table.hand is .Some(h) { s.hole = h.hole.clone() } }
             s.table.mend()
             ended.append_move(s.hand_result(e))
         }
     }
-    s.finished = keep_last(std.mem.take(mut s.finished), TURNS)
+    s.finished = keep_last(std.mem.take(mut s.finished), FINISHED)
     let hand_id = str_of(snapshot, "hand_id")
     let id = if hand_id.is_empty() { str_of(m, "hand_id") } else { hand_id }
     s.table.state(snapshot, id)
@@ -728,6 +754,9 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
             h.broken = true
             s.table.hand = .Some(h)
         }
+    } else {
+        // A still-running hand mends here once its replayed actions account for the snapshot pot.
+        s.table.mend()
     }
     if s.seat.table == table_id {
         s.seat.seq = std.num.max(s.seat.seq, newest)

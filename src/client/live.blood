@@ -62,6 +62,10 @@ struct Player {
     kept_at: u64 = 0,
     /// Answers sent since the running hand was last kept, as `Session.sent` stood then.
     kept_sent: u64 = 0,
+    /// Number of known hole cards when the running hand was last kept (hole_cards carries no table_seq).
+    kept_hole: u64 = 0,
+    /// Recent hand IDs already persisted to `hands-<bot>.jsonl`, preventing duplicate appends.
+    saved_ids: Vec<str> = [],
     /// Our number in the crew.
     i: u64 = 0,
     bot: Bot,
@@ -121,6 +125,10 @@ fn Player.remember_with(mut p: Player, boards_idx: svan.engine.AtlasIndex, board
     }
     p.behind = true
     p.catch_up_with(boards_idx, boards_raw)
+    // Seed already-saved hand IDs from our own log before recalling the live view / running hand.
+    let saved = saved_hand_ids("${p.cfg.data_dir}/hands-${p.bot.name}.jsonl", FINISHED)
+    p.saved_ids = saved.clone()
+    p.session.remember_saved(saved)
     // Nothing has been published yet, so this is still the last picture before the restart.
     p.session.recall(std.sys.Fs.read_text(p.view_path()) ?? "")
     p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000, now_ms())
@@ -151,16 +159,19 @@ priv fn Player.caught_up(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.s
 
 priv fn Player.running_path(p: Player) -> str { "${p.cfg.data_dir}/running-${p.bot.name}.json" }
 
-/// Keeps the running hand on disk, when something in it is new, an answer was sent since, or five
-/// seconds passed. The sent count matters: answered turns are kept with the hand, so a restart
-/// right after answering must not offer the venue the same turn twice.
-priv fn Player.keep_running(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+/// Keeps the running hand on disk, when something in it is new, our hole cards arrived, an answer
+/// was sent since, five seconds passed, or `force` is set (shutdown/disconnect). The sent count
+/// matters: answered turns are kept with the hand, so a restart right after answering must not offer
+/// the venue the same turn twice.
+priv fn Player.keep_running(mut p: Player, force: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let seq = if p.session.seat.table.is_empty() { -1 } else { p.session.seat.seq }
     let now = now_ms()
     let sent = p.session.sent
-    if sent == p.kept_sent && seq == p.kept_seq && (seq < 0 || now - p.kept_at < 5_000) { return }
+    let hole_len = p.session.hole.len()
+    if !force && hole_len == p.kept_hole && sent == p.kept_sent && seq == p.kept_seq && (seq < 0 || now - p.kept_at < 5_000) { return }
     p.kept_seq = seq
     p.kept_sent = sent
+    p.kept_hole = hole_len
     p.kept_at = now
     let text = p.session.running(std.sys.Clock.wall().ns / 1_000_000)
     try { replace_private(p.running_path(), text, false)? } catch { e => say(p.bot.name, "running hand: $e") }
@@ -245,6 +256,7 @@ pub fn run_bot_with(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.At
                 // The newest reason, unless the venue itself just gave one.
                 if p.session.trouble.is_empty() { p.session.trouble = why.clone() }
                 p.publish(false)
+                p.keep_running(true)
                 p.save()
                 say(p.bot.name, "connection ended: $why")
                 let end: End = if why == "resting" { .Resting } else if p.session.needs_pro { .NeedsPro } else if p.session.auth_failed { .BadKey } else { .Lost }
@@ -308,9 +320,12 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
         outs = []
         // After every message and timer, so at least every five seconds.
         p.publish(true)
-        p.keep_running()
+        p.keep_running(false)
         // The venue holds our seat for two minutes, so a restart carries on.
-        if asked_to_stop(stop) { return "stopping" }
+        if asked_to_stop(stop) {
+            p.keep_running(true)
+            return "stopping"
+        }
         // Pro has run out, or the owner paused us. Not in the middle of a hand; the venue gives the chips back by itself.
         if p.session.table.hand.is_none() && (!may_play(crew, p.i) || paused(p.cfg.data_dir)) { return "resting" }
         let now = std.sys.Clock.now()
@@ -420,8 +435,8 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
                         next.append_move(answer)
                     }
                 },
-                .Done(record, hole, net) => {
-                    p.finished(move record, hole, net, boards_idx, boards_raw)
+                .Done(id, record, hole, net) => {
+                    p.finished(id, move record, hole, net, boards_idx, boards_raw)
                     // Only what is known of everyone in public goes into this.
                     let worth = p.engine.table_worth(p.session.others(), p.session.stack())
                     next.append_move(p.session.weigh(worth, now_ms()))
@@ -441,18 +456,25 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
     .None
 }
 
-priv fn Player.finished(mut p: Player, move record: svan.api.Record, hole: str, net: Option<i64>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+fn Player.finished(mut p: Player, id: str, move record: svan.api.Record, hole: str, net: Option<i64>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let path = "${p.cfg.data_dir}/hands-${p.bot.name}.jsonl"
-    let from = Source { id: p.session.table.done.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: hole.clone(), net }
-    // From the log we learn our own hand and what the others have seen meanwhile.
-    try {
-        history_append(path, record, from)?
-        p.catch_up_with(boards_idx, boards_raw)
-    } catch {
-        e => {
-            say(p.bot.name, "hand log: $e")
-            p.engine.learn_with(record, boards_idx, boards_raw)
-        },
+    let already = !id.is_empty() && p.saved_ids.contains(id)
+    if !already {
+        let from = Source { id: id.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: hole.clone(), net }
+        // From the log we learn our own hand and what the others have seen meanwhile.
+        try {
+            history_append(path, record, from)?
+            if !id.is_empty() {
+                p.saved_ids.push(id.clone())
+                p.saved_ids = keep_last(std.mem.take(mut p.saved_ids), FINISHED)
+            }
+            p.catch_up_with(boards_idx, boards_raw)
+        } catch {
+            e => {
+                say(p.bot.name, "hand log: $e")
+                p.engine.learn_with(record, boards_idx, boards_raw)
+            },
+        }
     }
     p.trim_logs()
     p.session.stamp(std.sys.Clock.wall().ns / 1_000_000)

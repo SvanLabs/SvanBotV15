@@ -110,3 +110,54 @@ priv fn cut_off(path: str, len: u64) -> bool needs { std.sys.Fs } fails { std.sy
     let last = std.bytes.Bytes.new()
     std.sys.Fs.read_at(fd, len - 1, 1, mut last)? == 1 && last.view_of()[0] != 10
 }
+
+/// Reads up to `limit` unique hand IDs from the tail of `path` (oldest-to-newest).
+/// Returns `[]` when the file is missing or unreadable; skips partial and corrupt lines.
+pub fn saved_hand_ids(path: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    if limit == 0 { return [] }
+    let tail_cap: u64 = 262_144
+    let start: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        if size == 0 { return [] }
+        start = if size > tail_cap { size - tail_cap } else { 0 }
+        let pos = start
+        while pos < size {
+            let have = buf.view_of().len
+            if have >= tail_cap { break }
+            let got = std.sys.Fs.read_at(fd, pos, std.num.min(size - pos, tail_cap - have), mut buf)?
+            if got == 0 { break }
+            pos += got
+        }
+    } catch { std.sys.IoError { .. } => return [] }
+    let b = buf.view_of()
+    let from: u64 = 0
+    // Reading from the middle of the file starts mid-line: discard up to the first newline.
+    let skip_first = start > 0
+    let out: Vec<str> = []
+    for i in 0u64..b.len {
+        if b[i] != 10 { continue }
+        if skip_first {
+            skip_first = false
+            from = i + 1
+            continue
+        }
+        let line = std.text.from_utf8_slice(b[from..i]) ?? ""
+        from = i + 1
+        if line.is_empty() { continue }
+        let id = std.json.Cursor.new(line).str_or("id", "") ?? ""
+        if !id.is_empty() && !out.contains(id) { out.push(id) }
+    }
+    // Also accept a complete trailing JSON line without a newline when it isn't split at `start`.
+    if !skip_first && from < b.len {
+        let line = std.text.from_utf8_slice(b[from..b.len]) ?? ""
+        if !line.is_empty() {
+            let id = std.json.Cursor.new(line).str_or("id", "") ?? ""
+            if !id.is_empty() && !out.contains(id) { out.push(id) }
+        }
+    }
+    keep_last(move out, limit)
+}

@@ -53,3 +53,31 @@ test "a line cut short by a power cut costs no other line" {
         }
     }
 }
+
+test "saved_hand_ids reads unique tail ids, skips corrupt lines, handles missing file and tail cutoff" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing = "${dir.path()}/none.jsonl"
+        assert saved_hand_ids(missing, 10).is_empty()
+        let path = "${dir.path()}/hands-me.jsonl"
+        let r = svan.api.Record { button: 0, big_blind: 20, players: [], board: [], acts: [], shown: [], winners: [] }
+        history_append(path, r, Source { id: "h1" })?
+        history_append(path, r, Source { id: "h2" })?
+        history_append(path, r, Source { id: "h1" })?
+        assert saved_hand_ids(path, 10) == ["h1", "h2"]
+        assert saved_hand_ids(path, 1) == ["h2"]
+        let with_noise = "${std.sys.Fs.read_text(path)?}not json\n{\"id\":\"h3\"}\n"
+        std.sys.write_text(path, with_noise)?
+        assert saved_hand_ids(path, 10) == ["h1", "h2", "h3"]
+        // Exceed 256 KiB tail window so the read starts mid-line; first partial line is skipped.
+        let big = "${dir.path()}/big.jsonl"
+        let pad = std.bytes.Bytes.new()
+        let chunk = "{\"id\":\"old-split-line\",\"pad\":\""
+        pad.push_str(chunk)
+        for _ in 0..270_000u64 { pad.push_byte(120) }
+        pad.push_str("\"}\n{\"id\":\"keep-a\"}\n{\"id\":\"keep-b\"}\n")
+        std.sys.write_text(big, pad.to_str()?)?
+        assert saved_hand_ids(big, 10) == ["keep-a", "keep-b"]
+    }
+}
