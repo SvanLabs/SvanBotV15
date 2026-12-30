@@ -31,7 +31,11 @@ if (Test-Path $envFile) {
 function Is-PersonalData([string]$p) {
     if (-not $p) { return $false }
     $full = [System.IO.Path]::GetFullPath($p)
-    if ($dataDir -and ($full.TrimEnd('\') + '\').StartsWith($dataDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($dataDir) {
+        $fullSlash = $full.TrimEnd('\') + '\'
+        $dataSlash = $dataDir.TrimEnd('\') + '\'
+        if ($fullSlash.StartsWith($dataSlash, [StringComparison]::OrdinalIgnoreCase) -or $dataSlash.StartsWith($fullSlash, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
     if (Test-Path $full -PathType Container) {
         foreach ($pat in "hands-*.jsonl", "decisions-*.jsonl", "players-*.book", "web-key") {
             if (Get-ChildItem -Path $full -Filter $pat -ErrorAction SilentlyContinue) { return $true }
@@ -66,7 +70,7 @@ if (-not $Yes) {
 }
 
 Get-Process -Name "svan", "svan-web" -ErrorAction SilentlyContinue | ForEach-Object {
-    try { if ($_.Path -and $_.Path.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) { $_ | Stop-Process } } catch {}
+    try { if ($_.Path -and $_.Path.StartsWith($Prefix.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $_ | Stop-Process } } catch {}
 }
 
 $manifest = Join-Path $Prefix "install-manifest.txt"

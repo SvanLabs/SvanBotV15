@@ -83,9 +83,20 @@ pub layer Live(key: str, data: str): http.Exchange needs { http.App, http.SseHub
 pub struct Told {
     priv files: Vec<str> = [],
     priv bots: Vec<Vec<str>> = [[], []],
+    priv names: Vec<str> = [],
     priv rest: Vec<str> = ["", ""],
     priv known: Known = Known {},
     priv looked: i64 = 0,
+}
+
+priv fn bot_names(files: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in files {
+        let b = try { std.json.decode<Bot>(text)? } catch { std.json.Bad { .. } => continue }
+        if !b.bot.is_empty() && !out.contains(b.bot) { out.push(b.bot) }
+    }
+    out.sort()
+    out
 }
 
 /// One message: its kind, and what it says.
@@ -128,6 +139,18 @@ pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<
     for i in 0..2u64 {
         if t.bots[i].len() > files.len() { t.bots[i].truncate(files.len()) }
     }
+    let cur_names = bot_names(files.view_of())
+    let dropped = false
+    for old in t.names {
+        if !cur_names.contains(old) { dropped = true; break }
+    }
+    if dropped {
+        let payload = "{\"now\":$now,\"names\":${std.json.encode(cur_names)}}"
+        for i in 0..2u64 {
+            out.push(News { topic: TOPICS[i].clone(), kind: "bots", text: payload.clone() })
+        }
+    }
+    t.names = cur_names
     t.files = move files
     out
 }
@@ -138,7 +161,7 @@ pub fn pulse(data: str, up: Updates) needs { std.sys.Fs, std.sys.Clock, http.Sse
     let owners: Vec<str> = []
     while !std.tasks.scope_cancelled() {
         let now = wall_ms()
-        if told.due(now) || owners.is_empty() { owners = active_owner_topics(data, now) }
+        if told.due(now) { owners = active_owner_topics(data, now) }
         if http.SseHub.subscriber_count(TOPICS[0]) == 0 && owners.is_empty() {
             told = Told {}
             std.sys.Clock.sleep(std.time.millis(DOZE_MS))

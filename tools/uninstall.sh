@@ -101,6 +101,9 @@ is_personal_data() {
         case "$p/" in
             "$DATA_DIR/"*) return 0 ;;
         esac
+        case "$DATA_DIR/" in
+            "$p/"*) return 0 ;;
+        esac
     fi
     if [ -d "$p" ]; then
         for hit in "$p"/hands-*.jsonl "$p"/decisions-*.jsonl "$p"/players-*.book "$p"/secrets/keys "$p"/web-key; do
@@ -202,6 +205,7 @@ if [ -f "$MANIFEST" ]; then
                 fi
                 if [ -n "$DATA_DIR" ]; then
                     case "$target/" in "$DATA_DIR/"*) continue ;; esac
+                    case "$DATA_DIR/" in "$target/"*) continue ;; esac
                 fi
                 rm -f "$target"
                 ;;

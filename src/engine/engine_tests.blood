@@ -97,7 +97,7 @@ test "the number of workers changes nothing but the time" {
         for workers in [1u64, 3, 8] {
             let e = Engine.new()
             e.patience_ms = 60_000
-            let _ = e.decide_wide(spot, workers)
+            let _ = e.decide_wide_with(spot, workers, AtlasIndex.empty(), b"")
             assert e.samples() > 0
             if first.is_empty() { first = e.options() }
             assert e.options() == first
@@ -156,12 +156,13 @@ test "a board of one or two cards gets a safe answer" {
 
 test "invalid boards (too long, duplicate, overlapping hole, out-of-range card) are rejected" {
     let e = Engine.new()
-    assert e.follow(spot_of("AsAh", "2c3d4h5s6c7d", [], 0, 200, 2000)).is_none()
-    assert e.follow(spot_of("AsAh", "2c2c4h", [], 0, 200, 2000)).is_none()
-    assert e.follow(spot_of("AsAh", "As3d4h", [], 0, 200, 2000)).is_none()
+    let empty = AtlasIndex.empty()
+    assert e.follow_with(spot_of("AsAh", "2c3d4h5s6c7d", [], 0, 200, 2000), empty, b"").is_none()
+    assert e.follow_with(spot_of("AsAh", "2c2c4h", [], 0, 200, 2000), empty, b"").is_none()
+    assert e.follow_with(spot_of("AsAh", "As3d4h", [], 0, 200, 2000), empty, b"").is_none()
     let bad = spot_of("AsAh", "", [], 0, 200, 2000)
     bad.board = [0u8, 1u8, 52u8]
-    assert e.follow(bad).is_none()
+    assert e.follow_with(bad, empty, b"").is_none()
 }
 
 test "a name with a tab or a line break is left out, and no other player is made up from it" {
@@ -188,7 +189,7 @@ test "a clear choice is made at once, a close one is thought about longer" {
 test "an opponent who can hold no cards at all gets us a safe answer, not a guess" {
     let e = Engine.new()
     let c = e.brain.combos.of(50, 51)
-    let .Some(k) = e.follow(spot_of("AsAh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 90 }], 80, 180, 2000)) else { assert false; return }
+    let .Some(k) = e.follow_with(spot_of("AsAh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 90 }], 80, 180, 2000), AtlasIndex.empty(), b"") else { assert false; return }
     let row = (1 - k.g.t.actor) * COMBOS
     for h in 0..COMBOS { k.weight[row + h] = 0.0 }
     let t = e.brain.think(k, c, ROUND, 1)
@@ -202,31 +203,32 @@ test "an opponent who can hold no cards at all gets us a safe answer, not a gues
 test "ThinkScratch reuses buffers with fewer steady-state allocations and reclaims past high-water" {
     let e = Engine.new()
     let c = e.brain.combos.of(50, 51)
-    let .Some(k) = e.follow(spot_of("AsAh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 90 }], 80, 180, 2000)) else { assert false; return }
+    let empty = AtlasIndex.empty()
+    let .Some(k) = e.follow_with(spot_of("AsAh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 90 }], 80, 180, 2000), empty, b"") else { assert false; return }
     let scratch = ThinkScratch.sized(k.g.t.street)
     let effort = Effort { boards: 4, samples: 40, runs: 2 }
     // Warm up scratch once.
-    let w = e.brain.think_with(k, c, effort, 7, mut scratch)
+    let w = e.brain.think_with_atlas(k, c, effort, 7, mut scratch, empty, b"")
     assert w.samples > 0
     // Steady-state reuse produces identical output with fewer heap allocations than fresh think.
     let a0 = std.perf.heap_allocs()
-    let r1 = e.brain.think_with(k, c, effort, 9, mut scratch)
+    let r1 = e.brain.think_with_atlas(k, c, effort, 9, mut scratch, empty, b"")
     let reused_allocs = std.perf.heap_allocs() - a0
     let a1 = std.perf.heap_allocs()
     let r2 = e.brain.think(k, c, effort, 9)
     let fresh_allocs = std.perf.heap_allocs() - a1
     assert r1.samples == r2.samples && r1.best == r2.best && r1.chips[r1.best] == r2.chips[r2.best]
     assert reused_allocs < fresh_allocs
-    // High-water reclaim resets peak tracker cleanly when oversized.
+    // High-water reset clears peak tracker cleanly when oversized.
     scratch.trees[0].peak_forks = HIGH_WATER_FORKS + 1
-    scratch.reclaim(k.g.t.street)
+    scratch.trees[0].reset(k.g.t.street)
     assert scratch.trees[0].peak_forks == 0
 }
 
 test "no cards are ruled out by what a player does, however odd it is for them" {
     let e = Engine.new()
     let shove = svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 1990 }
-    let .Some(k) = e.follow(spot_of("AsAh", "", [shove], 1980, 0, 0)) else { assert false; return }
+    let .Some(k) = e.follow_with(spot_of("AsAh", "", [shove], 1980, 0, 0), AtlasIndex.empty(), b"") else { assert false; return }
     let row = (1 - k.g.t.actor) * COMBOS
     let least = k.weight[row]
     let most = k.weight[row]
@@ -300,4 +302,23 @@ test "no raise is weighed that nobody could answer" {
         let thought = Thought.open(t, 0, 0)
         assert (thought.count > 2) == raises && thought.facing
     }
+}
+
+test "read_hand rejects out-of-range seat, winner, and button before u8 cast" {
+    let bad_seat = LINE.replace("[0,\"a\"", "[256,\"a\"")
+    assert (try svan.engine.read_hand(bad_seat)) is .Err(_)
+    let bad_act = LINE.replace("[[3,\"r\"", "[[256,\"r\"")
+    assert (try svan.engine.read_hand(bad_act)) is .Err(_)
+    let bad_winner = LINE.replace("\"won\":[1]", "\"won\":[256]")
+    assert (try svan.engine.read_hand(bad_winner)) is .Err(_)
+    let bad_btn = LINE.replace("\"btn\":0", "\"btn\":256")
+    assert (try svan.engine.read_hand(bad_btn)) is .Err(_)
+}
+
+test "Engine.refine false runs only the baseline round and returns a valid move" {
+    let e = Engine.new()
+    e.refine = false
+    let mv = e.decide(spot_of("AsAh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 90 }], 80, 180, 2000))
+    assert !(mv is .Fold)
+    assert e.samples() > 0 && e.samples() <= e.round.samples
 }

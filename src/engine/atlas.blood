@@ -2,24 +2,87 @@
 ///
 /// Suits are worth the same, so boards that differ only in which suit is which share a row: 1,755
 /// flops, 16,432 turns and 134,459 rivers stand for all of them. How hands may end up comes from
-/// every way to finish the board, where `Combos.promise` tries a few at random. That is 400 MB of
-/// memory for what took nearly all of the time of a decision before the flop and on it.
+/// every way to finish the board, where `Combos.promise` tries a few at random. That is 450 MB
+/// mapped read-only from disk once and shared across all bots through the OS page cache.
 namespace svan.engine
 
 /// Flops, turns and rivers when suits are worth the same.
 pub const BOARDS: [u64; 3] = [1755, 16432, 134459]
 /// Ways to put the four suits in another order.
 const TURNS: u64 = 24
+/// First bytes of a file that holds an atlas. A change to what a row means needs another number.
+const MARK: u64 = 0x31534c5441564e53
+/// Rows moved between file and memory at a time when writing.
+const BLOCK: u64 = 2048
 
-pub struct Atlas {
+/// Byte offsets of the five sections (`best[0]`, `best[1]`, `now[0]`, `now[1]`, `now[2]`) after
+/// the 8-byte `MARK` header, and the total file size in bytes.
+fn atlas_offsets() -> ([u64; 5], u64) {
+    let offsets: [u64; 5] = [0u64; 5]
+    let at: u64 = 8
+    for part in 0..5u64 {
+        offsets[part] = at
+        let street = if part < 2 { part } else { part - 2 }
+        at += BOARDS[street] * COMBOS * 2
+    }
+    (offsets, at)
+}
+
+/// Non-linear lookup index over the mapped atlas bytes. Safe to borrow across scoped `fork`s and
+/// worker pools while the owning scope holds the `std.ReadMap`.
+pub struct AtlasIndex {
     /// Per street the boards in order, each as its four suits from high to low.
     priv keys: [Vec<u64>; 3]
-    /// Per street a row of 1326 for each board: by how a hand may end up (not for the river, where
-    /// it is the same), and by what it makes. In half steps: hands beaten twice, equal ones once.
-    priv best: [Vec<u16>; 2]
-    priv now: [Vec<u16>; 3]
     /// For each order of the suits: where every hand goes.
     priv moved: Vec<u16>
+    priv offsets: [u64; 5]
+}
+
+pub fn AtlasIndex.empty() -> AtlasIndex {
+    AtlasIndex { keys: [[], [], []], moved: [], offsets: [0u64; 5] }
+}
+
+/// Every hand's place on `board` in 0..1 from the mapped bytes `raw`, as `Order.shares` gives it.
+pub fn AtlasIndex.shares(a: AtlasIndex, raw: [u8], board: u64, ends: bool, mut out: [f32]) {
+    let cards = board.popcount()
+    let street = cards - 3
+    let (key, turn) = standard(board)
+    let row = find_key(a.keys[street].view_of(), key) * COMBOS
+    let all = 1.0 / ((52 - cards) * (51 - cards) / 2).to_f32()
+    let to = a.moved.view_of()[turn * COMBOS..(turn + 1) * COMBOS]
+    let part = if ends && street < 2 { street } else { 2 + street }
+    let base = a.offsets[part] + row * 2
+    for h in 0..COMBOS { out[h] = std.bytes.load_u16_le(raw, base + to[h].to_u64() * 2).to_f32() * 0.5 * all }
+}
+
+pub linear struct Atlas {
+    priv index: AtlasIndex
+    /// Read-only mapping (or packed bytes before writing) of `MARK` + `best[0..2]` + `now[0..3]`.
+    priv map: std.ReadMap
+}
+
+/// Non-linear working copy used while computing rows across worker threads.
+struct AtlasBuild {
+    keys: [Vec<u64>; 3]
+    best: [Vec<u16>; 2]
+    now: [Vec<u16>; 3]
+    moved: Vec<u16>
+}
+
+pub fn Atlas.empty() -> Atlas {
+    Atlas { index: AtlasIndex.empty(), map: std.ReadMap.empty() }
+}
+
+pub fn Atlas.is_empty(a: Atlas) -> bool { a.map.len() == 0 }
+
+pub fn Atlas.into_parts(move a: Atlas) -> (AtlasIndex, std.ReadMap) {
+    let Atlas { index, map } = move a
+    (move index, move map)
+}
+
+pub fn Atlas.close(move a: Atlas) {
+    let Atlas { map, .. } = move a
+    std.ReadMap.close(move map) ?? ()
 }
 
 /// The board with its suits from high to low, and which of the `TURNS` orders does that.
@@ -108,9 +171,20 @@ fn row_of(c: Combos, board: u64, score: (u64) -> u64) -> Vec<u16> {
     out
 }
 
+@inline
+fn find_key(keys: [u64], key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = keys.len
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if keys[mid] <= key { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
 /// How hands may end up: the mean over all ways to finish the board of the squared share of hands
 /// beaten, so hands that can become very good count for more. Whole numbers, so ties are ties.
-fn Atlas.promise(a: Atlas, c: Combos, board: u64) -> Vec<u16> {
+fn promise_row(keys2: [u64], moved: [u16], c: Combos, board: u64, river_at: (u64) -> u64) -> Vec<u16> {
     let sum: Vec<u64> = Vec.filled(COMBOS, 0u64)
     let missing = 5 - board.popcount()
     for x in 0..52u64 {
@@ -120,10 +194,10 @@ fn Atlas.promise(a: Atlas, c: Combos, board: u64) -> Vec<u16> {
             let two = if missing == 2 { svan.poker.card_bit(y.to_u8()) } else { 0u64 }
             if board & two != 0 { continue }
             let (key, turn) = standard(board | one | two)
-            let from = a.find(2, key) * COMBOS
+            let from = find_key(keys2, key) * COMBOS
             let to = turn * COMBOS
             for h in 0..COMBOS {
-                let v = a.now[2][from + a.moved[to + h].to_u64()].to_u64()
+                let v = river_at(from + moved[to + h].to_u64())
                 sum[h] += v * v
             }
         }
@@ -131,14 +205,18 @@ fn Atlas.promise(a: Atlas, c: Combos, board: u64) -> Vec<u16> {
     row_of(c, board, { h => sum[h] })
 }
 
-/// The row of board `i` of a street: how hands may end up, or what they make.
-fn Atlas.work_out(a: Atlas, c: Combos, street: u64, i: u64, ends: bool) -> Vec<u16> {
+/// The row of board `i` of a street during building: how hands may end up, or what they make.
+fn AtlasBuild.work_out(a: AtlasBuild, c: Combos, street: u64, i: u64, ends: bool) -> Vec<u16> {
     let board = a.keys[street][i]
-    if ends { a.promise(c, board) } else { row_of(c, board, { h => svan.poker.evaluate(board | c.mask[h]).to_u64() }) }
+    if ends {
+        promise_row(a.keys[2].view_of(), a.moved.view_of(), c, board, { idx => a.now[2][idx].to_u64() })
+    } else {
+        row_of(c, board, { h => svan.poker.evaluate(board | c.mask[h]).to_u64() })
+    }
 }
 
 /// All rows of a street, on all cores.
-fn Atlas.rows(a: Atlas, c: Combos, street: u64, ends: bool) -> Vec<u16> needs { std.tasks.Tasks } {
+fn AtlasBuild.rows(a: AtlasBuild, c: Combos, street: u64, ends: bool) -> Vec<u16> needs { std.tasks.Tasks } {
     let count = a.keys[street].len()
     let jobs: Vec<u64> = []
     for i in 0..(count + 31) / 32 { jobs.push(i * 32) }
@@ -153,47 +231,33 @@ fn Atlas.rows(a: Atlas, c: Combos, street: u64, ends: bool) -> Vec<u16> needs { 
 }
 
 pub fn Atlas.new(c: Combos) -> Atlas needs { std.tasks.Tasks } {
-    let a = Atlas { keys: [boards(3), boards(4), boards(5)], best: [[], []], now: [[], [], []], moved: moves(c) }
+    let b = AtlasBuild { keys: [boards(3), boards(4), boards(5)], best: [[], []], now: [[], [], []], moved: moves(c) }
     for s in 0..3u64 {
-        let made = a.rows(c, s, false)
-        a.now[s] = move made
+        let made = b.rows(c, s, false)
+        b.now[s] = move made
     }
     for s in 0..2u64 {
-        let ends = a.rows(c, s, true)
-        a.best[s] = move ends
+        let ends = b.rows(c, s, true)
+        b.best[s] = move ends
     }
-    a
-}
-
-/// The row of a standard board.
-@inline
-fn Atlas.find(a: Atlas, street: u64, key: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = a.keys[street].len()
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2
-        if a.keys[street][mid] <= key { lo = mid } else { hi = mid }
+    let (offsets, total) = atlas_offsets()
+    let buf = std.bytes.Bytes.with_capacity(total)
+    buf.push_u64_le(MARK)
+    for part in 0..5u64 {
+        let rows: [u16] = if part < 2 { b.best[part].view_of() } else { b.now[part - 2].view_of() }
+        for v in rows { buf.push_u16_le(v) }
     }
-    lo
+    Atlas {
+        index: AtlasIndex { keys: move b.keys, moved: move b.moved, offsets },
+        map: std.ReadMap.from_bytes(move buf),
+    }
 }
 
 /// Every hand's place on `board` in 0..1, as `Order.shares` gives it: by how it may end up with
 /// `ends`, else by what it makes.
 pub fn Atlas.shares(a: Atlas, board: u64, ends: bool, mut out: [f32]) {
-    let cards = board.popcount()
-    let street = cards - 3
-    let (key, turn) = standard(board)
-    let row = a.find(street, key) * COMBOS
-    let all = 1.0 / ((52 - cards) * (51 - cards) / 2).to_f32()
-    let to = a.moved.view_of()[turn * COMBOS..(turn + 1) * COMBOS]
-    let from = if ends && street < 2 { a.best[street].view_of()[row..row + COMBOS] } else { a.now[street].view_of()[row..row + COMBOS] }
-    for h in 0..COMBOS { out[h] = from[to[h].to_u64()].to_f32() * 0.5 * all }
+    a.index.shares(a.map.view_of(), board, ends, mut out)
 }
-
-/// First bytes of a file that holds an atlas. A change to what a row means needs another number.
-const MARK: u64 = 0x31534c5441564e53
-/// Rows moved between file and memory at a time.
-const BLOCK: u64 = 2048
 
 /// The atlas as the bytes of a file, 450 MB: the mark, then every row of `best` and `now`.
 /// Which boards they are for follows from their order.
@@ -204,17 +268,17 @@ pub fn Atlas.write(a: Atlas, path: str) needs { std.sys.Fs } fails { std.sys.IoE
     {
         let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), std.sys.OpenHow.Truncate, 420)?
         defer std.sys.Fs.close_quiet(move fd)
-        let head = std.bytes.Bytes.new()
-        head.push_u64_le(MARK)
-        std.sys.Fs.write_all(fd, head.view_of())?
-        for part in 0..5u64 {
-            let rows: [u16] = if part < 2 { a.best[part].view_of() } else { a.now[part - 2].view_of() }
+        let raw = a.map.view_of()
+        if raw.len == 0 {
+            let head = std.bytes.Bytes.new()
+            head.push_u64_le(MARK)
+            std.sys.Fs.write_all(fd, head.view_of())?
+        } else {
+            let step = BLOCK * COMBOS * 2
             let at: u64 = 0
-            while at < rows.len {
-                let end = std.num.min(at + BLOCK * COMBOS, rows.len)
-                let out = std.bytes.Bytes.with_capacity((end - at) * 2)
-                for i in at..end { out.push_u16_le(rows[i]) }
-                std.sys.Fs.write_all(fd, out.view_of())?
+            while at < raw.len {
+                let end = std.num.min(at + step, raw.len)
+                std.sys.Fs.write_all(fd, raw[at..end])?
                 at = end
             }
         }
@@ -222,60 +286,68 @@ pub fn Atlas.write(a: Atlas, path: str) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.rename(next, path)?
 }
 
-/// Reads what `write` wrote. `None` for a file that is no atlas, is cut short, or whose rows are
-/// not what they should be: a sample of them is worked out again.
+/// Maps what `write` wrote read-only. `None` for a file that is no atlas, is cut short, or whose
+/// rows are not what they should be: a sample of them is worked out again.
 pub fn Atlas.read(c: Combos, path: str) -> Option<Atlas> needs { std.sys.Fs } {
-    let a = Atlas { keys: [boards(3), boards(4), boards(5)], best: [[], []], now: [[], [], []], moved: moves(c) }
-    try {
+    let (offsets, total) = atlas_offsets()
+    let map: std.ReadMap = try {
         let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Read, 0)?
         defer std.sys.Fs.close_quiet(move fd)
-        let head = std.sys.Fs.read_exact_at(fd, 0, 8)?
-        if std.bytes.load_u64_le(head.view_of(), 0) != MARK { return .None }
-        let from: u64 = 8
-        for part in 0..5u64 {
-            let rows = a.keys[if part < 2 { part } else { part - 2 }].len()
-            let out: Vec<u16> = Vec.with_capacity<u16>(rows * COMBOS)
-            let at: u64 = 0
-            while at < rows {
-                let some = std.num.min(BLOCK, rows - at)
-                let raw = std.sys.Fs.read_exact_at(fd, from, some * COMBOS * 2)?
-                for i in 0..some * COMBOS / 4 {
-                    let four = std.bytes.load_u64_le(raw.view_of(), i * 8)
-                    out.push((four & 65535).to_u16())
-                    out.push((four >> 16 & 65535).to_u16())
-                    out.push((four >> 32 & 65535).to_u16())
-                    out.push((four >> 48 & 65535).to_u16())
-                }
-                for i in some * COMBOS / 4 * 4..some * COMBOS { out.push(std.bytes.load_u16_le(raw.view_of(), i * 2)) }
-                from += some * COMBOS * 2
-                at += some
-            }
-            if part < 2 { a.best[part] = move out } else { a.now[part - 2] = move out }
-        }
+        std.sys.Fs.mmap_ro_fd(fd)?
     } catch { std.sys.IoError { .. } => return .None }
-    if !a.right(c) { return .None }
+    if map.len() != total || std.bytes.load_u64_le(map.view_of(), 0) != MARK {
+        std.ReadMap.close(move map) ?? ()
+        return .None
+    }
+    let a = Atlas {
+        index: AtlasIndex { keys: [boards(3), boards(4), boards(5)], moved: moves(c), offsets },
+        map: move map,
+    }
+    if !a.right(c) {
+        a.close()
+        return .None
+    }
     .Some(move a)
+}
+
+/// The row of board `i` of a street checked against the mapped river table.
+fn Atlas.work_out(a: Atlas, c: Combos, street: u64, i: u64, ends: bool) -> Vec<u16> {
+    let board = a.index.keys[street][i]
+    if ends {
+        let raw = a.map.view_of()
+        let river_base = a.index.offsets[4]
+        promise_row(a.index.keys[2].view_of(), a.index.moved.view_of(), c, board, { idx => std.bytes.load_u16_le(raw, river_base + idx * 2).to_u64() })
+    } else {
+        row_of(c, board, { h => svan.poker.evaluate(board | c.mask[h]).to_u64() })
+    }
 }
 
 /// Whether a few rows of every kind, spread over the whole, are what they should be.
 fn Atlas.right(a: Atlas, c: Combos) -> bool {
+    let raw = a.map.view_of()
     for part in 0..5u64 {
         let street = if part < 2 { part } else { part - 2 }
         for k in 0..6u64 {
-            if a.keys[street].is_empty() { return false }
-            let i = (a.keys[street].len() - 1) * k / 5
+            if a.index.keys[street].is_empty() { return false }
+            let i = (a.index.keys[street].len() - 1) * k / 5
             let row = a.work_out(c, street, i, part < 2)
-            let have: [u16] = if part < 2 { a.best[part].view_of() } else { a.now[street].view_of() }
-            for h in 0..COMBOS { if row[h] != have[i * COMBOS + h] { return false } }
+            let base = a.index.offsets[part] + i * COMBOS * 2
+            for h in 0..COMBOS { if row[h] != std.bytes.load_u16_le(raw, base + h * 2) { return false } }
         }
     }
     true
 }
 
-/// The atlas from its file, or worked out and put there for the next time.
+/// The atlas from its file, or worked out and put there for the next time. After writing, it is
+/// immediately re-mapped so the build buffer is freed and the OS page cache backs the table.
 pub fn Atlas.keep(c: Combos, path: str) -> Atlas needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     if Atlas.read(c, path) is .Some(a) { return move a }
     let a = Atlas.new(c)
+    errdefer { a.close() }
     a.write(path)?
-    a
+    if Atlas.read(c, path) is .Some(mapped) {
+        a.close()
+        return move mapped
+    }
+    move a
 }

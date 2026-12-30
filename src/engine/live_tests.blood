@@ -8,7 +8,7 @@ test "a hand from the venue is thought through on every street" {
         hero: 3, button: 5, big_blind: 20, players: h.players.clone(), hole: [0u8, 5],
         board: h.board.clone(), acts: h.acts.clone(), call: 20, min_raise_to: 40, max_raise_to: 4947,
     }
-    let k = e.follow(spot)
+    let k = e.follow_with(spot, AtlasIndex.empty(), b"")
     assert k is .Some(_)
     if k is .Some(x) {
         let sum: f32 = 0.0

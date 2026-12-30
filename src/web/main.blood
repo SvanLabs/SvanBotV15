@@ -94,7 +94,10 @@ priv fn run()
         fit: setting("SVAN_FIT", defaults.fit),
         lab: setting("SVAN_LAB", defaults.lab),
         keys: setting("SVAN_KEYS", defaults.keys),
-        port: (std.num.parse_u64(setting("SVAN_WEB_PORT", "")) ?? 8015).to_u16(),
+        port: {
+            let p = std.num.parse_u64(setting("SVAN_WEB_PORT", "")) ?? 8015
+            if p >= 1 && p <= 65535 { p.to_u16() } else { 8015 }
+        },
         open: std.sys.Env.var("SVAN_WEB_OPEN") is .Some(_),
         step_s: std.num.parse_i64(setting("SVAN_STEP_S", "")) ?? 0,
     }

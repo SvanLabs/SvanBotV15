@@ -468,6 +468,11 @@ fn walk_into(g: Game, n: u64, rp: [f64], rq: [f64], mut run: Run, mut scratch: S
     let best_here = mine && run.mode == BEST
     let n_sig = np * k
     let kids: [u64] = g.tree.kids.view_of()[nd.first..nd.first + k]
+    if !mine {
+        if out.len() < rp.len { return }
+    } else if out.len() < np {
+        return
+    }
 
     // sig[i * k + a]: how often the actor's hand i does a (skipped when best_here).
     let sig: Vec<f64> = if best_here { Vec.new<f64>() } else { swap_buf(mut scratch.sig, depth, Vec.new<f64>()) }
@@ -496,7 +501,6 @@ fn walk_into(g: Game, n: u64, rp: [f64], rq: [f64], mut run: Run, mut scratch: S
 
     if !mine {
         let nr = rp.len
-        if out.len() < nr { return }
         let r = swap_buf(mut scratch.r, depth, Vec.new<f64>())
         ensure_len(mut r, np)
         if np > scratch.peak_r[depth] { scratch.peak_r[depth] = np }
@@ -519,7 +523,6 @@ fn walk_into(g: Game, n: u64, rp: [f64], rq: [f64], mut run: Run, mut scratch: S
         return
     }
 
-    if out.len() < np { return }
     // vals[a * np + i]: the value of hand i after action a, filled directly by each child call.
     let vals = swap_buf(mut scratch.vals, depth, Vec.new<f64>())
     ensure_len(mut vals, n_sig)

@@ -465,17 +465,50 @@ test "data/no-trials pauses trial start until removed" {
             ask(home, "install", "bbbb")?
             let s = run_for(home, 1_000_000, 60, "seated")?
             assert s.phase == "waiting" && running(home) == "aaaa"
-            // Direct step verifies `since` is refreshed while paused so PATIENCE does not expire.
+            // Direct step verifies `since` and `seen_at` are refreshed while paused so PATIENCE/RETURN do not expire.
             let u = Updater.open(places(home))?
             u.s.since = 1_000_000
+            u.s.seen_at = 1_000_000
             u.s.looked = 1_060_000
             u.step(1_062_000)?
-            assert u.s.phase == "waiting" && u.s.since == 1_062_000 && running(home) == "aaaa"
+            assert u.s.phase == "waiting" && u.s.since == 1_062_000 && u.s.seen_at == 1_062_000 && running(home) == "aaaa"
             std.sys.Fs.remove("$home/data/no-trials")?
             let s = run_for(home, 1_064_000, 4, "seated")?
             assert s.phase == "trial" && running(home) == "bbbb"
             let s = run_for(home, 1_068_000, 120, "seated")?
             assert s.phase == "idle" && s.live == "bbbb Second" && running(home) == "bbbb"
+        }
+    }
+}
+
+test "intact rejects traversal paths in SUMS" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("intact")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let sum = hex(std.crypto.sha256([1u8]))
+        put("$home/releases/aaaa/SUMS", "$sum  ./../escape\n")?
+        assert !intact(home, "aaaa")
+    }
+}
+
+test "data/no-updates blocks auto and manual installs while allowing rollback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("noupdates")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            put("$home/data/no-updates", "")?
+            // Auto-install is skipped while no-updates is present.
+            ask(home, "auto", "")?
+            let s = run_for(home, 1_000_000, 10, "seated")?
+            assert s.phase == "idle" && running(home) == "aaaa"
+            // Manual install is refused with a clear note.
+            ask(home, "install", "bbbb")?
+            let s = run_for(home, 1_010_000, 4, "seated")?
+            assert s.phase == "idle" && running(home) == "aaaa" && s.log[0].text.contains("no-updates")
         }
     }
 }

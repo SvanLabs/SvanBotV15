@@ -92,7 +92,7 @@ FONT_FILES = [
 ]
 
 
-def build_components(deps, include_fonts=True):
+def build_components(deps, include_fonts=True, root=ROOT):
     components = []
     for d in deps:
         comp = {
@@ -115,12 +115,12 @@ def build_components(deps, include_fonts=True):
             comp["properties"].append({"name": "blood:caps", "value": ",".join(d["caps"])})
         if d["ref"]:
             comp["properties"].append({"name": "blood:ref", "value": d["ref"]})
-        comp["licenses"] = [{"license": {"id": "Upstream-Blood", "name": "Upstream Blood (see package.lock)"}}]
+        comp["licenses"] = [{"license": {"name": "Upstream Blood (see package.lock)"}}]
         components.append(comp)
 
     if include_fonts:
         for relpath, name, supplier, lic in FONT_FILES:
-            full = os.path.join(ROOT, relpath)
+            full = os.path.join(root, relpath)
             if not os.path.exists(full):
                 continue
             comp = {
@@ -157,9 +157,9 @@ def build_dependencies(deps, project_ref):
     return deps_list
 
 
-def build_cyclonedx(pkg, deps, checksums=None):
+def build_cyclonedx(pkg, deps, checksums=None, include_fonts=True, root=ROOT):
     project_ref = f"pkg:svan/{pkg['name']}@{pkg['version']}"
-    components = build_components(deps)
+    components = build_components(deps, include_fonts=include_fonts, root=root)
     doc = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
@@ -271,13 +271,12 @@ def main():
         checksums = {}
         for p in args.checksums:
             full = p if os.path.isabs(p) else os.path.join(root, p)
-            if os.path.exists(full):
-                checksums[p] = sha256_file(full)
-            else:
-                checksums[p] = None
+            if not os.path.exists(full):
+                raise FileNotFoundError(f"checksum target does not exist: {full}")
+            checksums[p] = sha256_file(full)
 
     if args.format == "cyclonedx":
-        doc = build_cyclonedx(pkg, deps, checksums)
+        doc = build_cyclonedx(pkg, deps, checksums, include_fonts=not args.no_fonts, root=root)
     else:
         doc = build_spdx(pkg, deps, checksums)
 

@@ -133,9 +133,10 @@ test "plays a hand over sockets, looks up the balance and survives the hang-up" 
                     engine: svan.engine.Engine.new(),
                 }
                 let stop = std.sync.Atomic.new(false)
-                player.remember()
+                let empty = svan.engine.AtlasIndex.empty()
+                player.remember_with(empty, b"")
                 let crew = std.sync.Mutex.new<Crew>(Crew { size: 1 })
-                let why = player.connection(stop, crew)
+                let why = player.connection_with(stop, crew, empty, b"")
                 let _ = std.sync.Mutex.into_inner(move crew)
                 player.save()
                 assert why == "closed by the venue" || why.starts_with("read failed")
@@ -199,8 +200,9 @@ test "a bot asked to stop while connected at a silent table stops cleanly" {
                         session: Session.new(5000, "t"),
                         engine: svan.engine.Engine.new(),
                     }
-                    player.remember()
-                    player.connection(stop, crew)
+                    let empty = svan.engine.AtlasIndex.empty()
+                    player.remember_with(empty, b"")
+                    player.connection_with(stop, crew, empty, b"")
                 }
                 // Wait until the bot is publishing from its serve loop: connected and settled.
                 let settled: u64 = 0
@@ -241,7 +243,7 @@ test "a damaged memory of players is kept, not written over" {
                 session: Session.new(5000, "t"),
                 engine: svan.engine.Engine.new(),
             }
-            player.remember()
+            player.remember_with(svan.engine.AtlasIndex.empty(), b"")
             assert player.saves
             player.save()
             assert svan.engine.Book.sound(std.sys.Fs.read_text(own)?)
@@ -277,7 +279,7 @@ test "of a damaged memory the whole lines are kept, and the one cut short is not
             session: Session.new(5000, "t"),
             engine: svan.engine.Engine.new(),
         }
-        player.remember()
+        player.remember_with(svan.engine.AtlasIndex.empty(), b"")
         assert player.engine.known().1 == 2
         player.save()
         let back = svan.engine.Book.load(std.sys.Fs.read_text(own)?)
@@ -335,7 +337,7 @@ test "a bot restarted mid-hand rebuilds from its own files and plays the waiting
             session: Session.new(5000, "t"),
             engine: svan.engine.Engine.new(),
         }
-        again.remember()
+        again.remember_with(svan.engine.AtlasIndex.empty(), b"")
         assert again.session.hands == 3
         assert again.session.past_hand == "h1"
         assert svan.poker.cards_text(again.session.past_hole.view_of()) == "AhKd"
@@ -363,7 +365,7 @@ test "a restarted bot reads its last picture back" {
             session: Session.new(5000, "t"),
             engine: svan.engine.Engine.new(),
         }
-        player.remember()
+        player.remember_with(svan.engine.AtlasIndex.empty(), b"")
         assert player.session.past_hand == "h7"
         assert svan.poker.cards_text(player.session.past_hole.view_of()) == "7h2d"
     }
@@ -435,7 +437,7 @@ test "a paused bot leaves between hands and does not come back until the pause i
             let crew = std.sync.Mutex.new<Crew>(Crew { size: 1, pro: true })
             scope {
                 // It says that it rests, and never dials.
-                let bot = fork { run_bot(0, Bot { name: "me", key: "test-key" }, cfg.clone(), stop, crew) }
+                let bot = fork { run_bot_with(0, Bot { name: "me", key: "test-key" }, cfg.clone(), stop, crew, svan.engine.AtlasIndex.empty(), b"") }
                 let said: str = ""
                 for _ in 0..30 {
                     if said.contains(PAUSED) { break }

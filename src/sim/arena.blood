@@ -125,9 +125,21 @@ pub fn play(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot
     play_noted(b, field, s, who, crowd, effort, seed, mut notes)
 }
 
+/// `play` using borrowed atlases for our engine and the field stand-ins.
+pub fn play_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, idx_b: svan.engine.AtlasIndex, raw_b: [u8], idx_field: svan.engine.AtlasIndex, raw_field: [u8]) -> f32 {
+    let notes: Vec<Note> = []
+    play_noted_with(b, field, s, who, crowd, effort, seed, mut notes, idx_b, raw_b, idx_field, raw_field)
+}
+
 /// The same, and writes down what the engine expected on the way.
 pub fn play_noted(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, mut notes: Vec<Note>) -> f32 {
-    play_watched(b, field, s, who, crowd, effort, seed) { k, _, t =>
+    let empty = svan.engine.AtlasIndex.empty()
+    play_noted_with(b, field, s, who, crowd, effort, seed, mut notes, empty, b"", empty, b"")
+}
+
+/// `play_noted` using borrowed atlases.
+pub fn play_noted_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, mut notes: Vec<Note>, idx_b: svan.engine.AtlasIndex, raw_b: [u8], idx_field: svan.engine.AtlasIndex, raw_field: [u8]) -> f32 {
+    play_watched_with(b, field, s, who, crowd, effort, seed, idx_b, raw_b, idx_field, raw_field) { k, _, t =>
         notes.push(Note {
             street: k.g.t.street, did: std.num.min(t.best, 2), facing: t.facing, said: t.chips[t.best],
             pot: k.g.t.pot.to_f32(), paid: k.g.t.total_in[k.g.t.actor].to_f32(), error: t.spread[t.best],
@@ -137,6 +149,12 @@ pub fn play_noted(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who:
 
 /// The same, and shows every decision of the engine to `watch`: the hand so far, our cards and the thought.
 pub fn play_watched(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, watch: (svan.engine.Track, u64, svan.engine.Thought) -> ()) -> f32 {
+    let empty = svan.engine.AtlasIndex.empty()
+    play_watched_with(b, field, s, who, crowd, effort, seed, empty, b"", empty, b"", watch)
+}
+
+/// `play_watched` using borrowed atlases for our engine and the field stand-ins.
+pub fn play_watched_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, idx_b: svan.engine.AtlasIndex, raw_b: [u8], idx_field: svan.engine.AtlasIndex, raw_field: [u8], watch: (svan.engine.Track, u64, svan.engine.Thought) -> ()) -> f32 {
     let rng = svan.poker.Rng.new(seed)
     let deck: [u8; 52] = [0u8; 52]
     for i in 0..52u64 { deck[i] = i.to_u8() }
@@ -164,13 +182,14 @@ pub fn play_watched(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, wh
         if i == k.g.t.n {
             if k.g.t.street == 3 { break }
             if k.g.t.active_count() <= 1 { return all_in(b, k.g.t, s.hero, hands, k.seen, mut rng) - start.to_f32() }
-            k.street(b, deck[0..k.g.t.street + 3], 24)
+            if raw_b.len > 0 { k.street_with(b, deck[0..k.g.t.street + 3], 24, idx_b, raw_b) }
+            else { k.street_with(b, deck[0..k.g.t.street + 3], 24, idx_field, raw_field) }
             continue
         }
         let did: (u64, i32) = (0, 0)
         if i == s.hero {
             if who is .Mind {
-                let t = b.think(k, hands[i], effort, dice[i].next())
+                let t = b.think_atlas(k, hands[i], effort, dice[i].next(), idx_b, raw_b)
                 watch(k, hands[i], t)
                 did = if t.best < 2 { (t.best, 0) } else { (2, t.to[t.best]) }
             } else { did = stand_in(field, k, hands[i], truth, mut dice[i]) }
