@@ -32,7 +32,18 @@ Every install writes a human-readable `svanbot-paths.txt` inside your personal d
 
 - **Cards:** Only its own hole cards, the public board, and observed table actions — never opponents' hidden cards.
 - **Decisions:** Every turn is logged locally in `decisions-<bot>.jsonl` with candidate EVs, sample counts, and timing.
-- **Diagnostics:** Run `svan --doctor` for a local, non-network check of version, settings, data paths, endpoints, telemetry (`none`), and engine self-test (never prints keys).
+- **Diagnostics:** Run `svan --doctor` for a local, non-network check of version, settings, data paths, endpoints, active kill-switch flags, telemetry (`none`), and engine self-test (never prints keys).
+
+## Operator kill-switches (no restart needed)
+
+All file-based flags live inside `$DATA_DIR` and are off by default:
+
+- `web/paused` — bots finish the current hand, then sit out.
+- `no-trials` — updater pauses starting a pending trial.
+- `no-updates` — updater refuses auto-install and manual `install` orders (rollbacks via `back` remain allowed).
+- `safe-mode` — bots skip engine search and check/fold safely, logging `safe-mode active`.
+- `no-reads` — bots turn off per-opponent `Lean` reads.
+- `no-refinement` — bots run only the baseline first thinking round.
 
 ## How play changes are judged
 

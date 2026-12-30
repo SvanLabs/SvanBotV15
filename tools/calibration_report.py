@@ -139,13 +139,17 @@ def process_hand(d: dict, stats: DatasetStats) -> None:
         return
 
     cuts_raw = d.get("cuts")
-    cuts = [int(x) for x in cuts_raw] if isinstance(cuts_raw, list) else []
     forced_raw = d.get("forced")
-    forced = set(int(x) for x in forced_raw) if isinstance(forced_raw, list) else set()
     sd_raw = d.get("sd")
-    sd_seats = set(str(k) for k in sd_raw.keys()) if isinstance(sd_raw, dict) else set()
-    board_str = d.get("b") if isinstance(d.get("b"), str) else ""
-    bb = int(d.get("bb") or 20)
+    try:
+        cuts = [int(x) for x in cuts_raw] if isinstance(cuts_raw, list) else []
+        forced = set(int(x) for x in forced_raw) if isinstance(forced_raw, list) else set()
+        sd_seats = set(str(k) for k in sd_raw.keys()) if isinstance(sd_raw, dict) else set()
+        board_str = d.get("b") if isinstance(d.get("b"), str) else ""
+        bb = int(d.get("bb") or 20)
+    except (ValueError, TypeError):
+        stats.no_deal_skipped += 1
+        return
 
     seat_name: dict[int, str] = {}
     seat_stack: dict[int, int] = {}
@@ -153,11 +157,16 @@ def process_hand(d: dict, stats: DatasetStats) -> None:
     for row in seats_raw:
         if not isinstance(row, list) or len(row) < 4:
             continue
-        seat = int(row[0])
-        name = str(row[1])
+        try:
+            seat = int(row[0])
+            name = str(row[1])
+            stack = int(row[2])
+            post = int(row[3])
+        except (ValueError, TypeError):
+            continue
         seat_name[seat] = name
-        seat_stack[seat] = int(row[2])
-        seat_post[seat] = int(row[3])
+        seat_stack[seat] = stack
+        seat_post[seat] = post
     if len(seat_name) < 2:
         stats.no_deal_skipped += 1
         return
@@ -184,10 +193,13 @@ def process_hand(d: dict, stats: DatasetStats) -> None:
     for idx, a in enumerate(acts):
         if not isinstance(a, list) or len(a) < 3:
             continue
-        seat = int(a[0])
-        raw_kind = str(a[1])
-        kind = normalize_act(raw_kind)
-        added = int(a[2])
+        try:
+            seat = int(a[0])
+            raw_kind = str(a[1])
+            kind = normalize_act(raw_kind)
+            added = int(a[2])
+        except (ValueError, TypeError):
+            continue
         if seat not in seat_name:
             continue
 

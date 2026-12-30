@@ -14,6 +14,7 @@ const Space = (() => {
     gl = canvas.getContext("webgl2", { alpha: false, antialias: false, powerPreference: "low-power" });
     const dust = gl && shader(gl, SHADERS.dust), wire = gl && shader(gl, SHADERS.wire);
     if (!dust || !wire) { gl = null; return false; }
+    canvas.addEventListener("webglcontextlost", e => { e.preventDefault(); gl = null; tools = null; });
     tools = { dust: Object.assign(points(gl, dust, [["place", 3], ["tone", 3], ["shine", 1], ["size", 1]], 4000), dust), wire: Object.assign(points(gl, wire, [["place", 3], ["tone", 3], ["shine", 1]], 4000), wire) };
     canvas.addEventListener("pointerdown", e => { hold = [e.clientX, e.clientY, 0]; canvas.setPointerCapture(e.pointerId); });
     canvas.addEventListener("pointermove", e => {

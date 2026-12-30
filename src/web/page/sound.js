@@ -7,7 +7,7 @@ const Sound = (() => {
   function tone(steps) {
     if (!on() || document.hidden) return;
     air ??= new AudioContext();
-    if (air.state === "suspended") air.resume();
+    if (air.state === "suspended") air.resume().catch(() => {});
     const loud = air.createGain(); loud.gain.value = look_.volume() * .25; loud.connect(air.destination);
     steps.forEach(([pitch, at, length]) => {
       const wave = air.createOscillator(), swell = air.createGain(), from = air.currentTime + at;

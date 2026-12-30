@@ -70,7 +70,11 @@ pub struct Hand {
 }
 
 /// Chips won or lost, whichever it was.
-fn Hand.size(h: Hand) -> i64 { std.num.max(h.net ?? 0, -(h.net ?? 0)) }
+fn Hand.size(h: Hand) -> i64 {
+    let n = h.net ?? 0
+    if n == std.i64.MIN { return std.i64.MAX }
+    std.num.max(n, -n)
+}
 
 @derive(std.Json)
 struct Leaf {
@@ -157,23 +161,43 @@ priv fn day_range_ms(day: str) -> Option<(i64, i64)> {
     .Some((start_ms, start_ms + 86_399_999))
 }
 
-/// Fast byte scan for `"t":<digits>` inside a raw JSONL line slice without allocating a `str`.
+/// Fast byte scan for top-level (depth-1) `"t":<integer>` inside a raw JSONL line slice without allocating a `str`.
 priv fn line_time_bytes(line: [u8]) -> i64 {
     if line.len < 6 { return 0 }
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
     let i: u64 = 0
-    while i + 5 < line.len {
-        if line[i] == 34 && line[i + 1] == 116 && line[i + 2] == 34 && line[i + 3] == 58 && (i == 0 || line[i - 1] == 123 || line[i - 1] == 44) {
-            let j = i + 4
-            while j < line.len && line[j] == 32 { j += 1 }
-            let val: i64 = 0
-            let any = false
-            while j < line.len && line[j] >= 48 && line[j] <= 57 {
-                val = val * 10 + (line[j] - 48).to_i64()
-                if val > 9_223_372_036_854 { return 0 }
-                any = true
-                j += 1
+    while i < line.len {
+        let ch = line[i]
+        if in_str {
+            if esc { esc = false }
+            else if ch == 92 { esc = true }
+            else if ch == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if ch == 123 { depth += 1; i += 1; continue }
+        if ch == 125 { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if ch == 34 {
+            if depth == 1 && i + 5 < line.len && line[i + 1] == 116 && line[i + 2] == 34 && line[i + 3] == 58 {
+                let prev_ok = i == 0 || line[i - 1] == 123 || line[i - 1] == 44 || line[i - 1] == 32 || line[i - 1] == 9
+                if prev_ok {
+                    let j = i + 4
+                    while j < line.len && (line[j] == 32 || line[j] == 9) { j += 1 }
+                    let val: i64 = 0
+                    let any = false
+                    while j < line.len && line[j] >= 48 && line[j] <= 57 {
+                        val = val * 10 + (line[j] - 48).to_i64()
+                        if val > 9_223_372_036_854 { return 0 }
+                        any = true
+                        j += 1
+                    }
+                    let end_ok = j >= line.len || line[j] == 44 || line[j] == 125 || line[j] == 32 || line[j] == 9 || line[j] == 13
+                    if any && end_ok { return val }
+                }
             }
-            if any { return val }
+            in_str = true
         }
         i += 1
     }
@@ -215,29 +239,38 @@ fn Reel.back(mut r: Reel, before: i64) {
     r.at = 0
 }
 
-/// Reads all complete (and final trailing) lines of a file in `CHUNK` reads, skipping lines whose
-/// `"t"` timestamp falls outside `[min_ms, max_ms]` before decoding UTF-8 `str` copies (when
-/// `min_ms > 0 || max_ms < std.i64.MAX`). Returns `(lines, skipped_lines)`.
-priv fn read_log_lines_indexed(path: str, min_ms: i64, max_ms: i64) -> (Vec<str>, u64) needs { std.sys.Fs } {
+/// Reads complete (and final trailing) lines from the newest `cap_bytes` of a file in `CHUNK` reads,
+/// discarding the initial partial line when seeking past offset 0, and skipping lines whose top-level `"t"`
+/// timestamp falls outside `[min_ms, max_ms]` before decoding UTF-8 `str` copies. Returns `(lines, skipped)`.
+priv fn read_log_lines_indexed(path: str, min_ms: i64, max_ms: i64, cap_bytes: u64) -> (Vec<str>, u64) needs { std.sys.Fs } {
     let out: Vec<str> = []
     let skipped: u64 = 0
     let filtered = min_ms > 0 || max_ms < std.i64.MAX
+    let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => return (out, 0) }
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return (out, 0)
     defer std.sys.Fs.close_quiet(move fd)
-    let off: u64 = 0
+    let off: u64 = if cap_bytes > 0 && size > cap_bytes { size - cap_bytes } else { 0 }
+    let drop_first = off > 0
+    let read_total: u64 = 0
+    let hit_eof = false
     let carry: Vec<u8> = []
-    // Cap total read so a huge or hostile log cannot exhaust memory.
-    let MAX_LOG_BYTES: u64 = 100 * 1024 * 1024
     loop {
-        if off >= MAX_LOG_BYTES { break }
+        if cap_bytes > 0 && read_total >= cap_bytes { break }
         let buf = std.bytes.Bytes.new()
         let got = std.sys.Fs.read_at(fd, off, CHUNK, mut buf) ?? 0
-        if got == 0 { break }
+        if got == 0 { hit_eof = true; break }
         off += got
+        read_total += got
         let b = buf.view_of()
         let from: u64 = 0
         for i in 0u64..b.len {
             if b[i] != 10 { continue }
+            if drop_first {
+                drop_first = false
+                carry.clear()
+                from = i + 1
+                continue
+            }
             if carry.is_empty() {
                 if i > from {
                     let raw = b[from..i]
@@ -258,9 +291,11 @@ priv fn read_log_lines_indexed(path: str, min_ms: i64, max_ms: i64) -> (Vec<str>
             }
             from = i + 1
         }
-        for j in from..b.len { carry.push(b[j]) }
+        if !drop_first {
+            for j in from..b.len { carry.push(b[j]) }
+        }
     }
-    if !carry.is_empty() {
+    if hit_eof && !drop_first && !carry.is_empty() {
         let keep = true
         if filtered {
             let t = line_time_bytes(carry.view_of())
@@ -272,7 +307,7 @@ priv fn read_log_lines_indexed(path: str, min_ms: i64, max_ms: i64) -> (Vec<str>
 }
 
 priv fn read_log_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
-    read_log_lines_indexed(path, 0, std.i64.MAX).0
+    read_log_lines_indexed(path, 0, std.i64.MAX, 100 * 1024 * 1024).0
 }
 
 pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.Fs } {
@@ -287,11 +322,16 @@ pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.F
         }
     }
     if w.before > 0 && w.before - 1 < max_ms { max_ms = w.before - 1 }
-    let reels: Vec<Reel> = []
+    let names: Vec<str> = []
     for e in std.sys.Fs.list(data) ?? [] {
-        if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
-        let lines = read_log_lines_indexed("$data/${e.name}", min_ms, max_ms).0
-        let r = Reel { log: e.name["hands-".len()..e.name.len() - ".jsonl".len()].clone(), left: lines.len(), lines }
+        if e.name.starts_with("hands-") && e.name.ends_with(".jsonl") { names.push(e.name.clone()) }
+    }
+    let file_count = std.num.max(names.len(), 1)
+    let per_file = std.num.max(4 * 1024 * 1024, (100 * 1024 * 1024) / file_count)
+    let reels: Vec<Reel> = []
+    for name in names {
+        let lines = read_log_lines_indexed("$data/$name", min_ms, max_ms, per_file).0
+        let r = Reel { log: name["hands-".len()..name.len() - ".jsonl".len()].clone(), left: lines.len(), lines }
         r.back(w.before)
         reels.push(r)
     }

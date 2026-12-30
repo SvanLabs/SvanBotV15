@@ -92,14 +92,15 @@ pub struct Stats {
     holes_loaded: bool = false,
 }
 
-/// Our cards in every hand of one decision log.
-fn Stats.read_holes(mut s: Stats, text: str) {
-    for line in text.lines() {
-        let id = std.json.Cursor.new(line).str_or("hand", "") ?? continue
-        if id.is_empty() || s.holes.contains(id) { continue }
-        let hole = std.json.Cursor.new(line).str_or("hole", "") ?? continue
-        if hole.len() == 4 { s.holes.insert(id, hole) }
-    }
+/// Our cards in one decision-log line, windowed to `s.from` when timestamps are present.
+fn Stats.read_hole_line(mut s: Stats, line: str) {
+    let c = std.json.Cursor.new(line)
+    let at = c.i64_or("at", 0) ?? 0
+    if s.from > 0 && at > 0 && at < s.from { return }
+    let id = c.str_or("hand", "") ?? return
+    if id.is_empty() || s.holes.contains(id) { return }
+    let hole = c.str_or("hole", "") ?? return
+    if hole.len() == 4 { s.holes.insert(id, hole) }
 }
 
 fn Stats.put(mut s: Stats, row: str, take: Take) {
@@ -204,8 +205,8 @@ fn Stats.count(mut s: Stats, line: str, ours: Vec<str>, log: str) {
     let .Some(hero) = me else { return }
     let c = std.json.Cursor.new(line)
     let at = c.i64_or("t", 0) ?? 0
-    if at <= 0 { s.undated += 1 }
-    if at <= 0 || at < s.from { return }
+    if at <= 0 || at > 9_223_372_036_854 { s.undated += 1; return }
+    if at < s.from { return }
     let known = c.i64_or("net", std.i64.MIN) ?? std.i64.MIN
     let result: Option<i64> = if known > std.i64.MIN { .Some(known) } else { svan.sim.results.net_of(h, hero) }
     let .Some(chips) = result else {
@@ -245,10 +246,14 @@ fn Stats.count(mut s: Stats, line: str, ours: Vec<str>, log: str) {
 /// Counts what is new in the logs since `from`, the beginning of the season. With a new season it starts over.
 pub fn Stats.catch_up(mut s: Stats, data: str, ours: Vec<str>, from: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
     if from != s.from { s = Stats { from } }
-    // Once at the start is enough: new hands have the cards with them.
+    // Once at the start is enough: new hands have the cards with them. Bounded tail scan avoids loading 200 MB logs whole.
     if !s.holes_loaded {
         for e in std.sys.Fs.list(data)? {
-            if e.name.starts_with("decisions-") && e.name.ends_with(".jsonl") { s.read_holes(std.sys.Fs.read_text("$data/${e.name}") ?? continue) }
+            if e.name.starts_with("decisions-") && e.name.ends_with(".jsonl") {
+                for line in read_log_lines_indexed("$data/${e.name}", s.from, std.i64.MAX, 64 * 1024 * 1024).0 {
+                    s.read_hole_line(line)
+                }
+            }
         }
         s.holes_loaded = true
     }

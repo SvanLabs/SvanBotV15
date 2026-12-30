@@ -43,9 +43,6 @@ jobs:
       - name: Generate SBOM
         run: python3 tools/sbom.py --out sbom.cdx.json
 
-      - name: Validate SBOM
-        run: python3 -c "import json; d=json.load(open('sbom.cdx.json')); assert d['bomFormat']=='CycloneDX'; print('sbom components:', len(d['components']))"
-
       - name: Build release binary
         run: blood build --release svan.main -o target/svan
 
@@ -55,13 +52,22 @@ jobs:
           sha256sum target/svan > dist/svan.sha256
           python3 tools/sbom.py --checksums target/svan --out sbom.cdx.json
 
+      - name: Validate SBOM
+        run: python3 -c "import json; d=json.load(open('sbom.cdx.json')); assert d['bomFormat']=='CycloneDX'; print('sbom components:', len(d['components']))"
+
       - name: Check
         run: blood check
 
       - name: Lint
         run: |
-          out=$(blood lint 2>&1 || true)
+          set +e
+          out=$(blood lint 2>&1)
+          rc=$?
+          set -e
           printf '%s\n' "$out"
+          if [ "$rc" -gt 1 ] || printf '%s\n' "$out" | grep -q '^error'; then
+            exit 1
+          fi
           count=$(printf '%s\n' "$out" | grep -c 'warning lint\[' || true)
           echo "lint_warnings=$count"
           test "$count" -le 22

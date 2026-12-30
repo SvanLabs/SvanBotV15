@@ -2,7 +2,7 @@
 /// `SVAN_KEYS` keys file (default `secrets/keys`, lines of `name key`),
 /// `SVAN_BUY_IN`, `SVAN_DATA`, and `SVAN_URL` / `SVAN_API` to point at a stand-in server,
 /// `SVAN_WORKERS` cores for one decision (default 16),
-/// `SVAN_ATLAS` (`0` skips the 450 MB/bot board table for low-memory computers).
+/// `SVAN_ATLAS` (`0` skips the shared 450 MB board table for low-memory computers).
 /// `svan --check` plays one spot without touching the network and says by its exit code if it can.
 namespace svan
 
@@ -16,13 +16,14 @@ priv fn typed() -> svan.client.Typed needs { std.sys.Env } {
         workers: setting("SVAN_WORKERS"),
         atlas: setting("SVAN_ATLAS"),
         data_dir: setting("SVAN_DATA"),
+        season: setting("SVAN_SEASON"),
         local: std.sys.Env.var("SVAN_LOCAL") is .Some(_),
         wire: std.sys.Env.var("SVAN_WIRE") is .Some(_),
     }
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let text = "svan 15.0.0 - SvanBot V15 poker bot\n\nUsage: svan [--check | --doctor | --version | --help]\n\nFlags:\n  --check     Play one local spot without network and exit 0/1\n  --doctor    Run a local non-network preflight check (never prints keys)\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_KEYS     Keys file of 'name key' lines (default: secrets/keys)\n  SVAN_DATA     Personal data folder (default: data)\n  SVAN_BUY_IN   Table buy-in chips, 200..5000 (default: 5000)\n  SVAN_WORKERS  Cores per decision, 1..64 (default: 16)\n  SVAN_ATLAS    1 to load 450 MB/bot board table, 0 to save RAM (default: 1)\n  SVAN_URL      Venue WebSocket (default: wss://openpoker.ai/ws)\n  SVAN_API      Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_LOCAL    Allow ws:// and local addresses for testing\n  SVAN_WIRE     Keep raw venue messages in <data>/wire-<bot>.log\n"
+    let text = "svan 15.0.0 - SvanBot V15 poker bot\n\nUsage: svan [--check | --doctor | --version | --help]\n\nFlags:\n  --check     Play one local spot without network and exit 0/1\n  --doctor    Run a local non-network preflight check (never prints keys)\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_KEYS     Keys file of 'name key' lines (default: secrets/keys)\n  SVAN_DATA     Personal data folder (default: data)\n  SVAN_BUY_IN   Table buy-in chips, 200..5000 (default: 5000)\n  SVAN_WORKERS  Cores per decision, 1..64 (default: 16)\n  SVAN_ATLAS    1 to map shared 450 MB board table, 0 to save RAM (default: 1)\n  SVAN_URL      Venue WebSocket (default: wss://openpoker.ai/ws)\n  SVAN_API      Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_LOCAL    Allow ws:// and local addresses for testing\n  SVAN_WIRE     Keep raw venue messages in <data>/wire-<bot>.log\n"
     std.sys.Stdio.write_out(text) ?? ()
 }
 
@@ -64,6 +65,12 @@ priv fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let paths_exists = std.sys.Fs.exists("$data_dir/svanbot-paths.txt") ?? false
     let boards_exists = std.sys.Fs.exists("$data_dir/boards.bin") ?? false
     std.sys.Stdio.write_out("data: $data_dir (exists=$data_exists, svanbot-paths.txt=$paths_exists, boards.bin=$boards_exists)\n") ?? ()
+    let flags_out: Vec<str> = []
+    for name in ["web/paused", "no-trials", "no-updates", "safe-mode", "no-reads", "no-refinement"] {
+        let on = std.sys.Fs.exists("$data_dir/$name") ?? false
+        flags_out.push("$name=${if on { "ON" } else { "off" }}")
+    }
+    std.sys.Stdio.write_out("flags: ${std.text.join(flags_out, ", ")}\n") ?? ()
     let self_ok = svan.engine.self_test()
     std.sys.Stdio.write_out("engine self-test: ${if self_ok { "ok" } else { "FAILED" }}\n") ?? ()
     if ok && self_ok { 0 } else { 1 }
@@ -124,14 +131,16 @@ priv fn run() -> u8
         },
     }
     // After the watcher: it starts worker threads, and a signal that reaches one of those kills us unsaved.
-    svan.client.lay_out_boards(cfg)
+    let (boards_idx, boards_map) = svan.client.lay_out_boards(cfg).into_parts()
+    defer { std.ReadMap.close(move boards_map) ?? () }
+    let boards_raw = boards_map.view_of()
     let stop = std.sync.Atomic.new(false)
     let crew = std.sync.Mutex.new<svan.client.Crew>(svan.client.Crew { size: bots.len() })
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         tasks.push_linear(fork { svan.client.scout(bots.clone(), cfg.clone(), stop, crew) })
         for i in 0u64..bots.len() {
-            tasks.push_linear(fork { svan.client.run_bot(i, bots[i].clone(), cfg.clone(), stop, crew) })
+            tasks.push_linear(fork { svan.client.run_bot_with(i, bots[i].clone(), cfg.clone(), stop, crew, boards_idx, boards_raw) })
         }
         let errs: u64 = 0
         loop {

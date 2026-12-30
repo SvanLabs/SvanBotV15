@@ -5,7 +5,7 @@ Description=SvanBot V15 daily self-check of the bots
 Type=oneshot
 Nice=10
 # FOLDER OUT NAME [NAME...]: the copies of the hand and decision logs, the report, and the bots' names.
-ExecStart=/bin/sh -c 'cd %h/svan-offer && names=$$(ls %h/svanbot-v15/data/hands-*.jsonl 2>/dev/null | sed "s#.*/hands-##;s#.jsonl##"); [ -n "$$names" ] || exit 0; tools/daily.sh %h/svanbot-v15/data %h/reports/daily.md $$names'
+ExecStart=/bin/sh -c 'cd "%h/svan-offer" && names=$$(ls "%h/svanbot-v15/data"/hands-*.jsonl 2>/dev/null | sed "s#.*/hands-##;s#\\.jsonl$$##"); [ -n "$$names" ] || exit 0; tools/daily.sh "%h/svanbot-v15/data" "%h/reports/daily.md" $$names'
 
 [Install]
 WantedBy=default.target

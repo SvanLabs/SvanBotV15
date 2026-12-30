@@ -193,6 +193,7 @@ const Core = (() => {
   // A canvas keeps the kind of drawing it began with, so a change of kind takes a new one.
   function begin() {
     running = false;
+    if (gl && !gl.isContextLost()) gl.getExtension("WEBGL_lose_context")?.loseContext();
     const fresh = canvas.cloneNode(false);
     canvas.replaceWith(fresh); canvas = fresh; gl = flat = tools = null; ringed = "";
     if (grade !== "light") {

@@ -183,17 +183,19 @@ priv fn Scene.close(mut s: Scene, hand: std.json.Value) {
 
 /// What each winner put in, and got back. The log says who won but not how much, so a hand
 /// whose winners put in different amounts (side pots) has no price; neither has one we saw half of.
-priv fn Scene.prize(s: Scene, won: Vec<i64>) -> Option<(i64, i64)> {
+fn Scene.prize(s: Scene, won: Vec<i64>) -> Option<(i64, i64)> {
     let most: i64 = -1
+    let winners: i64 = 0
     for t in s.who {
         if !won.contains(t.seat) { continue }
         if most >= 0 && t.put != most { return .None }
         most = t.put
+        winners += 1
     }
-    if most <= 0 { return .None }
+    if most <= 0 || winners <= 0 { return .None }
     let pot: i64 = 0
     for t in s.who { pot += std.num.min(most, t.put) }
-    .Some((most, pot / won.len().to_i64()))
+    .Some((most, pot / winners))
 }
 
 priv fn shown_by(hand: std.json.Value, seat: i64) -> str {

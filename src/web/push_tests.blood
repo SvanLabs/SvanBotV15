@@ -15,6 +15,22 @@ test "Told.look truncates cached bots when file list shrinks" {
     assert t.bots[0].len() == 1 && t.bots[1].len() == 1
 }
 
+test "Told.look emits bots event when a bot renames or disappears" {
+    let t = Told {}
+    let old_name = std.json.encode(Bot { bot: "SvanBotV14", at: 1000, state: "offline" })
+    let new_name = std.json.encode(Bot { bot: "SvanBotV15", at: 1100, state: "playing" })
+    let other = std.json.encode(Bot { bot: "Svanar", at: 1000, state: "playing" })
+    let first = t.look([old_name, other.clone()], 1000, .None)
+    let had_bots = false
+    for n in first { if n.kind == "bots" { had_bots = true } }
+    assert !had_bots
+    let second = t.look([new_name, other], 1100, .None)
+    let bots_msgs: Vec<str> = []
+    for n in second { if n.kind == "bots" { bots_msgs.push(n.text.clone()) } }
+    assert bots_msgs.len() == 2
+    assert bots_msgs[0].contains("SvanBotV15") && !bots_msgs[0].contains("SvanBotV14")
+}
+
 test "active_owner_topics drops expired expiry-day buckets and keeps current ones" {
     provide { std.sys.Host, http.SseHub.Memory(http.SseHubConfig {}) } {
         let now = wall_ms()

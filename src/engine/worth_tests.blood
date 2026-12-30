@@ -36,7 +36,7 @@ test "the gradient of a street's worth matches measured slopes" {
 
 /// Ann and "me" see a flop after a raise and a call.
 fn flop_spot(e: Engine) -> Option<Track> {
-    e.follow(svan.api.Spot {
+    e.follow_with(svan.api.Spot {
         hero: 2, button: 1, big_blind: 20,
         players: [
             svan.api.Player { seat: 1, name: "a", stack: 2000, post: 10 },
@@ -49,7 +49,7 @@ fn flop_spot(e: Engine) -> Option<Track> {
             svan.api.Act { seat: 2, street: 0, kind: .Call, added: 40 },
         ],
         call: 0, min_raise_to: 20, max_raise_to: 1940,
-    })
+    }, AtlasIndex.empty(), b"")
 }
 
 test "the search that stops at a street's end answers, the same for the same seed" {
@@ -60,15 +60,16 @@ test "the search that stops at a street's end answers, the same for the same see
         let cards = svan.poker.parse_cards(std.bytes.of_str("AsQd")) ?? []
         let hand = e.brain.combos.of(cards[0], cards[1])
         let worth = Policy.new(93)
-        let a = e.brain.think_short(worth, x, hand, 200, 7)
-        let b = e.brain.think_short(worth, x, hand, 200, 7)
+        let empty = AtlasIndex.empty()
+        let a = e.brain.think_short_with(worth, x, hand, 200, 7, empty, b"")
+        let b = e.brain.think_short_with(worth, x, hand, 200, 7, empty, b"")
         assert a.samples > 0 && a.count > 2
         assert a.best == b.best
         for m in 1..a.count {
             assert a.chips[m] == b.chips[m]
             assert std.f32.abs(a.chips[m]) < 100000.0
         }
-        let ends = e.brain.endings(x, hand, Effort { boards: 4, samples: 60, runs: 8 }, 7)
+        let ends = e.brain.endings_with(x, hand, Effort { boards: 4, samples: 60, runs: 8 }, 7, empty, b"")
         assert ends.len() > 0
         for v in ends { assert v.deep >= 0.0 }
     }

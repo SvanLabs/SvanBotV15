@@ -170,6 +170,8 @@ pub fn Session.connected(mut s: Session, now: u64) -> Vec<Out> {
 /// on our turn did not bring them.
 pub fn Session.recall(mut s: Session, view: str) {
     let v = try { std.json.Value.parse(view)? } catch { std.json.Bad { .. } => return }
+    let called = str_of(v, "bot")
+    if !called.is_empty() { s.called = called }
     s.recall_counts(v)
     // Turns answered before the restart stay answered even if the running-hand file is lost:
     // the view is rewritten every loop iteration, the running hand at most every few seconds.
@@ -232,9 +234,11 @@ pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
     s.seat.last_seen = if clock > age { clock - age } else { 0 }
     s.table = r.table.clone()
     if r.table.hand is .Some(h) { s.hole = h.hole.clone() }
-    // Turns answered before the restart stay answered, as after a lost connection (union with
-    // what `recall` took from the view, which may be newer or older than this file).
-    s.before.append_move(r.answered.clone())
+    // Turns answered before the restart stay answered, as after a lost connection (older
+    // running-hand entries go before what `recall` took from the newer live view).
+    let merged = r.answered.clone()
+    merged.append_move(std.mem.take(mut s.before))
+    s.before = merged
 }
 
 pub fn Session.wake(mut s: Session, now: u64) -> Vec<Out> {
@@ -265,10 +269,15 @@ priv fn Session.release(mut s: Session, seq: i64, answered: bool, now: u64) -> V
     let held = std.mem.take(mut s.held)
     let out: Vec<Out> = []
     for m in held {
-        // Turns are private, so never replayed; one that is answered already is skipped later.
-        if str_of(m, "type") == "your_turn" {
+        // Turns and private hole cards have no table_seq and are never replayed.
+        let kind = str_of(m, "type")
+        if kind == "your_turn" {
             if answered { continue }
-        } else if (int_of(m, "table_seq") ?? 0) <= seq { continue }
+        } else if kind != "hole_cards" {
+            if int_of(m, "table_seq") is .Some(m_seq) {
+                if m_seq <= seq { continue }
+            }
+        }
         out.append_move(s.message(m, now))
     }
     out
@@ -374,6 +383,14 @@ priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out>
     let table_id = str_of(m, "table_id")
     if s.catching_up && of_a_hand(kind) {
         s.seat.seen(table_id, 0, now)
+        if s.held.len() >= 512 {
+            let drop_at: u64 = 0
+            for i in 0..s.held.len() {
+                let hk = str_of(s.held[i], "type")
+                if hk != "your_turn" && hk != "hole_cards" { drop_at = i; break }
+            }
+            let _ = s.held.remove(drop_at) ?? m.clone()
+        }
         s.held.push(m.clone())
         return []
     }
@@ -381,13 +398,15 @@ priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out>
     let gone = !table_id.is_empty() && table_id == s.left
     if gone && of_a_hand(kind) && kind != "your_turn" { return [] }
     let known = s.seat.seq
+    if (kind == "hand_start" || kind == "player_action" || kind == "your_turn" || kind == "community_cards") && !table_id.is_empty() && !gone && s.seat.table.is_empty() {
+        // Seated without a table_joined, as after a cold start: record the table before seen/news so the first event's seq is kept.
+        s.seat.joined(table_id, now)
+    }
     s.seat.seen(table_id, int_of(m, "table_seq") ?? 0, now)
     if kind == "resync_response" { return s.resynced(m, known, now) }
     if replayable(kind) && !s.seat.news(table_id, int_of(m, "table_seq") ?? 0) { return [] }
     if s.stale(kind, str_of(m, "hand_id")) { return [] }
     if (kind == "hand_start" || kind == "player_action" || kind == "your_turn" || kind == "community_cards") && !table_id.is_empty() && !gone {
-        // Seated without a table_joined, as after a cold start.
-        if s.seat.table.is_empty() { s.seat.joined(table_id, now) }
         s.seat.played(now)
     }
     if kind == "hand_start" || kind == "player_action" || kind == "hole_cards" || kind == "community_cards" || kind == "hand_result" {
@@ -508,7 +527,8 @@ priv fn Session.stale(s: Session, kind: str, hand_id: str) -> bool {
         return hand_id.is_empty() || hand_id == s.table.done || (hand_id == current && started)
     }
     if kind == "player_action" || kind == "hole_cards" || kind == "community_cards" || kind == "hand_result" {
-        return hand_id.is_empty() || (!current.is_empty() && hand_id != current) || hand_id == s.table.done
+        let done_hit = hand_id == s.table.done || (kind == "hand_result" && s.finished.contains(hand_id))
+        return hand_id.is_empty() || (!current.is_empty() && hand_id != current) || done_hit
     }
     // A late picture of a finished hand must not take the running one's place.
     if kind == "table_state" { return s.long_over(hand_id) }
@@ -645,8 +665,9 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     let .Some(snapshot0) = m.get_view("snapshot") else { return [] }
     let snapshot = snapshot0.clone()
     let table_id = str_of(m, "table_id")
-    // A late resync from a table we just left must not re-seat us, but a waiting turn still gets an answer.
-    if !table_id.is_empty() && table_id == s.left {
+    // A late resync from a table we left or are not seated at must not clobber our current table,
+    // but a waiting turn still gets an answer.
+    if !table_id.is_empty() && (table_id == s.left || (!s.seat.table.is_empty() && table_id != s.seat.table)) {
         if s.table.hero.is_none() && (snapshot.get_view("hero") is .Some(hero)) { s.table.hero = seat_of(hero, "seat") }
         let hand_id = str_of(snapshot, "hand_id")
         let id = if hand_id.is_empty() { str_of(m, "hand_id") } else { hand_id }
@@ -659,16 +680,20 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     // After a cold start we do not know our seat yet, and without it no hand can start.
     if s.table.hero.is_none() && (snapshot.get_view("hero") is .Some(hero)) { s.table.hero = seat_of(hero, "seat") }
     let ended: Vec<Out> = []
+    let last_seq = known
     for e in events {
         let kind = str_of(e, "type")
         if !replayable(kind) || s.stale(kind, str_of(e, "hand_id")) { continue }
         let seq = int_of(e, "table_seq") ?? 0
         if seq > 0 && seq <= known { continue }
+        if seq > last_seq { last_seq = seq }
         s.seat.played(now)
         s.table_event(kind, e)
         // It ended while we were away, at a restart most often: it counts like any other. One we did
         // not follow from its start, or whose actions miss chips of the pot, is left out.
         if kind == "hand_result" {
+            if s.finished.len() >= TURNS { let _ = s.finished.remove(0) ?? "" }
+            s.finished.push(str_of(e, "hand_id"))
             s.table.mend()
             ended.append_move(s.hand_result(e))
         }
@@ -678,15 +703,30 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     s.table.state(snapshot, id)
     s.recollect()
     if s.hole.is_empty() { if s.table.hand is .Some(h) { s.hole = h.hole.clone() } }
-    let newest = int_of(m, "to_table_seq") ?? 0
+    let truncated = events.len() >= 1024
+    let newest = if truncated { last_seq } else { int_of(m, "to_table_seq") ?? 0 }
+    if truncated {
+        if s.table.hand is .Some(h0) {
+            let h = h0.clone()
+            h.broken = true
+            s.table.hand = .Some(h)
+        }
+    }
     if s.seat.table == table_id {
         s.seat.seq = std.num.max(s.seat.seq, newest)
         s.seat.told = std.num.max(s.seat.told, newest)
     }
     let turn = s.resumed_turn(snapshot, id)
     // The snapshot has the turn that still waits: if it offers a token, our earlier answer was
-    // lost with the line and is given again. All others we answered before the line broke are over.
-    s.answered.append_move(std.mem.take(mut s.before))
+    // lost with the line and is given again. Older pre-disconnect turns go before newer ones.
+    let merged_ans = std.mem.take(mut s.before)
+    merged_ans.append_move(std.mem.take(mut s.answered))
+    if merged_ans.len() > TURNS {
+        let keep: Vec<str> = []
+        for i in (merged_ans.len() - TURNS)..merged_ans.len() { keep.push(merged_ans[i].clone()) }
+        merged_ans = keep
+    }
+    s.answered = merged_ans
     let answered = !turn.is_empty()
     ended.append_move(move turn)
     if s.catching_up { ended.append_move(s.release(newest, answered, now)) }
@@ -696,7 +736,8 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
 /// The venue does not repeat `your_turn`: a waiting turn is answered from the snapshot.
 priv fn Session.resumed_turn(mut s: Session, snapshot: std.json.Value, hand_id: str) -> Vec<Out> {
     let .Some(hero) = snapshot.get_view("hero") else { return [] }
-    if seat_of(snapshot, "actor_seat") != s.table.hero || s.table.hero.is_none() { return [] }
+    let my_seat = if seat_of(hero, "seat").is_some() { seat_of(hero, "seat") } else { s.table.hero }
+    if seat_of(snapshot, "actor_seat") != my_seat || my_seat.is_none() { return [] }
     let token = str_of(hero, "turn_token")
     let actions = list_of(hero, "valid_actions")
     if token.is_empty() || actions.is_empty() || hand_id.is_empty() { return [] }

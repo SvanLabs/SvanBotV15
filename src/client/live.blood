@@ -22,7 +22,7 @@ pub struct Settings {
     pub wire: bool = false,
     /// Cores that think about one decision together.
     pub workers: u64 = 16,
-    /// Load and build the 450 MB/bot board lookup table. False saves RAM on smaller computers.
+    /// Load and build the shared memory-mapped 450 MB board lookup table. False saves RAM on smaller computers.
     pub atlas: bool = true,
     /// The version that runs, as the updater names it. Empty when started by hand.
     pub version: str = "",
@@ -90,7 +90,7 @@ priv fn Player.book_path(p: Player) -> str { "${p.cfg.data_dir}/players-${p.bot.
 /// says how far it had read, everything is learned anew: the shipped book (last season and before), then
 /// every log. Much of that takes minutes, so it goes on beside the game (`catch_up`). All of it was seen
 /// in public at the tables.
-fn Player.remember(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn Player.remember_with(mut p: Player, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let own = p.book_path()
     let text: str = ""
     let has_own = try { std.sys.Fs.exists(own)? } catch { e => {
@@ -119,13 +119,8 @@ fn Player.remember(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         p.engine.fill(std.sys.Fs.read_text(p.cfg.seed_book) ?? "")
         p.older = text
     }
-    if p.cfg.season > 0 {
-        if apply_season_decay(p.cfg.data_dir, p.cfg.season, mut p.engine) {
-            say(p.bot.name, "new season ${p.cfg.season}: decayed opponent reads by 50%")
-        }
-    }
     p.behind = true
-    p.catch_up()
+    p.catch_up_with(boards_idx, boards_raw)
     // Nothing has been published yet, so this is still the last picture before the restart.
     p.session.recall(std.sys.Fs.read_text(p.view_path()) ?? "")
     p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000, now_ms())
@@ -144,6 +139,12 @@ priv fn Player.caught_up(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     for path in others {
         try { p.engine.fill(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => say(p.bot.name, "no memory of players read from $path") }
+    }
+    if p.cfg.season > 0 {
+        if apply_season_decay(p.cfg.data_dir, p.bot.name, p.cfg.season, mut p.engine) {
+            say(p.bot.name, "new season ${p.cfg.season}: decayed opponent reads by 50%")
+            p.save()
+        }
     }
     say(p.bot.name, "knows ${p.engine.known().1} players")
 }
@@ -183,11 +184,11 @@ priv fn Player.set_aside(mut p: Player, own: str) needs { std.sys.Fs, std.sys.St
 }
 
 /// Learns the hands that came into our bots' logs since the last time, for `STUDY_NS` at most.
-fn Player.catch_up(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn Player.catch_up_with(mut p: Player, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let me: Vec<str> = [std.text.lower(p.bot.name), std.text.lower(p.session.called)]
     if !p.session.profile.is_empty() { me.push(std.text.lower(p.session.profile)) }
     let until = std.perf.now_ns() + STUDY_NS
-    let whole: bool = try { learn_logs(mut p.engine, mut p.marks, p.cfg.data_dir, "hands-${p.bot.name}.jsonl", me, until)?.1 } catch { e => {
+    let whole: bool = try { learn_logs_with(mut p.engine, mut p.marks, p.cfg.data_dir, "hands-${p.bot.name}.jsonl", me, until, boards_idx, boards_raw)?.1 } catch { e => {
         say(p.bot.name, "reading the hand logs: $e")
         false
     } }
@@ -202,31 +203,34 @@ fn Player.save(p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     try { replace_private(p.book_path(), text, true)? } catch { e => say(p.bot.name, "saving players: $e") }
 }
 
-/// Where the ranking of every board is kept. Each bot holds its own copy in memory, 450 MB.
+/// Where the ranking of every board is kept. One read-only mapping is shared across all bots.
 pub fn boards_path(cfg: Settings) -> str { "${cfg.data_dir}/boards.bin" }
 
-/// Works the table of boards out if there is no whole one yet, so that the bots only have to read it.
-pub fn lay_out_boards(cfg: Settings) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
-    if !cfg.atlas { return }
-    try { let _ = svan.engine.Atlas.keep(svan.engine.Combos.new(), boards_path(cfg))? } catch { e => std.sys.Stdio.eprintln("table of boards: $e") }
+/// Works the table of boards out if there is no whole one yet, and maps it read-only once for all bots.
+pub fn lay_out_boards(cfg: Settings) -> svan.engine.Atlas needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if !cfg.atlas {
+        std.sys.Stdio.eprintln("table of boards off (SVAN_ATLAS=0): using less memory")
+        return svan.engine.Atlas.empty()
+    }
+    try { svan.engine.Atlas.keep(svan.engine.Combos.new(), boards_path(cfg))? } catch { e => {
+        std.sys.Stdio.eprintln("table of boards: $e")
+        svan.engine.Atlas.empty()
+    } }
 }
 
 /// Plays one bot until asked to stop: connect, play until the socket fails, wait, repeat.
 /// `crew` is where our bots tell each other what the venue calls them, and who may play. This is
-/// bot number `i` of it.
-pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>)
+/// bot number `i` of it, sharing a caller-owned read-only mapped board table across all bots.
+pub fn run_bot_with(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls }
 {
     let prefix = "v15-${std.sys.Clock.now()}-${bot.name}"
     let buy_in = cfg.buy_in
     let p = Player { bot, cfg, i, session: Session.new(buy_in, prefix), engine: svan.engine.Engine.new() }
-    if p.cfg.atlas {
-        if svan.engine.Atlas.read(svan.engine.Combos.new(), boards_path(p.cfg)) is .Some(table) { p.engine.look_up(move table) }
-        else { say(p.bot.name, "no table of boards: every board is ranked anew, which is slower") }
-    } else {
-        say(p.bot.name, "table of boards off (SVAN_ATLAS=0): using less memory")
+    if p.cfg.atlas && boards_raw.len == 0 {
+        say(p.bot.name, "no table of boards: every board is ranked anew, which is slower")
     }
-    p.remember()
+    p.remember_with(boards_idx, boards_raw)
     let door = Door {}
     loop {
         let resting = paused(p.cfg.data_dir)
@@ -237,7 +241,7 @@ pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<
             .Wait => pause(1, stop),
             .Dial => {
                 let started = now_ms()
-                let why = p.connection(stop, crew)
+                let why = p.connection_with(stop, crew, boards_idx, boards_raw)
                 // The newest reason, unless the venue itself just gave one.
                 if p.session.trouble.is_empty() { p.session.trouble = why.clone() }
                 p.publish(false)
@@ -273,7 +277,7 @@ fn dial_config(local: bool) -> http.WsDialConfig {
 }
 
 /// One socket's life. Returns why it ended.
-fn Player.connection(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>) -> str
+fn Player.connection_with(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls }
 {
     let dial = dial_config(p.cfg.local)
@@ -281,13 +285,13 @@ fn Player.connection(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.
     try {
         let ws = http.WsConn.connect(p.cfg.url, [("Authorization", auth)], .None, dial)?
         defer http.WsConn.abort(move ws)
-        p.serve(mut ws, stop, crew)
+        p.serve(mut ws, stop, crew, boards_idx, boards_raw)
     } catch {
         e => "cannot connect: $e",
     }
 }
 
-priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>) -> str
+priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.Client, tls.Tls }
 {
     say(p.bot.name, "connected")
@@ -296,11 +300,11 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
     let pinged = heard
     p.trim_logs()
     // First the messages that get us back to our seat: a turn may be waiting. The score can wait.
-    if p.act(mut ws, p.session.connected(now_ms())) is .Some(why) { return why }
+    if p.act(mut ws, p.session.connected(now_ms()), boards_idx, boards_raw) is .Some(why) { return why }
     p.look_up_score()
     let outs: Vec<Out> = []
     loop {
-        if p.act(mut ws, move outs) is .Some(why) { return why }
+        if p.act(mut ws, move outs, boards_idx, boards_raw) is .Some(why) { return why }
         outs = []
         // After every message and timer, so at least every five seconds.
         p.publish(true)
@@ -320,7 +324,7 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
         let wake = p.session.seat.due * 1_000_000
         let deadline = std.num.clamp(wake, now + 50_000_000, now + 5_000_000_000)
         if p.behind {
-            p.catch_up()
+            p.catch_up_with(boards_idx, boards_raw)
             // Only a look at the socket, then on with the logs.
             deadline = std.sys.Clock.now() + 1_000_000
         }
@@ -380,7 +384,7 @@ priv fn Player.note_unthought(p: Player, hand: str, why: str) needs { std.sys.Fs
 }
 
 /// Carries out what the session asked for. Returns why the socket must be dropped.
-priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> Option<str>
+priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) -> Option<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.Client, tls.Tls }
 {
     let queue = move outs
@@ -392,19 +396,32 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> O
                     try { ws.send_text(text, std.sys.Clock.now() + SEND_NS)? } catch { e => return .Some("send failed: $e") }
                 },
                 .Think(spot) => {
-                    let began = std.sys.Clock.now()
-                    let choice = p.engine.decide_wide(spot, p.cfg.workers)
-                    let (answer, thought) = p.session.explain(p.engine, choice)
-                    if thought { p.note_decision(spot, (std.sys.Clock.now() - began) / 1_000_000) }
-                    if !thought {
-                        say(p.bot.name, "warning: the engine could not follow this hand and played safe")
+                    if std.sys.Fs.exists("${p.cfg.data_dir}/safe-mode") ?? false {
+                        let choice = if spot.call <= 0 { svan.api.Move.Check } else { svan.api.Move.Fold }
+                        p.session.think = ""
+                        say(p.bot.name, "safe-mode active: playing safe without engine search")
                         let id: str = if p.session.table.hand is .Some(h) { h.id.clone() } else { "" }
-                        p.note_unthought(id, "engine could not follow")
+                        p.note_unthought(id, "safe-mode active")
+                        next.append_move(p.session.answer(choice))
+                    } else {
+                        let no_reads = std.sys.Fs.exists("${p.cfg.data_dir}/no-reads") ?? false
+                        let no_refine = std.sys.Fs.exists("${p.cfg.data_dir}/no-refinement") ?? false
+                        p.engine.set_personal(!no_reads)
+                        p.engine.refine = !no_refine
+                        let began = std.sys.Clock.now()
+                        let choice = p.engine.decide_wide_with(spot, p.cfg.workers, boards_idx, boards_raw)
+                        let (answer, thought) = p.session.explain(p.engine, choice)
+                        if thought { p.note_decision(spot, (std.sys.Clock.now() - began) / 1_000_000) }
+                        if !thought {
+                            say(p.bot.name, "warning: the engine could not follow this hand and played safe")
+                            let id: str = if p.session.table.hand is .Some(h) { h.id.clone() } else { "" }
+                            p.note_unthought(id, "engine could not follow")
+                        }
+                        next.append_move(answer)
                     }
-                    next.append_move(answer)
                 },
                 .Done(record, hole, net) => {
-                    p.finished(move record, hole, net)
+                    p.finished(move record, hole, net, boards_idx, boards_raw)
                     // Only what is known of everyone in public goes into this.
                     let worth = p.engine.table_worth(p.session.others(), p.session.stack())
                     next.append_move(p.session.weigh(worth, now_ms()))
@@ -424,17 +441,17 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> O
     .None
 }
 
-priv fn Player.finished(mut p: Player, move record: svan.api.Record, hole: str, net: Option<i64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
+priv fn Player.finished(mut p: Player, move record: svan.api.Record, hole: str, net: Option<i64>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let path = "${p.cfg.data_dir}/hands-${p.bot.name}.jsonl"
     let from = Source { id: p.session.table.done.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: hole.clone(), net }
     // From the log we learn our own hand and what the others have seen meanwhile.
     try {
         history_append(path, record, from)?
-        p.catch_up()
+        p.catch_up_with(boards_idx, boards_raw)
     } catch {
         e => {
             say(p.bot.name, "hand log: $e")
-            p.engine.learn(record)
+            p.engine.learn_with(record, boards_idx, boards_raw)
         },
     }
     p.trim_logs()

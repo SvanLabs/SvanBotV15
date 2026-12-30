@@ -1086,3 +1086,52 @@ test "Session.decision_line is secret-free, bounded, and consistent across stree
         prev_street = street
     }
 }
+
+test "resync release keeps held hole_cards without table_seq" {
+    let s = dealt()
+    let _ = s.connected(20_000)
+    assert s.catching_up
+    let _ = s.handle(r#"{"type":"hole_cards","table_id":"t1","hand_id":"h1","cards":["As","Ah"]}"#, 21_000)
+    assert s.held.len() == 1
+    let _ = s.handle(r#"{"type":"resync_response","table_id":"t1","to_table_seq":50,"replayed_events":[],"snapshot":{"hand_id":"h1","street":"preflop","dealer_seat":0,"big_blind":20,"pot":30,"seats":[{"seat":0,"name":"alice","stack":1990,"status":"active"},{"seat":2,"name":"me","stack":1980,"status":"active"}],"hero":{"seat":2}}}"#, 22_000)
+    assert s.hole.len() == 2
+}
+
+test "resynced keeps newer answered turns ahead of older pre-disconnect turns" {
+    let s = seated()
+    s.before = ["old|1"]
+    s.answered = ["new|2"]
+    let _ = s.handle(r#"{"type":"resync_response","table_id":"t1","to_table_seq":10,"replayed_events":[],"snapshot":{"hand_id":"h9","street":"idle","dealer_seat":0,"big_blind":20,"pot":0,"seats":[{"seat":0,"name":"alice","stack":2000,"status":"active"},{"seat":2,"name":"me","stack":2000,"status":"active"}],"hero":{"seat":2}}}"#, 32_000)
+    assert s.answered.len() == 2
+    assert s.answered[0] == "old|1" && s.answered[1] == "new|2"
+}
+
+test "Hand.post_of caps short-stack blind all-in when now is zero" {
+    let h = Hand { id: "h1", button: 0, big_blind: 20, hero: 2 }
+    h.seats.push(HandSeat { seat: 0, name: "sb", before_hand: .Some(5), now: .Some(0) })
+    h.seats.push(HandSeat { seat: 2, name: "bb", before_hand: .Some(100), now: .Some(80) })
+    assert h.post_of(h.seats[0]) == 5
+    assert h.start_of(h.seats[0]) == 5
+}
+
+test "Session.held is capped at 512 during catching_up while keeping hole_cards" {
+    let s = dealt()
+    let _ = s.connected(20_000)
+    assert s.catching_up
+    let _ = s.handle(r#"{"type":"hole_cards","table_id":"t1","hand_id":"h1","cards":["As","Ah"]}"#, 21_000)
+    for i in 0..520u64 {
+        let _ = s.handle("{\"type\":\"player_action\",\"table_id\":\"t1\",\"table_seq\":$i,\"hand_id\":\"h1\"}", 21_001 + i)
+    }
+    assert s.held.len() == 512
+    let saw_hole = false
+    for m in s.held {
+        if str_of(m, "type") == "hole_cards" { saw_hole = true }
+    }
+    assert saw_hole
+}
+
+test "Session.recall restores venue name so restarts do not flash an old key alias" {
+    let s = Session.new(5000, "p")
+    s.recall(r#"{"v":1,"bot":"SvanBotV15","at":1000,"state":"offline","answered":[]}"#)
+    assert s.called == "SvanBotV15"
+}

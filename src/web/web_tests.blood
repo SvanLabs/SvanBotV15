@@ -472,8 +472,52 @@ test "day_of guards i64 multiplication overflow and indexed reader skips out-of-
         let d3 = "{\"id\":\"h3\",\"t\":1798588800000}\n"
         std.sys.Fs.write_atomic(path, "$d1$d2$d3")?
         let .Some((lo, hi)) = day_range_ms("2026-12-29") else { assert false; return }
-        let (lines, skipped) = read_log_lines_indexed(path, lo, hi)
+        let (lines, skipped) = read_log_lines_indexed(path, lo, hi, 100 * 1024 * 1024)
         assert lines.len() == 1 && skipped == 2
         assert lines[0].contains("\"h2\"")
+        // Tail windowing drops partial leading line and keeps newest complete lines.
+        let (tail_lines, _) = read_log_lines_indexed(path, 0, std.i64.MAX, d3.len() + 5)
+        assert tail_lines.len() == 1 && tail_lines[0].contains("\"h3\"")
     }
+}
+
+test "line_time_bytes rejects nested t and float prefixes" {
+    assert line_time_bytes(std.bytes.of_str("{\"meta\":{\"t\":123},\"t\":456}").view_of()) == 456
+    assert line_time_bytes(std.bytes.of_str("{\"t\":1.5e12}").view_of()) == 0
+    assert line_time_bytes(std.bytes.of_str("{\"t\":1798502400000,\"id\":\"x\"}").view_of()) == 1798502400000
+}
+
+test "Hand.size handles i64.MIN without overflow" {
+    let h = Hand { bot: "a", log: "a", id: "1", at: 1, net: .Some(std.i64.MIN), hole: "", board: "", pot: 0, bb: 20, end: "won", place: "BTN", players: 2, v: "" }
+    assert h.size() == std.i64.MAX
+}
+
+test "Stats.count guards oversized timestamps without trapping" {
+    let s = Stats {}
+    let line = "{\"a\":[[0,\"c\",10]],\"b\":\"\",\"bb\":20,\"cuts\":[],\"deal\":{\"btn\":0,\"seats\":[[0,\"svanar\",1000,10],[1,\"bob\",1000,20]]},\"id\":\"x\",\"net\":10,\"pot\":30,\"sd\":{},\"t\":999999999999999,\"won\":[0]}"
+    s.count(line, ["svanar"], "svanar")
+    assert s.undated == 1
+}
+
+test "Scene.prize divides by unique matched winners" {
+    let s = Scene { who: [
+        Turnout { seat: 0, name: "a", bet: 100, put: 100 },
+        Turnout { seat: 1, name: "b", bet: 100, put: 100 },
+    ], bb: 20, pot: 200 }
+    assert s.prize([0, 0, 99]) == .Some((100, 200))
+    assert s.prize([99]) == .None
+}
+
+test "Stats.read_hole_line skips entries older than season start" {
+    let s = Stats { from: 2000 }
+    for line in [
+        "{\"at\":1000,\"hand\":\"old\",\"hole\":\"7c2d\"}",
+        "{\"at\":2500,\"hand\":\"new\",\"hole\":\"AsAh\"}",
+        "{\"hand\":\"nodate\",\"hole\":\"KdQs\"}",
+    ] {
+        s.read_hole_line(line)
+    }
+    assert !s.holes.contains("old")
+    assert s.holes.lookup("new") == .Some("AsAh")
+    assert s.holes.lookup("nodate") == .Some("KdQs")
 }

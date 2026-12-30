@@ -77,6 +77,7 @@ def teach(live_dir, old_path, out):
     before = dedup_sort(read([old_path])[0] + [h for h in live if h[0] <= until])
     seen_before = {hand_key(d) for _, d in before}
     learn = [h for h in learn if hand_key(h[1]) not in seen_before]
+    if not learn or not exam: sys.exit(f'empty learn ({len(learn)}) or exam ({len(exam)}) split after deduplication')
     seen_train = seen_before | {hand_key(d) for _, d in learn}
     exam_overlap = sum(1 for _, d in exam if hand_key(d) in seen_train)
     if exam_overlap: sys.exit(f'{exam_overlap} exam hands overlap training or warmup history')

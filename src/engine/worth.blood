@@ -100,8 +100,10 @@ fn Brain.deal_hands(b: Brain, k: Track, sums: [f32], hero: u64, taken: u64, mut 
     let used = taken
     for j in 0..k.g.t.n {
         if j == hero || !k.g.t.live(j) { continue }
+        let all = sums[j * COMBOS + COMBOS - 1]
+        if !(all > 0.0) { return false }
         let found = for _ in 0..30u64 {
-            let h = pick_hand(sums, j * COMBOS, rng.unit() * sums[j * COMBOS + COMBOS - 1])
+            let h = pick_hand(sums, j * COMBOS, rng.unit() * all)
             if b.combos.mask[h] & used == 0 {
                 hands[j] = h
                 used |= b.combos.mask[h]
@@ -114,7 +116,7 @@ fn Brain.deal_hands(b: Brain, k: Track, sums: [f32], hero: u64, taken: u64, mut 
 }
 
 /// One way for the board to fall, with places for the streets that will be `ranked`.
-fn Brain.runout(b: Brain, k: Track, mine: u64, ranked: bool, runs: u64, mut rng: svan.poker.Rng) -> Runout {
+fn Brain.runout(b: Brain, k: Track, mine: u64, ranked: bool, runs: u64, mut rng: svan.poker.Rng, atlas: AtlasIndex, raw: [u8]) -> Runout {
     let o = Runout { cards: k.seen, board: [0u8; 5], views: [[0.0f32; 8]; 4], place: Vec.filled(COMBOS * 8, 0.0f32) }
     for c in 0..k.board.len() { o.board[c] = k.board[c] }
     let have = k.board.len()
@@ -135,10 +137,10 @@ fn Brain.runout(b: Brain, k: Track, mine: u64, ranked: bool, runs: u64, mut rng:
                 o.place[row + COMBOS * 4 + h] = k.now[h]
             }
             if !ranked { return o }
-        } else if b.atlas is .Some(a) {
+        } else if raw.len > 0 {
             let set = svan.poker.set_of(o.board[0..street + 2])
-            a.shares(set, true, mut o.place[row..row + COMBOS])
-            a.shares(set, false, mut o.place[row + COMBOS * 4..row + COMBOS * 5])
+            atlas.shares(raw, set, true, mut o.place[row..row + COMBOS])
+            atlas.shares(raw, set, false, mut o.place[row + COMBOS * 4..row + COMBOS * 5])
         } else {
             let set = svan.poker.set_of(o.board[0..street + 2])
             let now = b.combos.made(set)
@@ -188,7 +190,7 @@ fn Tree.play_ends(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19
 }
 
 /// Plays imagined hands from a flop or turn spot to the end, one option each in turn, and notes how their first street ended.
-pub fn Brain.endings(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> Vec<Ended> {
+pub fn Brain.endings_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, atlas: AtlasIndex, raw: [u8]) -> Vec<Ended> {
     let out: Vec<Ended> = []
     let .Some(own) = b.own else { return out }
     let rng = svan.poker.Rng.new(seed)
@@ -196,7 +198,7 @@ pub fn Brain.endings(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -
     let mine = b.combos.mask[hand]
     let sums = b.sums(k, mine)
     let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [], voice: ALL }
-    for _ in 0..effort.boards { scene.outs.push(b.runout(k, mine, true, effort.runs, mut rng)) }
+    for _ in 0..effort.boards { scene.outs.push(b.runout(k, mine, true, effort.runs, mut rng, atlas, raw)) }
     let t = Thought.open(k.g.t, 0, b.reach)
     let tree = Tree.new()
     let roots: [u32; 11] = [NOWHERE; 11]
@@ -241,14 +243,14 @@ fn Ends.chips(mut e: Ends, worth: Policy, b: Brain, s: Scene, g: Game, looks: [[
 }
 
 /// `Brain.think` for a flop or turn, stopping where the betting of this street is over: there `worth` says what comes.
-pub fn Brain.think_short(b: Brain, worth: Policy, k: Track, hand: u64, samples: u64, seed: u64) -> Thought {
+pub fn Brain.think_short_with(b: Brain, worth: Policy, k: Track, hand: u64, samples: u64, seed: u64, atlas: AtlasIndex, raw: [u8]) -> Thought {
     let t = Thought.open(k.g.t, 0, b.reach)
     let .Some(own) = b.own else { return t }
     let rng = svan.poker.Rng.new(seed)
     let hero = k.g.t.actor
     let mine = b.combos.mask[hand]
     let sums = b.sums(k, mine)
-    let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [b.runout(k, mine, false, 1, mut rng)], voice: ALL }
+    let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [b.runout(k, mine, false, 1, mut rng, atlas, raw)], voice: ALL }
     let tree = Tree.new()
     let roots: [u32; 11] = [NOWHERE; 11]
     let ends = Ends.new()
@@ -292,7 +294,12 @@ pub fn Brain.think_short(b: Brain, worth: Policy, k: Track, hand: u64, samples: 
 /// The short search, put right by a full round: `short` plus how far whole imagined hands end from what the net said halfway.
 /// The net's mistakes cancel out, and only the luck it could not foresee is left.
 pub fn Brain.think_mended(b: Brain, worth: Policy, k: Track, hand: u64, effort: Effort, samples: u64, seed: u64) -> Thought {
-    let t = b.think_short(worth, k, hand, samples, seed)
+    b.think_mended_with(worth, k, hand, effort, samples, seed, AtlasIndex.empty(), b"")
+}
+
+/// `Brain.think_mended` using a borrowed `atlas`/`raw`.
+pub fn Brain.think_mended_with(b: Brain, worth: Policy, k: Track, hand: u64, effort: Effort, samples: u64, seed: u64, atlas: AtlasIndex, raw: [u8]) -> Thought {
+    let t = b.think_short_with(worth, k, hand, samples, seed, atlas, raw)
     let .Some(own) = b.own else { return t }
     if t.samples == 0 { return t }
     let rng = svan.poker.Rng.new(seed ^ 0x5bd1e995)
@@ -300,7 +307,7 @@ pub fn Brain.think_mended(b: Brain, worth: Policy, k: Track, hand: u64, effort: 
     let mine = b.combos.mask[hand]
     let sums = b.sums(k, mine)
     let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [], voice: ALL }
-    for _ in 0..effort.boards { scene.outs.push(b.runout(k, mine, true, effort.runs, mut rng)) }
+    for _ in 0..effort.boards { scene.outs.push(b.runout(k, mine, true, effort.runs, mut rng, atlas, raw)) }
     let tree = Tree.new()
     let ends = Ends.new()
     let sum: [f64; 11] = [0.0f64; 11]

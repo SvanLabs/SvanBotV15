@@ -129,9 +129,24 @@ pub fn fetch(next: str, home: str, id: str, signer: str) -> str needs { std.sys.
     if !had.contains("version") { fail Refused { why: "it does not say which version it is" } }
     // The offer may have changed since the owner pressed the button.
     if id_of(first_line("$part/version")) != .Some(id.clone()) { fail Refused { why: "another version was offered meanwhile" } }
-    std.sys.Fs.write("$part/SUMS", std.bytes.of_str(list))?
-    std.sys.Fs.remove_tree(done)?
-    std.sys.Fs.rename(part, done)?
+    let sums_fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$part/SUMS"), std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move sums_fd)
+    std.sys.Fs.write_all(sums_fd, std.bytes.of_str(list).view_of())?
+    std.sys.Fs.sync(sums_fd, std.os.SyncMode.Stable)?
+    let prev = "$home/releases/.prev-$id"
+    std.sys.Fs.remove_tree(prev)?
+    let had_done = std.sys.Fs.exists(done)?
+    if had_done { std.sys.Fs.rename(done, prev)? }
+    try {
+        std.sys.Fs.rename(part, done)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if had_done { std.sys.Fs.rename(prev, done)? }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$home/releases"))?
+    if had_done { std.sys.Fs.remove_tree(prev)? }
     done
 }
 
@@ -142,6 +157,9 @@ pub fn intact(home: str, id: str) -> bool needs { std.sys.Fs } {
         let list = std.sys.Fs.read_text("$dir/SUMS")?
         for line in list.lines() {
             let .Some((want, path)) = sum_line(line) else { return false }
+            if !tame(path) { return false }
+            let stat = std.sys.Fs.stat("$dir/$path")?
+            if stat.kind != std.sys.FileKind.File || stat.len > MAX_FILE { return false }
             let bytes = std.sys.Fs.read("$dir/$path")?
             if hex(std.crypto.sha256(bytes.view_of())) != want { return false }
         }

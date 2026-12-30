@@ -238,7 +238,8 @@ fn Hand.post_of(h: Hand, s: HandSeat) -> i64 {
     let due: i64 = if small == .Some(s.seat) { h.big_blind / 2 } else if big == .Some(s.seat) { h.big_blind } else { 0 }
     let whole: Option<i64> = s.before_hand
     if whole is .Some(stack) {
-        if s.first_before.is_none() && s.now.is_none() { return std.num.min(due, stack) }
+        let idle = if s.now is .Some(n) { n == 0 } else { true }
+        if s.first_before.is_none() && idle { return std.num.min(due, stack) }
     }
     due
 }

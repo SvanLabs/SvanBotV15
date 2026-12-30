@@ -303,10 +303,7 @@ pub struct ThinkScratch {
     trees: Vec<Tree>
     roots: Vec<[u32; 11]>
     split: Vec<Tally>
-    peak_places: u64 = 0
 }
-
-const HIGH_WATER_PLACES: u64 = 64
 
 pub fn ThinkScratch.sized(street: u64) -> ThinkScratch {
     let trees: Vec<Tree> = [Tree.sized(street)]
@@ -320,25 +317,19 @@ pub fn ThinkScratch.sized(street: u64) -> ThinkScratch {
     }
 }
 
-/// Drops oversized pooled `Runout.place` buffers and resets trees to baseline street capacity.
-pub fn ThinkScratch.reclaim(mut s: ThinkScratch, street: u64) {
-    if s.places.len() > HIGH_WATER_PLACES {
-        s.places = Vec.with_capacity<Vec<f32>>(if street == 3 { 1 } else { 48 })
-        s.peak_places = 0
-    }
-    for i in 0..s.trees.len() {
-        s.trees[i].reset(street)
-    }
-}
-
 /// Thinks about the spot where it is `k`'s actor's turn, holding `hand`.
 pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> Thought {
+    b.think_atlas(k, hand, effort, seed, AtlasIndex.empty(), b"")
+}
+
+/// `Brain.think` using a borrowed `atlas`/`raw` (empty falls back to live ranking).
+pub fn Brain.think_atlas(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, atlas: AtlasIndex, raw: [u8]) -> Thought {
     let scratch = ThinkScratch.sized(k.g.t.street)
-    b.think_with(k, hand, effort, seed, mut scratch)
+    b.think_with_atlas(k, hand, effort, seed, mut scratch, atlas, raw)
 }
 
 /// Fills one board's per-street hand ranks into `place` (split out to keep `think_with`'s frame small).
-fn fill_runout_places(b: Brain, k: Track, board: [u8; 5], runs: u64, mut rng: svan.poker.Rng, mut views: [[f32; 8]; 4], mut place: [f32]) {
+fn fill_runout_places(b: Brain, k: Track, board: [u8; 5], runs: u64, mut rng: svan.poker.Rng, mut views: [[f32; 8]; 4], mut place: [f32], atlas: AtlasIndex, raw: [u8]) {
     let start = k.g.t.street
     for street in start..4 {
         if street > 0 { views[street] = board_view(board[0..street + 2]) }
@@ -349,10 +340,10 @@ fn fill_runout_places(b: Brain, k: Track, board: [u8; 5], runs: u64, mut rng: sv
                 place[row + h] = k.best[h]
                 if row + COMBOS * 4 + h < place.len { place[row + COMBOS * 4 + h] = k.now[h] }
             }
-        } else if b.atlas is .Some(a) {
+        } else if raw.len > 0 {
             let set = svan.poker.set_of(board[0..street + 2])
-            a.shares(set, true, mut place[row..row + COMBOS])
-            if row + COMBOS * 5 <= place.len { a.shares(set, false, mut place[row + COMBOS * 4..row + COMBOS * 5]) }
+            atlas.shares(raw, set, true, mut place[row..row + COMBOS])
+            if row + COMBOS * 5 <= place.len { atlas.shares(raw, set, false, mut place[row + COMBOS * 4..row + COMBOS * 5]) }
         } else {
             let set = svan.poker.set_of(board[0..street + 2])
             let now = b.combos.made(set)
@@ -364,8 +355,8 @@ fn fill_runout_places(b: Brain, k: Track, board: [u8; 5], runs: u64, mut rng: sv
     }
 }
 
-/// `Brain.think` reusing a caller-owned per-worker `ThinkScratch`.
-pub fn Brain.think_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, mut scratch: ThinkScratch) -> Thought {
+/// `Brain.think` reusing a caller-owned per-worker `ThinkScratch` and a borrowed `atlas`/`raw`.
+pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, mut scratch: ThinkScratch, atlas: AtlasIndex, raw: [u8]) -> Thought {
     if b.count && k.g.t.street == 3 && k.g.t.live_count() == 2 {
         let t = Thought.open(k.g.t, effort.also, b.reach)
         if b.count_river(k, hand, mut t) { return t }
@@ -408,7 +399,7 @@ pub fn Brain.think_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64
             o.board[have] = c
             have += 1
         }
-        fill_runout_places(b, k, o.board, effort.runs, mut rng, mut o.views, mut o.place)
+        fill_runout_places(b, k, o.board, effort.runs, mut rng, mut o.views, mut o.place, atlas, raw)
         scene.outs.push(move o)
     }
     let t = Thought.open(k.g.t, effort.also, b.reach)
@@ -486,7 +477,6 @@ pub fn Brain.think_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64
         let Runout { place, .. } = move o
         scratch.places.push(move place)
     }
-    if scratch.places.len() > scratch.peak_places { scratch.peak_places = scratch.places.len() }
     if t.samples == 0 {
         // Nothing to go on: take the free or the safe way out.
         t.best = if k.g.t.to_call() == 0 { 1 } else { 0 }
