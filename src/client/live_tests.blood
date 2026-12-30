@@ -453,3 +453,31 @@ test "a paused bot leaves between hands and does not come back until the pause i
         }
     }
 }
+
+test "Player.finished skips appending a hand id already present in hands-<bot>.jsonl after restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
+        provide { tls.Disabled, http.Client.Reactor(rest) } {
+            let dir = std.r#test.TempDir.with_prefix("svan")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            std.sys.Fs.make_dir_all("${dir.path()}/live")?
+            let cfg = Settings { url: "ws://127.0.0.1:9/ws", api: "http://127.0.0.1:9/api", data_dir: dir.path().clone(), local: true }
+            let path = "${cfg.data_dir}/hands-me.jsonl"
+            let r = svan.api.Record { button: 0, big_blind: 20, players: [], board: [], acts: [], shown: [], winners: [] }
+            history_append(path, r, Source { id: "h1" })?
+            let p = Player {
+                bot: Bot { name: "me", key: "test-key" },
+                cfg,
+                session: Session.new(5000, "t"),
+                engine: svan.engine.Engine.new(),
+            }
+            let empty = svan.engine.AtlasIndex.empty()
+            p.remember_with(empty, b"")
+            p.finished("h1", r.clone(), "", .None, empty, b"")
+            p.finished("h2", r.clone(), "", .None, empty, b"")
+            p.finished("h2", r, "", .None, empty, b"")
+            let lines = std.sys.Fs.read_text(path)?.lines()
+            assert lines.len() == 2 && lines[0].contains("\"id\":\"h1\"") && lines[1].contains("\"id\":\"h2\"")
+        }
+    }
+}
