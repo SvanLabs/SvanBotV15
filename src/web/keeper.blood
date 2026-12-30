@@ -38,6 +38,8 @@ pub struct Setup {
     pub fit: str = "/srv/svan/fit.json",
     /// Nets, experiments and gates for the Lab page.
     pub lab: str = "/srv/svan/lab.json",
+    /// Path to the bots' keys file (names only are ever shown on the website).
+    pub keys: str = "secrets/keys",
     /// Listen on every address, not only this machine's own.
     pub open: bool = false,
     /// For tests: seconds between two points of the season, instead of ten minutes, and as often the keeper looks.
@@ -103,17 +105,17 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
         try {
             let from: i64 = if known.season is .Some(now) { now.starts } else { 0 }
             stats.catch_up(cfg.data, ours, from)?
-            std.sys.Fs.write("${cfg.data}/web/stats.json", std.bytes.of_str(stats.json(wall_ms())))?
+            std.sys.Fs.write_atomic("${cfg.data}/web/stats.json", stats.json(wall_ms()))?
         } catch { e => std.sys.Stdio.eprintln("statistics: $e") }
         try { read_ops(cfg.data, wall_ms(), mut seen_ops, mut recent, mut known.ops)? } catch { e => std.sys.Stdio.eprintln("decision logs: $e") }
         try {
             health.catch_up(cfg.data, wall_ms())?
             let machine = look_at_machine()
             let text = health.json(wall_ms(), std.sys.Fs.read_text(cfg.saved) ?? "", machine, std.sys.Fs.read_text(cfg.fit) ?? "")
-            std.sys.Fs.write("${cfg.data}/web/health.json", std.bytes.of_str(text))?
+            std.sys.Fs.write_atomic("${cfg.data}/web/health.json", text)?
             if trend.add(health, machine, was, wall_ms(), if cfg.step_s > 0 { cfg.step_s * 1000 } else { STEP_MS }) {
                 was = machine
-                std.sys.Fs.write("${cfg.data}/web/trend.json", std.bytes.of_str(std.json.encode(trend)))?
+                std.sys.Fs.write_atomic("${cfg.data}/web/trend.json", std.json.encode(trend))?
             }
             let troubles = Incidents.open(cfg.data)
             let wrong = troubles.missing(live_files(cfg.data), svan.client.paused(cfg.data), wall_ms())
@@ -122,14 +124,14 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
             troubles.hear(wrong, wall_ms())
             let looked = std.num.parse_i64((std.sys.Fs.read_text("${cfg.data}/web/incidents-seen") ?? "0").trim()) ?? 0
             for i in 0..troubles.list.len() { if troubles.list[i].from <= looked { troubles.list[i].seen = true } }
-            std.sys.Fs.write("${cfg.data}/web/incidents.json", std.bytes.of_str(std.json.encode(troubles)))?
+            std.sys.Fs.write_atomic("${cfg.data}/web/incidents.json", std.json.encode(troubles))?
         } catch { e => std.sys.Stdio.eprintln("health: $e") }
         known.meet(people.players, ours)
         people.field = usual(people.players, ours)
         people.ours = ours.clone()
         // Flushed, so a power cut leaves the old one or the new one.
-        try { std.sys.Fs.write("${cfg.data}/web/known.json", std.bytes.of_str(std.json.encode(known)))? } catch { e => std.sys.Stdio.eprintln("known.json: $e") }
-        try { std.sys.Fs.write("${cfg.data}/web/players.json", std.bytes.of_str(std.json.encode(people)))? } catch { e => std.sys.Stdio.eprintln("players.json: $e") }
+        try { std.sys.Fs.write_atomic("${cfg.data}/web/known.json", std.json.encode(known))? } catch { e => std.sys.Stdio.eprintln("known.json: $e") }
+        try { std.sys.Fs.write_atomic("${cfg.data}/web/players.json", std.json.encode(people))? } catch { e => std.sys.Stdio.eprintln("players.json: $e") }
         for _ in 0..(if cfg.step_s > 0 { std.num.min(cfg.step_s, STANDINGS_S) } else { STANDINGS_S }) {
             if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(1)) }
         }
@@ -242,6 +244,8 @@ priv fn Known.standings(mut k: Known, cfg: Setup, now: i64) -> bool needs { http
         // The whole board: our bots can be anywhere on it.
         let pages: Vec<std.json.Value> = []
         for page in 0u64..MAX_PAGES {
+            // A fetch takes up to 20 s; during a shutdown do not start the next one.
+            if std.tasks.scope_cancelled() { return false }
             let rows = fetch("${cfg.api}/season/leaderboard?limit=$PAGE&offset=${page * PAGE}")?
             let full = rows.len() == PAGE
             pages.push(rows)

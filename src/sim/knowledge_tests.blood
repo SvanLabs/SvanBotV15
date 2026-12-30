@@ -86,3 +86,9 @@ test "decisions of one hand are one piece of evidence" {
 test "far is the normal quantile" {
     assert (far(0.025) - 1.96).abs() < 0.001 && (far(0.0005) - 3.2905).abs() < 0.001
 }
+
+test "known stops cleanly on invalid street above river" {
+    let hand = r#"{"deal":{"btn":0,"seats":[[0,"Alfa",1000,20],[1,"bravo",1000,10]]},"bb":20,"b":"Kh7d4s2c9d","a":[[1,"c",10],[0,"x",0],[0,"x",0],[1,"x",0],[0,"x",0],[1,"x",0],[0,"x",0],[1,"x",0]],"cuts":[2,4,6,7],"sd":{"0":"AhAs","1":"QcJc"},"won":[0],"id":"h9","v":"v1"}"#
+    let all = known("$hand\n", "", ["alfa"])
+    assert all.is_empty()
+}

@@ -8,3 +8,21 @@ test "parts of the hands don't overlap and miss none" {
     }
     assert picked("03/6", 0) && picked("03/6", 1500) && !picked("03/6", 500)
 }
+
+test "read skips malformed shown entries with fewer than two cards" {
+    let c = svan.engine.Combos.new()
+    let hand = svan.api.Record {
+        button: 0, big_blind: 20,
+        players: [
+            svan.api.Player { seat: 0, name: "a", stack: 1000, post: 10 },
+            svan.api.Player { seat: 1, name: "b", stack: 1000, post: 20 },
+        ],
+        board: [],
+        acts: [svan.api.Act { seat: 0, street: 0, kind: .Call, added: 10 }, svan.api.Act { seat: 1, street: 0, kind: .Check, added: 0 }],
+        shown: [svan.api.Shown { seat: 0, cards: [1u8] }],
+        winners: [0],
+    }
+    let places = provide { std.tasks.PoolTasks } { svan.sim.places.Places.of(c, [hand.clone()]) }
+    let part = read(c, places, [hand], [Job { record: 0, looks: [[0.0f32; 19]; 6] }])
+    assert part.lines.len() == 2 && part.lines[0].hand == 9999
+}

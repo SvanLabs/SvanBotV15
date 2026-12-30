@@ -75,3 +75,12 @@ test "players of one hand are one piece of evidence" {
     let b = mean_of(together, { s => s.strength })
     assert a.0 == b.0 && b.1 > a.1 * 1.4
 }
+
+test "weigh returns finite defaults when total unblocked weight is zero" {
+    let c = svan.engine.Combos.new()
+    let board = svan.poker.set_of(svan.poker.parse_cards(b"Kh7d4s2c9d") ?? [])
+    let zeros: Vec<f32> = Vec.filled(svan.engine.COMBOS, 0.0f32)
+    let worth: Vec<u32> = Vec.filled(svan.engine.COMBOS, 1u32)
+    let (ll, depth, strength, bits) = weigh(c, zeros, board, 0, worth)
+    assert std.f64.is_finite(ll) && depth == 0.5 && strength == 0.5 && bits == 0.0
+}

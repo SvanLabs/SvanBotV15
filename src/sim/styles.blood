@@ -11,8 +11,12 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
     let b = svan.sim.arena.load_brain(args[1])?
     let count = std.num.parse_u64(args[2]) ?? 1000
-    let least = std.num.parse_u64(args[3]) ?? 200
+    let least = std.num.max(std.num.parse_u64(args[3]) ?? 200, 1)
     let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
     let book = svan.engine.Book.new()
     let names: Vec<str> = []
     for h in hands {

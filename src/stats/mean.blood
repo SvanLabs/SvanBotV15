@@ -29,7 +29,7 @@ pub fn Running.add(mut r: Running, x: f64) {
 /// Sample variance (divides by n - 1). Zero until there are two numbers.
 pub fn Running.variance(r: Running) -> f64 {
     if r.n < 2 { return 0.0 }
-    r.m2 / (r.n - 1).to_f64()
+    std.f64.max(0.0, r.m2) / (r.n - 1).to_f64()
 }
 
 /// Standard error of the mean: how far the mean is likely to be from the true mean.
@@ -43,25 +43,3 @@ pub fn Running.ci95(r: Running) -> f64 {
     Z95 * Running.std_error(r)
 }
 
-/// Exponentially weighted mean: recent numbers count more. `alpha` in (0, 1] is the weight of the
-/// newest number.
-@derive(Copy)
-pub struct Ewma {
-    pub alpha: f64
-    pub value: f64
-    pub seen: u64
-}
-
-pub fn Ewma.new(alpha: f64) -> Ewma {
-    Ewma { alpha: alpha, value: 0.0, seen: 0 }
-}
-
-/// Adds one number. The first number sets the value outright.
-pub fn Ewma.add(mut e: Ewma, x: f64) {
-    if e.seen == 0 {
-        e.value = x
-    } else {
-        e.value += e.alpha * (x - e.value)
-    }
-    e.seen += 1
-}

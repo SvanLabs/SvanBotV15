@@ -4,14 +4,15 @@ namespace svan.solve
 
 /// Every two-card hand that the board does not use, in card order.
 pub fn hands_on(board: [u8]) -> Vec<Hand> {
+    let bset = svan.poker.set_of(board)
     let out: Vec<Hand> = []
     for a in 0..52 {
+        let ba = svan.poker.card_bit(a.to_u8())
+        if bset & ba != 0 { continue }
         for b in (a + 1)..52 {
-            let used = false
-            for c in 0..board.len() {
-                if board[c].to_u64() == a || board[c].to_u64() == b { used = true }
+            if bset & svan.poker.card_bit(b.to_u8()) == 0 {
+                out.push(Hand { a: a.to_u8(), b: b.to_u8() })
             }
-            if !used { out.push(Hand { a: a.to_u8(), b: b.to_u8() }) }
         }
     }
     out
@@ -19,13 +20,10 @@ pub fn hands_on(board: [u8]) -> Vec<Hand> {
 
 /// The showdown strength of each hand on the board. Higher wins.
 pub fn strengths_on(board: [u8], hands: [Hand]) -> Vec<u32> {
-    let out: Vec<u32> = []
+    let bset = svan.poker.set_of(board)
+    let out: Vec<u32> = Vec.with_capacity<u32>(hands.len())
     for h in 0..hands.len() {
-        let cards: Vec<u8> = []
-        for c in 0..board.len() { cards.push(board[c]) }
-        cards.push(hands[h].a)
-        cards.push(hands[h].b)
-        out.push(svan.poker.evaluate(svan.poker.set_of(cards)))
+        out.push(svan.poker.evaluate(bset | svan.poker.card_bit(hands[h].a) | svan.poker.card_bit(hands[h].b)))
     }
     out
 }

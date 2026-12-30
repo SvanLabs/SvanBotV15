@@ -6,10 +6,16 @@ set -eu
 [ "$(id -u)" = 0 ] || { echo "Run it with sudo." >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 bots_home=$(getent passwd bots | cut -d: -f6)
-[ -n "$bots_home" ] || { echo "User bots does not exist." >&2; exit 1; }
+case "$bots_home" in
+    /*) ;;
+    *) echo "User bots does not exist or has a non-absolute home directory." >&2; exit 1 ;;
+esac
 home=$bots_home/svanbot-v15
 next=/srv/svan/next
-[ -x "$next/svan-update" ] || { echo "Nothing to install in $next: run tools/ship.sh first." >&2; exit 1; }
+[ -x "$next/svan-update" ] && [ ! -L "$next/svan-update" ] || { echo "Nothing to install in $next: run tools/ship.sh first." >&2; exit 1; }
+for dir in "$home" /var/lib/svan-update; do
+    [ ! -L "$dir" ] || { echo "Refusing to use symlinked directory: $dir" >&2; exit 1; }
+done
 install -d -o bots -g bots -m 700 "$home" /var/lib/svan-update
 # Checks the version file by file and lets it test itself before anything is touched.
 runuser -u bots -- env SVAN_HOME="$home" SVAN_NEXT="$next" SVAN_DESK=/var/lib/svan-update "$next/svan-update" --first

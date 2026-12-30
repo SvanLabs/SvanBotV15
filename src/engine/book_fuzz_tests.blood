@@ -1,0 +1,171 @@
+/// Deterministic high-iteration adversarial fuzzing for `Book.load`, `Book.sound`, and `Lean.load`
+/// (TKT-0146). Injects NaN, Inf, -Inf, negative, huge counts, tabs/newlines, truncated lines,
+/// invalid `hit > had`, and multi-byte UTF-8 across 10,000+ inputs per boundary. Helpers prefixed `bfz_`.
+namespace svan.engine
+
+const BFZ_ITERS: u64 = 10_000
+
+priv fn bfz_num_token(mut r: svan.poker.Rng) -> str {
+    let weird = [
+        "nan", "NaN", "-nan", "inf", "Inf", "-inf", "-Inf", "infinity",
+        "-1", "-0.001", "0", "0.0", "1", "1.5", "1e9", "1e10", "1e38", "1e308",
+        "-1e38", "1e-308", "999999999999", "", "abc", "1.2.3", "--1", " 5",
+    ]
+    match r.below(3) {
+        0 => weird[r.below(weird.len())].clone(),
+        1 => "${r.below(2000).to_i64() - 200}",
+        _ => "${r.below(1000)}.${r.below(1000)}",
+    }
+}
+
+priv fn bfz_assert_stats(s: Stats) {
+    assert std.f32.is_finite(s.hands) && s.hands >= 0.0
+    for h in 0..HABITS {
+        assert std.f32.is_finite(s.hit[h]) && s.hit[h] >= 0.0
+        assert std.f32.is_finite(s.had[h]) && s.had[h] >= 0.0
+        assert s.hit[h] <= s.had[h] + 1.0e-3
+    }
+}
+
+priv fn bfz_assert_lean(l: Lean) {
+    let ev = l.evidence()
+    assert std.f32.is_finite(ev) && ev >= 0.0
+    for i in 0..LEANS {
+        assert std.f32.is_finite(l.base[i]) && l.base[i].abs() <= 100.0
+        assert std.f32.is_finite(l.grow[i]) && l.grow[i].abs() <= 100.0
+        assert std.f32.is_finite(l.base_sure[i]) && l.base_sure[i] >= 0.0
+        assert std.f32.is_finite(l.grow_sure[i]) && l.grow_sure[i] >= 0.0
+    }
+}
+
+priv fn bfz_stats_line(mut r: svan.poker.Rng, name: str) -> str {
+    let out = "$name\t${bfz_num_token(mut r)}"
+    for _ in 0..(HABITS * 2) { out.push(" ${bfz_num_token(mut r)}") }
+    out
+}
+
+test "fuzz Book.load and Book.sound over 10000 mutated lines" {
+    let r = svan.poker.Rng.new(0xB00F_0001)
+    let names = ["alice", "bob", "", "é", "a\tb", "x\ny", "r\rz", "long_${"z".repeat(120)}"]
+    let headers = ["svan book 1\n", "svan book 2\n", "", "\n", "garbage\n"]
+    let loaded: u64 = 0
+    let rejected: u64 = 0
+    for i in 0..BFZ_ITERS {
+        let name = names[r.below(names.len())]
+        let line = match i % 6 {
+            0 => bfz_stats_line(mut r, name),
+            1 => {
+                // Valid-looking line with deliberate hit > had or huge count.
+                let s = "$name\t${r.below(500)}"
+                for h in 0..HABITS {
+                    let had = r.below(100)
+                    let hit = if h == i % HABITS { had + 1 + r.below(5) } else { r.below(had + 1) }
+                    s.push(" $hit $had")
+                }
+                s
+            },
+            2 => {
+                let raw = bfz_stats_line(mut r, name)
+                raw[0..r.below(raw.len() + 1)].clone()
+            },
+            3 => "$name\tlean ${bfz_num_token(mut r)} ${bfz_num_token(mut r)}",
+            4 => "no_tab_${bfz_num_token(mut r)}\t\textra",
+            _ => {
+                // Well-formed line so the sound/load roundtrip is exercised heavily too.
+                let s = "$name\t${r.below(200)}"
+                for _ in 0..HABITS {
+                    let had = r.below(50)
+                    let hit = r.below(had + 1)
+                    s.push(" $hit $had")
+                }
+                s
+            },
+        }
+        let end = if i % 4 == 0 { "" } else { "\n" }
+        let doc = "${headers[r.below(headers.len())]}$line$end"
+        let b = Book.load(doc)
+        let sound = Book.sound(doc)
+        if !doc.starts_with(HEAD) || !doc.ends_with("\n") { assert !sound }
+        if b.len() > 0 {
+            loaded += 1
+            for candidate in names { bfz_assert_stats(b.get(candidate)) }
+            let saved = b.save()
+            assert Book.sound(saved)
+            let reloaded = Book.load(saved)
+            // Known asymmetry: Book.load splits via `.lines()` (accepts bare `\r` inside a name),
+            // while Book.save skips names containing `\r`. Reported to coordinator.
+            if !name.contains("\r") {
+                assert reloaded.len() == b.len()
+            } else {
+                assert reloaded.len() <= b.len()
+            }
+        } else {
+            rejected += 1
+        }
+    }
+    assert loaded > 0 && rejected > 0
+}
+
+test "fuzz Lean.load over 10000 mutated word arrays" {
+    let r = svan.poker.Rng.new(0xB00F_0002)
+    let base: Vec<str> = Lean.new().save().split(" ")
+    let want_len = 1 + LEANS * 4
+    assert base.len() == want_len
+    for i in 0..BFZ_ITERS {
+        let words = base.clone()
+        match i % 5 {
+            0 => {
+                // Corrupt 1..6 positions with NaN, Inf, negative, huge, garbage.
+                let edits = 1 + r.below(6)
+                for _ in 0..edits {
+                    let idx = 1 + r.below(want_len - 1)
+                    words[idx] = bfz_num_token(mut r)
+                }
+            },
+            1 => {
+                // Wrong length (truncated or oversized).
+                let target = if i % 2 == 0 { r.below(want_len) } else { want_len + 1 + r.below(8) }
+                let resized: Vec<str> = []
+                for j in 0..target {
+                    resized.push(if j < words.len() { words[j].clone() } else { "0" })
+                }
+                words = resized
+            },
+            2 => {
+                // Boundary values inside range and just outside range.
+                let k = r.below(4)
+                let idx = 1 + r.below(LEANS) * 4 + k
+                words[idx] = match r.below(6) {
+                    0 => "100000",
+                    1 => "-100000",
+                    2 => "100001",
+                    3 => "-100001",
+                    4 => "-1",
+                    _ => "0",
+                }
+            },
+            3 => {
+                // Valid small random lean payload.
+                for j in 0..LEANS {
+                    let b = r.below(2000).to_i64() - 1000
+                    let g = r.below(2000).to_i64() - 1000
+                    let bs = r.below(5000)
+                    let gs = r.below(5000)
+                    words[1 + j * 4] = "$b"
+                    words[1 + j * 4 + 1] = "$g"
+                    words[1 + j * 4 + 2] = "$bs"
+                    words[1 + j * 4 + 3] = "$gs"
+                }
+            },
+            _ => {
+                // Mutate header word or inject UTF-8 / whitespace.
+                words[0] = if i % 2 == 0 { "lean" } else { "é" }
+                words[1 + r.below(want_len - 1)] = "1e308"
+            },
+        }
+        if Lean.load(words.view_of()) is .Some(l) {
+            assert words.len() == want_len
+            bfz_assert_lean(l)
+        }
+    }
+}

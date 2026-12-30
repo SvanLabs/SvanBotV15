@@ -192,7 +192,7 @@ async function presses() {
   };
   // Three rounds, the best of each: what else runs on this computer slows some of them, the page itself all.
   for (let round = 0; round < 3; round++) {
-    for (const page of pages.filter(p => !["command", "help", "about"].includes(p))) await press(`nav a[href="#${page}"]`, page);
+    for (const page of pages.filter(p => !["command", "help", "about", "setup"].includes(p))) await press(`nav a[href="#${page}"]`, page);
     await press('nav a[href="#table"]', "table"); await press("[data-matrix]", "the large matrix"); await press("#matrixclose", "close");
     await press('nav a[href="#home"]', "home"); await wait(600); await press("#lookopen", "look and motion"); await press(`#lookways [data-way="${round % 2 ? "night" : "day"}"]`, "colours"); await press("#lookdone", "done");
   }

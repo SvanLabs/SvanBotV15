@@ -58,8 +58,9 @@ if [ -n "${SVAN_SIGN_KEY:-}" ]; then
     [ "$(wc -c < "$out/SIGNATURE")" = 128 ] || { echo "The version could not be signed." >&2; exit 1; }
 fi
 chmod -R a+rX "$out"
+# Swap the offered version in one rename so there is no moment without a /srv/svan/next.
 rm -rf "$shelf/next.old"
-[ -e "$shelf/next" ] && mv "$shelf/next" "$shelf/next.old"
+if [ -e "$shelf/next" ]; then mv "$shelf/next" "$shelf/next.old"; fi
 mv "$out" "$shelf/next"
 rm -rf "$shelf/next.old"
 echo "Ready on the website: $(cat "$shelf/next/version")"

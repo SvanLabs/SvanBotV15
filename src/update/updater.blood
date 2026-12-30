@@ -188,7 +188,7 @@ pub fn Updater.open(at: Places) -> Updater needs { std.sys.Fs } fails { std.sys.
 
 /// On disk for good before anything else happens.
 fn Updater.save(u: Updater) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write("${u.at.desk}/status.json", std.bytes.of_str(std.json.encode(u.s)))?
+    std.sys.Fs.write_atomic("${u.at.desk}/status.json", std.json.encode(u.s))?
 }
 
 fn Updater.note(mut u: Updater, now: i64, kind: str, text: str) needs { std.sys.Stdio } {
@@ -321,6 +321,11 @@ priv fn Updater.spares_bots(u: Updater) -> bool needs { std.sys.Fs } { same_bots
 
 /// Between hands, and not around a season change, unless the bots don't notice.
 priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("${u.at.data}/no-trials") ?? false {
+        std.sys.Stdio.eprintln("trial paused: ${u.at.data}/no-trials present")
+        u.s.since = now
+        return
+    }
     let spared = u.spares_bots()
     if !spared && u.season_change(now) {
         u.s.since = now
@@ -348,7 +353,7 @@ priv fn Updater.keep_books(u: Updater) needs { std.sys.Fs, std.sys.Stdio } {
     try {
         std.sys.Fs.make_dir_all(dir)?
         for e in std.sys.Fs.list(u.at.data)? {
-            if e.name.ends_with(".book") { std.sys.Fs.write("$dir/${e.name}", std.sys.Fs.read("${u.at.data}/${e.name}")?)? }
+            if e.name.ends_with(".book") { std.sys.Fs.write_atomic("$dir/${e.name}", std.sys.Fs.read("${u.at.data}/${e.name}")?)? }
         }
     } catch { e => std.sys.Stdio.eprintln("copying what we know about players: $e") }
 }

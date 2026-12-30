@@ -118,7 +118,7 @@ pub fn cases(hands: str, decisions: str, names: Vec<str>) -> Vec<Case> {
                     out.push(Case {
                         street: a.street.to_u64(), did, said: s.chips, got,
                         size: a.added.to_f64() / std.num.max(pot, 1).to_f64(), win: s.win, lead: s.lead,
-                        last, share: if last { (got + a.added.to_f64()) / all } else { 0.0 },
+                        last, share: if last && all > 0.0 { (got + a.added.to_f64()) / all } else { 0.0 },
                     })
                 }
             }

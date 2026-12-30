@@ -21,13 +21,64 @@ struct Fork {
     deal: u32
 }
 
+/// Default baseline capacities per street (avoids repeated doubling in `Tree.note`).
+const BASE_FORKS: [u64; 4] = [4096, 1024, 256, 64]
+const BASE_CURVES: [u64; 4] = [2048, 512, 128, 64]
+const BASE_DEALS: [u64; 4] = [2048, 1024, 512, 0]
+/// High-water reclaim thresholds so rare preflop `TREE_MOST` spikes do not stay pinned in RSS.
+const HIGH_WATER_FORKS: u64 = 16384
+const HIGH_WATER_CURVES: u64 = 8192
+const HIGH_WATER_DEALS: u64 = 8192
+
 struct Tree {
     forks: Vec<Fork>
     curves: Vec<[f32; 128]>
     deals: Vec<u32>
+    peak_forks: u64 = 0
+    peak_curves: u64 = 0
+    peak_deals: u64 = 0
 }
 
 fn Tree.new() -> Tree { Tree { forks: [], curves: [], deals: [] } }
+
+fn street_index(street: u64) -> u64 { if street < 4 { street } else { 3 } }
+
+/// Pre-allocates a tree sized for `street`, eliminating repeated Vec doubling during `Tree.note`.
+fn Tree.sized(street: u64) -> Tree {
+    let s = street_index(street)
+    Tree {
+        forks: Vec.with_capacity<Fork>(BASE_FORKS[s]),
+        curves: Vec.with_capacity<[f32; 128]>(BASE_CURVES[s]),
+        deals: Vec.with_capacity<u32>(BASE_DEALS[s]),
+    }
+}
+
+/// Post-round reset: keeps warm capacity on the fast path, and reclaims oversized buffers when
+/// tracked peak usage exceeded the high-water mark.
+fn Tree.reset(mut t: Tree, street: u64) {
+    if t.forks.len() > t.peak_forks { t.peak_forks = t.forks.len() }
+    if t.curves.len() > t.peak_curves { t.peak_curves = t.curves.len() }
+    if t.deals.len() > t.peak_deals { t.peak_deals = t.deals.len() }
+    let s = street_index(street)
+    if t.peak_forks > HIGH_WATER_FORKS {
+        t.forks = Vec.with_capacity<Fork>(BASE_FORKS[s])
+        t.peak_forks = 0
+    } else {
+        t.forks.clear()
+    }
+    if t.peak_curves > HIGH_WATER_CURVES {
+        t.curves = Vec.with_capacity<[f32; 128]>(BASE_CURVES[s])
+        t.peak_curves = 0
+    } else {
+        t.curves.clear()
+    }
+    if t.peak_deals > HIGH_WATER_DEALS {
+        t.deals = Vec.with_capacity<u32>(BASE_DEALS[s])
+        t.peak_deals = 0
+    } else {
+        t.deals.clear()
+    }
+}
 
 @inline
 fn Tree.full(t: Tree) -> bool { t.forks.len() >= TREE_MOST }
@@ -70,10 +121,13 @@ fn Tree.note(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6]
 /// Our chips from here on once nobody acts any more. `made` is what everyone's cards make.
 fn Scene.settle(s: Scene, g: Game, made: [u32; 6]) -> f32 {
     let value: [u32; 6] = [0u32; 6]
+    let n = std.num.min(g.t.n, 6)
     if !g.t.won_early() {
-        for j in 0..g.t.n { if g.t.live(j) { value[j] = made[j] } }
+        for j in 0..n { if g.t.live(j) { value[j] = made[j] } }
     }
-    (g.t.stack[s.hero] + g.t.payout(value)[s.hero] - s.start.t.stack[s.hero]).to_f32()
+    let hero = s.hero
+    if hero >= 6 { return 0.0 }
+    (g.t.stack[hero] + g.t.payout(value)[hero] - s.start.t.stack[hero]).to_f32()
 }
 
 /// Plays one imagined hand to the end from `at`. Same dice, same result as `Scene.finish`.
@@ -81,9 +135,13 @@ fn Tree.play(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6]
     let rng = dice
     let at = from.to_u64()
     loop {
-        if t.forks[at].curve == NOWHERE {
-            if t.forks[at].deal == NOWHERE { return s.settle(t.forks[at].g, made) }
-            let row = t.forks[at].deal.to_u64() + out
+        if at >= t.forks.len() { return 0.0 }
+        let curve = t.forks[at].curve
+        if curve == NOWHERE {
+            let deal = t.forks[at].deal
+            if deal == NOWHERE { return s.settle(t.forks[at].g, made) }
+            let row = deal.to_u64() + out
+            if row >= t.deals.len() { return 0.0 }
             if t.deals[row] == NOWHERE {
                 let g = t.forks[at].g
                 g.next_street()
@@ -93,13 +151,16 @@ fn Tree.play(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6]
             at = t.deals[row].to_u64()
             continue
         }
-        let i = t.forks[at].g.t.actor
-        let facing = t.forks[at].g.t.to_call() > 0
-        let p = choose(t.curves[t.forks[at].curve.to_u64()], s.traits(b, out, t.forks[at].g.t.street, hands[i]), facing, t.forks[at].g.t.can_raise())
+        let g_now = t.forks[at].g
+        let i = g_now.t.actor
+        if i >= 6 || curve.to_u64() >= t.curves.len() { return 0.0 }
+        let facing = g_now.t.to_call() > 0
+        let p = choose(t.curves[curve.to_u64()], s.traits(b, out, g_now.t.street, hands[i]), facing, g_now.t.can_raise())
         let act = draw(p, rng.unit())
-        if act == 0 && i == s.hero { return (t.forks[at].g.t.stack[i] - s.start.t.stack[i]).to_f32() }
+        if act >= 10 { return 0.0 }
+        if act == 0 && i == s.hero { return (g_now.t.stack[i] - s.start.t.stack[i]).to_f32() }
         if t.forks[at].next[act] == NOWHERE {
-            let g = t.forks[at].g
+            let g = g_now
             if act == 0 { g.fold() } else if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
             if t.full() { return s.finish(b, looks, g, rng, hands, NOBODY, out) }
             t.forks[at].next[act] = t.note(s, b, own, looks, g, out)

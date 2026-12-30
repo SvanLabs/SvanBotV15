@@ -26,6 +26,18 @@ const USUAL: [f32; 18] = [0.45, 0.24, 0.18, 0.32, 0.05, 0.50, 0.22, 0.27, 0.30, 
 const PRIOR: f32 = 5.0
 /// Old counts fade a little with every new one, so a changed style shows after some hundred.
 pub const FADE: f32 = 0.997
+/// Slower forgetting: keep a little more of the old count. Opt-in, gated on proof.
+pub const FADE_SLOW: f32 = 0.9985
+/// Switch: use the slower fade above. Left off until svan.sim.compare proves it.
+pub const SLOWER_FORGETTING: bool = false
+/// Change-point (style turn) detection. Left off until proven in play.
+pub const CHANGE_POINT: bool = false
+pub const TURN_Z: f32 = 1.5
+pub const TURN_FADE: f32 = 0.9
+/// What a recent answer keeps at the next one: about the last fifteen counts.
+const RECENT: f32 = 0.93
+/// Recent answers it takes before they can say anything.
+const RECENT_MIN: f32 = 6.0
 
 @derive(Copy)
 pub struct Stats {
@@ -34,6 +46,11 @@ pub struct Stats {
     pub hands: f32
     /// What an old count keeps of its weight at every new one.
     pub fade: f32 = FADE
+    /// The last few answers of each habit, to tell whether the player has turned.
+    pub hit_new: [f32; 18] = [0.0f32; 18]
+    pub had_new: [f32; 18] = [0.0f32; 18]
+    pub turn_z: f32 = TURN_Z
+    pub turn_fade: f32 = TURN_FADE
 }
 
 pub fn Stats.new() -> Stats {
@@ -42,9 +59,26 @@ pub fn Stats.new() -> Stats {
 
 @inline
 pub fn Stats.count(mut s: Stats, habit: u64, share: f32) {
-    s.hit[habit] = s.hit[habit] * s.fade + share
-    s.had[habit] = s.had[habit] * s.fade + 1.0
+    s.hit_new[habit] = s.hit_new[habit] * RECENT + share
+    s.had_new[habit] = s.had_new[habit] * RECENT + 1.0
+    let base_fade = if SLOWER_FORGETTING { FADE_SLOW } else { s.fade }
+    let keep = if CHANGE_POINT && s.turned(habit) { s.turn_fade } else { base_fade }
+    s.hit[habit] = s.hit[habit] * keep + share
+    s.had[habit] = s.had[habit] * keep + 1.0
 }
+
+/// Whether the recent answers differ from all of them by more than chance.
+@inline
+pub fn Stats.turned(s: Stats, habit: u64) -> bool {
+    let n = s.had_new[habit]
+    if s.turn_z <= 0.0 || n < RECENT_MIN { return false }
+    let p = s.rate(habit)
+    let off = s.hit_new[habit] / n - p
+    off * off * n > s.turn_z * s.turn_z * p * (1.0 - p)
+}
+
+@inline
+priv fn Stats.changed(s: Stats, habit: u64) -> bool { s.turned(habit) }
 
 /// The frequency, pulled toward the field while there is little to go on.
 @inline
@@ -68,6 +102,8 @@ pub struct Book {
     priv leans: Vec<Lean>
     /// For players met from now on. Another value than `FADE` is for measuring.
     pub fade: f32 = FADE
+    pub turn_z: f32 = TURN_Z
+    pub turn_fade: f32 = TURN_FADE
 }
 
 pub fn Book.new() -> Book {
@@ -82,6 +118,8 @@ pub fn Book.get(b: Book, name: str) -> Stats {
         .None => {
             let s = Stats.new()
             s.fade = b.fade
+            s.turn_z = b.turn_z
+            s.turn_fade = b.turn_fade
             s
         },
     }
@@ -121,23 +159,45 @@ pub fn Book.fill(mut b: Book, other: Book) {
     }
 }
 
+/// Decays every player's counts, hand total, recent counters, and lean evidence by `factor`
+/// (clamped to `[0, 1]`), used once per season transition (V14 ADR-0007).
+pub fn Book.decay(mut b: Book, factor: f32) {
+    let f = std.f32.clamp(factor, 0.0, 1.0)
+    for i in 0..b.all.len() {
+        b.all[i].hands *= f
+        for h in 0..HABITS {
+            b.all[i].hit[h] *= f
+            b.all[i].had[h] *= f
+            b.all[i].hit_new[h] *= f
+            b.all[i].had_new[h] *= f
+        }
+        b.leans[i].decay(f)
+    }
+}
+
 const HEAD: str = "svan book 1\n"
 
 /// One player per line: name, a tab, hands, then hit and had for each habit. What sets a player
 /// apart follows on a line of its own, which versions that don't know it pass over.
 pub fn Book.save(b: Book) -> str {
-    let out: str = HEAD.clone()
+    let out = std.bytes.Bytes.with_capacity(HEAD.len() + b.all.len() * 256)
+    out.push_str(HEAD)
     b.index.for_each { name, i =>
         // Such a name would split its line when read back, and make up another player.
         if name.contains("\t") || name.contains("\n") || name.contains("\r") { return }
         let s = b.all[i]
-        out.push(name)
-        out.push("\t${s.hands}")
-        for h in 0..HABITS { out.push(" ${s.hit[h]} ${s.had[h]}") }
-        out.push("\n")
-        if b.leans[i].evidence() > 0.0 { out.push("$name\t${b.leans[i].save()}\n") }
+        out.push_str(name)
+        out.push_str("\t${s.hands}")
+        for h in 0..HABITS { out.push_str(" ${s.hit[h]} ${s.had[h]}") }
+        out.push_byte(10)
+        if b.leans[i].evidence() > 0.0 {
+            out.push_str(name)
+            out.push_byte(9)
+            out.push_str(b.leans[i].save())
+            out.push_byte(10)
+        }
     }
-    out
+    out.to_str() ?? ""
 }
 
 /// Reads what `save` wrote. Lines that don't fit are left out, and so is a last line without its end:
@@ -148,7 +208,7 @@ pub fn Book.load(text: str) -> Book {
     if !lines.is_empty() && !text.ends_with("\n") { let _ = lines.pop() ?? "" }
     for line in lines {
         let parts = line.split("\t")
-        if parts.len() != 2 { continue }
+        if parts.len() != 2 || parts[0].contains("\r") { continue }
         let nums = parts[1].split(" ")
         if nums[0] == "lean" {
             if Lean.load(nums) is .Some(l) { b.know(parts[0], l) }
@@ -162,18 +222,22 @@ pub fn Book.load(text: str) -> Book {
         let s = Stats.new()
         s.hands = (std.num.parse_f64(nums[0]) ?? 0.0).to_f32()
         for h in 0..HABITS {
-            s.hit[h] = (std.num.parse_f64(nums[1 + h * 2]) ?? 0.0).to_f32()
-            s.had[h] = (std.num.parse_f64(nums[2 + h * 2]) ?? 0.0).to_f32()
+            let hit = (std.num.parse_f64(nums[1 + h * 2]) ?? 0.0).to_f32()
+            let had = (std.num.parse_f64(nums[2 + h * 2]) ?? 0.0).to_f32()
+            if hit > had + 1.0e-3 { good = false; break }
+            s.hit[h] = std.f32.min(hit, had)
+            s.had[h] = had
         }
+        if !good { continue }
         b.put(parts[0], s)
     }
     b
 }
 
-/// A count as `save` writes it: a number, and not below zero.
+/// A count as `save` writes it: a finite number within a reasonable bound, and not below zero.
 priv fn sane(text: str) -> bool {
     let n = (std.num.parse_f64(text) ?? -1.0).to_f32()
-    std.f32.is_finite(n) && n >= 0.0
+    std.f32.is_finite(n) && n >= 0.0 && n <= 1.0e9
 }
 
 /// Whether `text` is a whole book: our first line, nothing cut off at the end, and at least one

@@ -23,6 +23,13 @@ struct Lesson {
 /// The rule players' kinds (see `svan.sim.arena.by_rule`), as often as they are drawn.
 const KINDS: [u64; 5] = [0, 1, 2, 2, 3]
 
+/// V14 ADR-0008 lesson takeover gate: requires `z = mean_gain / se >= 2.5` and a strong enough field.
+pub fn should_take_over(mean_gain: f64, se: f64, field_too_weak: bool) -> bool {
+    if field_too_weak || !(se > 0.0) { return false }
+    if !(std.f64.is_finite(mean_gain) && std.f64.is_finite(se)) { return false }
+    mean_gain / se >= 2.5
+}
+
 /// The share of tables with rule players, from a word like `mix=0.25`. None if it is no share.
 pub fn share(word: str) -> Option<f32> {
     if !word.starts_with("mix=") { return .None }
@@ -88,7 +95,7 @@ fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effo
         for a in 0..svan.engine.ACTIONS { l.worth[a] = std.f32.max((l.worth[a] - top) / pot, -3.0) }
         out.push(l)
         // Mostly the best move, sometimes any, so the net also learns odd corners.
-        let pick = if rng.unit() < 0.2 { 1 + rng.below(t.count - 1) } else { t.best }
+        let pick = if t.count > 1 && rng.unit() < 0.2 { 1 + rng.below(t.count - 1) } else { t.best }
         k.act(b, if pick > 1 { 2 } else { pick }, t.to[pick])
     }
     out
@@ -138,6 +145,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         else { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
     }
     let all = svan.sim.arena.setups(hands[0..svan.sim.train.unseen_from(hands.len())], hands.len() / 7)
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable training tables found.\n")?
+        return
+    }
     if b.own.is_none() {
         // Start from how the field plays, blind to who it is.
         let net = svan.engine.Policy { w: b.policy.w.clone() }
@@ -160,6 +171,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         let first_new = fresh.len()
         for q in got { for l in q { fresh.push(l) } }
         lessons = move fresh
+        if lessons.is_empty() {
+            std.sys.Stdio.write_out("round $round: no turns collected, skipping\n")?
+            continue
+        }
         let net = svan.engine.Policy { w: [] }
         if b.own is .Some(o) { net = svan.engine.Policy { w: o.w.clone() } }
         let before: f64 = 0.0
@@ -185,10 +200,18 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
             }
             adam.move_on(mut net.w, mut g, 0.0015 * (1.0 - far) + 0.0001, 1.0 / BATCH.to_f32())
         }
-        std.sys.write_text("$folder/own.net", net.save())?
-        b.own = .Some(move net)
+        let new_count = lessons.len() - first_new
+        let before_avg = if new_count > 0 { (before / new_count.to_f64()).to_f32() } else { 0.0 }
         let late = (steps - (steps * 4 + 4) / 5).to_f64() * BATCH.to_f64()
-        std.sys.Stdio.write_out("round $round: ${lessons.len() - first_new} new turns, loses ${(before / (lessons.len() - first_new).to_f64()).to_f32()} of the pot a turn, ${(after / late).to_f32()} after learning, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
+        let after_avg = if late > 0.0 { (after / late).to_f32() } else { 0.0 }
+        // Only overwrite own.net when loss improved significantly; otherwise snapshot as own.net.tried (V14 ADR-0008).
+        let gain = (before_avg - after_avg).to_f64()
+        let floor_se = std.f64.max(std.f64.abs(before_avg.to_f64()) * 0.001, 1.0e-6)
+        let improved = new_count == 0 || late <= 0.0 || should_take_over(gain, floor_se, false)
+        let target = if improved { "$folder/own.net" } else { "$folder/own.net.tried" }
+        std.sys.write_text(target, net.save())?
+        if improved { b.own = .Some(move net) }
+        std.sys.Stdio.write_out("round $round: $new_count new turns, loses $before_avg of the pot a turn, $after_avg after learning, kept=$improved, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
     }
     if keep_it {
         std.sys.Stdio.write_out("To build it into the program: tools/build_nets.py\n")?

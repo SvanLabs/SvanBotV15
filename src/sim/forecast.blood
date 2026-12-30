@@ -24,6 +24,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: forecast HANDS MODELS [RIVAL] [all]\n")?
+        return
+    }
     let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
     let all = args[args.len() - 1] == "all"
     let alone = args.len() - (if all { 1u64 } else { 0u64 }) < 3
@@ -52,9 +56,12 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
                 count[k] += n.count[k]
             }
         }
-        let mean = (log[0] + log[1] + log[2] + log[3]) / got.before.len().to_f64()
+        let mean = if got.before.is_empty() { 0.0 } else { (log[0] + log[1] + log[2] + log[3]) / got.before.len().to_f64() }
         std.sys.Stdio.write_out("${if learn { "knowing the person" } else { "by habits alone" }}: ${mean.to_f32()} nats a hand and player, ${got.before.len()} of them\n")?
-        for k in 0..4u64 { std.sys.Stdio.write_out("  ${kinds[k]}: ${(log[k] / count[k]).to_f32()} an action, ${count[k]}\n")? }
+        for k in 0..4u64 {
+            let avg = if count[k] > 0.0 { log[k] / count[k] } else { 0.0 }
+            std.sys.Stdio.write_out("  ${kinds[k]}: ${avg.to_f32()} an action, ${count[k]}\n")?
+        }
         for flop in [false, true] { for all_in in [false, true] { shoves(got, flop, all_in)? } }
         for flop in [false, true] { wars(got, flop)? }
     }
@@ -101,7 +108,9 @@ fn shoves(got: svan.sim.people.People, flop: bool, all_in: bool) needs { std.sys
         } }
         if n < 20.0 { continue }
         let seen = v[1] / n
-        std.sys.Stdio.write_out("  ${if flop { "after" } else { "before" }} the flop, to call ${low}-${top[b]} bb${if all_in { ", all they have" } else { "" }}: fold said ${v[0] / n} seen $seen ± ${std.f32.sqrt(seen * (1.0 - seen) / n)}, raise said ${v[2] / n} seen ${v[3] / n}, $n times; callers' strength said ${v[5] / v[4]} shown ${v[6] / v[4]}, ${v[4]}\n")?
+        let se = std.f32.sqrt(std.f32.max(seen * (1.0 - seen), 0.0) / n)
+        let callers = if v[4] > 0.0 { "callers' strength said ${v[5] / v[4]} shown ${v[6] / v[4]}, ${v[4]}" } else { "no shown callers" }
+        std.sys.Stdio.write_out("  ${if flop { "after" } else { "before" }} the flop, to call ${low}-${top[b]} bb${if all_in { ", all they have" } else { "" }}: fold said ${v[0] / n} seen $seen ± $se, raise said ${v[2] / n} seen ${v[3] / n}, $n times; $callers\n")?
     }
 }
 
@@ -124,6 +133,8 @@ fn wars(got: svan.sim.people.People, flop: bool) needs { std.sys.Stdio } fails {
         } }
         if n < 10.0 { continue }
         let seen = v[1] / n
-        std.sys.Stdio.write_out("  ${if flop { "after" } else { "before" }} the flop, raised $raises times${if raises == 4 { " or more" } else { "" }}, to call ${top[b - 1]}-${top[b]} bb: fold said ${v[0] / n} seen $seen ± ${1.96 * std.f32.sqrt(seen * (1.0 - seen) / n)}, $n times; callers' strength said ${v[3] / v[2]} shown ${v[4] / v[2]}, ${v[2]}\n")?
+        let se = std.f32.sqrt(std.f32.max(seen * (1.0 - seen), 0.0) / n)
+        let callers = if v[2] > 0.0 { "callers' strength said ${v[3] / v[2]} shown ${v[4] / v[2]}, ${v[2]}" } else { "no shown callers" }
+        std.sys.Stdio.write_out("  ${if flop { "after" } else { "before" }} the flop, raised $raises times${if raises == 4 { " or more" } else { "" }}, to call ${top[b - 1]}-${top[b]} bb: fold said ${v[0] / n} seen $seen ± ${1.96 * se}, $n times; $callers\n")?
     } }
 }

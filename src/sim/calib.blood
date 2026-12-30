@@ -17,6 +17,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let samples = std.num.parse_u64(args[4]) ?? 192
     let effort = svan.engine.Effort { boards: 24, samples, runs: 4 }
     let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
     let jobs: Vec<u64> = []
     for i in 0..count { jobs.push(i) }
     // What our own stack is worth: a sixth argument seats us with that many chips.

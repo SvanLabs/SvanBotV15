@@ -46,7 +46,7 @@ function goTo(name, part) {
 /* ---- commands ---- */
 const COMMANDS = () => [
   ["Command centre", "all tables around the core", "full screen everything tables", () => { location.hash = "#command"; }],
-  ["Night colours", "look", "theme dark", () => look_.set("theme", "night")], ["Day colours", "look", "theme light bright", () => look_.set("theme", "day")], ["High contrast", "look", "theme accessibility", () => look_.set("theme", "contrast")],
+  ["Night colours", "look", "theme dark", () => look_.set("theme", "night")], ["Olive colours", "look", "theme olive brass classic green", () => look_.set("theme", "olive")], ["Day colours", "look", "theme light bright", () => look_.set("theme", "day")], ["High contrast", "look", "theme accessibility", () => look_.set("theme", "contrast")], ["Cycle colours (key t)", "look", "theme next switch olive night day contrast", () => cycleTheme()], ["Settings & setup", "appearance, tuning, keys and uninstall", "settings setup install tune specs uninstall transparency", () => { location.hash = "#setup"; }],
   ["Calm: no movement, a still scene", "look", "pause quiet motion off distraction", () => { look_.set("motion", "off"); look_.set("scene", "light"); Core.set(sceneNow()); drawHold(); }],
   ["Movement and scene as usual", "look", "motion on play", () => { look_.set("motion", "auto"); look_.set("scene", "auto"); Core.set(sceneNow()); drawHold(); }],
   ["Look and motion", "settings", "theme quality sound table", () => { drawLooks(); drawRate(); el("looks").showModal(); }], ["Choose what Home shows", "settings", "panels workspace arrange", () => { location.hash = "#home"; setTimeout(() => el("arrange").click(), 200); }],
@@ -54,7 +54,7 @@ const COMMANDS = () => [
 ];
 
 /* ---- the box ---- */
-const PAGE_WORDS = { home: "season bots leaderboard days", table: "live cards thinking", players: "opponents rivals", hands: "replay history search", stats: "results place street version luck opponents", health: "errors backup memory trouble time", updates: "version install rollback", lab: "nets experiments gates versions leaks", help: "keys words questions", about: "what is this source", command: "command centre full screen tables" };
+const PAGE_WORDS = { home: "season bots leaderboard days", table: "live cards thinking", players: "opponents rivals", hands: "replay history search", stats: "results place street version luck opponents", health: "errors backup memory trouble time", updates: "version install rollback", lab: "nets experiments gates versions leaks", setup: "settings install tune specs cpu ram uninstall keys", help: "keys words questions", about: "what is this source", command: "command centre full screen tables" };
 let sought = 0, lately = [], seekTimer = 0, seekAbort = null;
 try { lately = JSON.parse(localStorage.getItem("lately") ?? "[]").filter(x => typeof x === "string").slice(0, 5); } catch { /* private window */ }
 function seek() {

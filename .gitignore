@@ -83,3 +83,12 @@ CLAUDE.md
 AGENTS.md
 GEMINI.md
 
+# Common build/runtime/editor/secret ignores
+.env.local
+.env.*.local
+*.sqlite
+*.sqlite3
+coverage/
+.cache/
+.pytest_cache/
+

@@ -26,3 +26,15 @@ test "a net's origin names its hands, and changes with them" {
     assert a.contains("seed 3\n")
     assert a != origin("1\n3\n", std.bytes.of_str("abc"), 41639, 36609, 28, 3)
 }
+
+test "load_hands deduplicates hand ids and normalizes millisecond timestamps" {
+    let h1 = "{\"id\":\"h1\",\"t\":1700000010000,\"bb\":20,\"deal\":{\"btn\":0,\"seats\":[[0,\"a\",1990,10],[1,\"b\",1980,20]]},\"cuts\":[],\"a\":[[0,\"f\",0]],\"b\":\"\",\"sd\":{}}\n"
+    let h1_dup = "{\"id\":\"h1\",\"t\":1700000020,\"bb\":20,\"deal\":{\"btn\":0,\"seats\":[[0,\"a\",1990,10],[1,\"b\",1980,20]]},\"cuts\":[],\"a\":[[0,\"c\",10],[1,\"x\",0]],\"b\":\"\",\"sd\":{}}\n"
+    let h2 = "{\"id\":\"h2\",\"t\":1700000005,\"bb\":20,\"deal\":{\"btn\":0,\"seats\":[[0,\"c\",1990,10],[1,\"d\",1980,20]]},\"cuts\":[],\"a\":[[0,\"f\",0]],\"b\":\"\",\"sd\":{}}\n"
+    let got = load_hands(std.bytes.of_str("$h1$h1_dup$h2"))
+    assert got.len() == 2
+    // h2 (t=1700000005) sorts before h1 (1700000010000 ms -> 1700000010 s), and h1_dup is dropped.
+    assert got[0].players[0].name == "c"
+    assert got[1].players[0].name == "a"
+    assert got[1].acts.len() == 1
+}

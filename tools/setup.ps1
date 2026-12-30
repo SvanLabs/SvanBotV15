@@ -13,7 +13,7 @@ $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:ProgramFiles\LLVM\bin;$en
 if (-not (Get-Command clang -ErrorAction SilentlyContinue)) { throw "clang is missing. See the first lines of tools\setup.ps1." }
 if (-not (Get-Command blood -ErrorAction SilentlyContinue) -or -not ((blood --version) -match [regex]::Escape($version))) {
     Write-Host "== Blood $version"
-    $install = Join-Path $env:TEMP "blood-install.ps1"
+    $install = Join-Path $env:TEMP ("blood-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
     try {
         Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile $install
         & $install -Version $version

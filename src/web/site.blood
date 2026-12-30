@@ -65,7 +65,7 @@ priv fn answer(status: u16, kind: str, body: str) -> http.Response {
 }
 
 priv fn picture(p: Picture) -> http.Response {
-    let cache = if p.kind.starts_with("text/") { "no-store" }
+    let cache = if p.kind.starts_with("text/") || p.kind == "application/manifest+json" { "no-store" }
         else if p.kind == "font/woff2" { "public, max-age=604800, immutable" }
         else { "public, max-age=86400" }
     http.Response.bytes(200, p.bytes.clone())
@@ -97,15 +97,21 @@ priv fn from_here(req: http.Request) -> bool {
 }
 
 /// `Set-Cookie` for `value`, kept for `seconds`.
-priv fn cookie(value: str, seconds: u64) -> str {
-    // Not `secure`: at home and over a private network the page is plain HTTP.
-    let how = http.CookieOptions { secure: false, same_site: http.SameSite.Strict, max_age: .Some(seconds) }
+priv fn cookie(value: str, seconds: u64) -> str needs { std.sys.Env } {
+    // Secure only when the owner opts in (SVAN_WEB_SECURE_COOKIE=1), e.g. behind a TLS
+    // reverse proxy. At home and over a private network the page is plain HTTP, so the
+    // default stays off and the cookie is sent over HTTP.
+    let secure = match std.sys.Env.var("SVAN_WEB_SECURE_COOKIE") {
+        .Some(v) => v == "1" || v == "true" || v == "yes",
+        .None => false,
+    }
+    let how = http.CookieOptions { secure, same_site: http.SameSite.Strict, max_age: .Some(seconds) }
     http.Cookie.format(COOKIE, value, how) ?? ""
 }
 
 priv fn browser(req: http.Request) -> str { (req.header("user-agent") ?? "").clone() }
 
-priv fn sign_in(req: http.Request, key: str, now: i64, data: str) -> http.Response needs { std.sys.Fs } {
+priv fn sign_in(req: http.Request, key: str, now: i64, data: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let form = http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? "")
     let given = http.Form.get_cloned(form, "key") ?? ""
     if !std.crypto.ct_eq(std.bytes.of_str(given.trim()), std.bytes.of_str(key)) {
@@ -128,7 +134,7 @@ priv fn order(req: http.Request, owner: bool, up: Updates) -> http.Response need
 }
 
 /// Ends every sign-in from before now, this one too.
-priv fn out_everywhere(req: http.Request, owner: bool, data: str, now: i64) -> http.Response needs { std.sys.Fs } {
+priv fn out_everywhere(req: http.Request, owner: bool, data: str, now: i64) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     if !owner { return answer(403, "text/plain; charset=utf-8", "Only the owner can do that.\n") }
     std.sys.Fs.write_atomic("$data/web/signed-out", "$now\n") ?? return answer(500, "text/plain; charset=utf-8", "That could not be saved: all are still signed in.\n")
     note_door(data, "out everywhere", browser(req), now)
@@ -136,7 +142,10 @@ priv fn out_everywhere(req: http.Request, owner: bool, data: str, now: i64) -> h
 }
 
 /// A file another program left, if it is whole JSON, else `null`.
+/// A file another program left, if it is whole JSON and not absurdly large, else `null`.
+/// A huge or damaged file is dropped rather than parsed (DoS guard).
 fn whole_json(text: str) -> str {
+    if text.len() > 1_000_000 { return "null" }
     let read = try std.json.Value.parse(text)
     if read is .Ok(_) { text.trim().clone() } else { "null" }
 }
@@ -174,7 +183,7 @@ priv fn player(req: http.Request, owner: bool, data: str) -> http.Response needs
     }
 }
 
-pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str, keys_path: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/page.css", 1)?
@@ -194,6 +203,9 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.
         b.add(.Post, "/signout-everywhere", 15)?
         b.add(.Post, "/seen", 16)?
         b.add(.Get, "/api/lab", 17)?
+        b.add(.Get, "/api/setup", 18)?
+        b.add(.Post, "/setup", 19)?
+        b.add(.Get, "/api/incident-report", 20)?
         for i in 0u64..files.pictures.len() { b.add(.Get, files.pictures[i].path, FIRST_PICTURE + i.to_u32())? }
     }
 
@@ -201,6 +213,10 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.
         if http.unmatched_response(req) is .Some(miss) { return miss }
         let route = req.route_id()
         if route >= FIRST_PICTURE { return picture(files.pictures[(route - FIRST_PICTURE).to_u64()]) }
+        // Defense-in-depth form size cap even outside `web_serve_options`.
+        if req.method() == .Post && req.body_bytes().len > MAX_FORM_BYTES {
+            return answer(413, "text/plain; charset=utf-8", "That request is too large.\n")
+        }
         // Signing in is not checked: it takes the key itself, and browsers send that form without
         // saying where it came from (our `Referrer-Policy`).
         if req.method() == .Post && route != LOGIN && !from_here(req) {
@@ -209,6 +225,9 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.
         let now = wall_ms()
         let until = signed_until(req, key, now, data)
         let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+        if req.method() == .Get && query.len() > MAX_QUERY_BYTES {
+            return answer(414, "text/plain; charset=utf-8", "That query is too long.\n")
+        }
         match route {
             0 => answer(200, "text/html; charset=utf-8", files.html),
             1 => answer(200, "text/css; charset=utf-8", files.css),
@@ -227,7 +246,7 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.
             },
             7 => player(req, until > 0, data),
             // They hold our cards and thoughts.
-            8 | 9 | 10 | 11 | 13 | 14 | 17 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),
+            8 | 9 | 10 | 11 | 13 | 14 | 17 | 18 | 20 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),
             8 => answer(200, "application/json", hands_json(data, Wanted.from(query), names_of(live_files(data)))),
             9 => {
                 let q = http.Form.parse(query)
@@ -246,6 +265,14 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str): http.
                 answer(200, "application/json", "{\"doors\":${std.json.encode(doors(data))},\"since\":${signed_out_at(data)},\"incidents\":${std.json.encode(inc.list)}}")
             },
             17 => answer(200, "application/json", whole_json(std.sys.Fs.read_text(lab) ?? "")),
+            20 => answer(200, "text/plain; charset=utf-8", Incidents.open(data).report(wall_ms(), std.sys.Fs.read_text("$data/web/health.json") ?? "null", look_at_machine(), (svan.update.id_of(svan.update.first_line("version")) ?? ""))),
+            18 => answer(200, "application/json", setup_json(data, keys_path)),
+            19 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can change setup. Sign in with the owner's key.\n"),
+            19 => {
+                let done = save_setup(req, until > 0, data, keys_path)
+                if done.status == 200 { note_door(data, "setup", browser(req), now) }
+                done
+            },
             15 => out_everywhere(req, until > 0, data, now),
             16 => seen(until > 0, data, now),
             _ => sign_in(req, key, now, data),

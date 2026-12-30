@@ -1,0 +1,140 @@
+/// Deterministic high-iteration adversarial fuzzing for `svan.update` manifest, version,
+/// `first_line`, `Order`, `Status` JSON decoding, and `Updater.open` (TKT-0146). Helpers prefixed `ufz_`.
+namespace svan.update
+
+const UFZ_ITERS: u64 = 10_000
+
+priv fn ufz_rand_str(mut r: svan.poker.Rng, max_len: u64) -> str {
+    let chars = [
+        "a", "z", "0", "9", "A", "Z", "/", "\\", ".", "..", " ", "\t", "\n", "\r",
+        "-", "_", ":", "\"", "{", "}", "[", "]", ",", "é", "♠",
+    ]
+    let out = ""
+    let n = r.below(max_len + 1)
+    for _ in 0..n { out.push(chars[r.below(chars.len())]) }
+    out
+}
+
+priv fn ufz_valid_id(id: str) -> bool {
+    if id.len() < 4 || id.len() > 40 { return false }
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z') { return false }
+    }
+    true
+}
+
+test "fuzz update id_of over 10000 adversarial version lines" {
+    let r = svan.poker.Rng.new(0x09DA_0001)
+    let fixed = [
+        "", "   ", "ab1", "ab12", "ab12cd3 Fold less", "  ab12cd3\tsecond  ",
+        "../etc/passwd", "ab/cd", "ab\\cd", "AB12", "ab12-34", "a".repeat(41),
+        "a".repeat(40), "éééé note", "ab12\n../../evil", "0000", "9999xxxx",
+    ]
+    let ok_ids: u64 = 0
+    let bad_ids: u64 = 0
+    for i in 0..UFZ_ITERS {
+        let line = match i % 3 {
+            0 => fixed[r.below(fixed.len())].clone(),
+            1 => ufz_rand_str(mut r, 48),
+            _ => "${ufz_rand_str(mut r, 12)} ${ufz_rand_str(mut r, 24)}",
+        }
+        if id_of(line) is .Some(id) {
+            ok_ids += 1
+            assert ufz_valid_id(id)
+        } else {
+            bad_ids += 1
+        }
+    }
+    assert ok_ids > 0 && bad_ids > 0
+}
+
+test "fuzz update Status and Order json decode over 10000 mutated payloads" {
+    let r = svan.poker.Rng.new(0x09DA_0002)
+    let status_base = std.json.encode(Status {
+        phase: "trial", live: "aaaa First", bots: "aaaa First", kept: ["aaaa First"],
+        auto: true, from: "aaaa", to: "bbbb", since: 1000, looked: 2000, before: 2, reached: 1,
+        bad: ["cccc"], log: [Event { at: 1000, text: "Installed aaaa First", good: true, kind: "installed" }],
+        counted: true, installed: 1,
+    })
+    let weird = [
+        "{}", "[]", "null", "true", "0", "-1", "1e308", "NaN",
+        r#"{"phase":123}"#,
+        r#"{"kept":"not-array"}"#,
+        r#"{"since":999999999999999999999999}"#,
+        r#"{"since":-9223372036854775808}"#,
+        r#"{"act":"install","id":"../../etc"}"#,
+        r#"{"act":null,"id":[]}"#,
+        "${"[".repeat(64)}1${"]".repeat(64)}",
+        "{\"log\":[{\"at\":1,\"text\":\"${"x".repeat(512)}\",\"good\":true}]}",
+    ]
+    let ok_status: u64 = 0
+    let ok_order: u64 = 0
+    for i in 0..UFZ_ITERS {
+        let payload = match i % 4 {
+            0 => status_base[0..r.below(status_base.len() + 1)].clone(),
+            1 => weird[r.below(weird.len())].clone(),
+            2 => ufz_rand_str(mut r, 80),
+            _ => "{\"phase\":\"${ufz_rand_str(mut r, 10)}\",\"since\":${r.next().to_i64()},\"crashes\":${r.next()}}",
+        }
+        if (try std.json.decode<Status>(payload)) is .Ok(s) {
+            ok_status += 1
+            s.count_old()
+            assert s.counted
+        }
+        if (try std.json.decode<Order>(payload)) is .Ok(_) { ok_order += 1 }
+    }
+    assert ok_status > 0 && ok_order > 0
+}
+
+test "fuzz update first_line and Updater.open over mutated disk inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ufz")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let desk = "$root/desk"
+        std.sys.Fs.make_dir_all(desk)?
+        let r = svan.poker.Rng.new(0x09DA_0003)
+        let at = Places { home: root.clone(), data: "$root/data", next: "$root/next", desk: desk.clone(), signer: "$root/signer" }
+
+        // 10,000 first_line calls against missing/traversal paths plus rotating content.
+        for i in 0..UFZ_ITERS {
+            let path = if i % 20 == 0 {
+                let text = match (i / 20) % 5 {
+                    0 => "",
+                    1 => "  ab12 First  \nsecond\n",
+                    2 => "\r\n\r\n",
+                    3 => "é♠\tline\n",
+                    _ => ufz_rand_str(mut r, 64),
+                }
+                let p = "$root/line.txt"
+                std.sys.Fs.write_atomic(p, text)?
+                p
+            } else {
+                "$root/${ufz_rand_str(mut r, 24)}"
+            }
+            let line = first_line(path)
+            // Note: `.lines()` does not split on bare `\r`, so `first_line` may preserve embedded `\r`;
+            // assert no `\n` survives and `id_of` rejects any `\r` or control characters.
+            assert !line.contains("\n")
+            if id_of(line) is .Some(id) { assert ufz_valid_id(id) }
+        }
+
+        // Mutated status.json roundtrips through Updater.open (valid or cleanly moved to .damaged).
+        let payloads = [
+            "", "{", "[]", "null", "NaN", "{\"phase\":1}", "{\"phase\":\"idle\",\"live\":\"aaaa One\"}",
+            "{\"since\":-1,\"log\":[{\"at\":5,\"text\":\"Installed aaaa One\",\"good\":true}]}",
+            "{\"bad\":[\"\",\"../x\",\"bbbb\"]}",
+        ]
+        for i in 0..500u64 {
+            let body = if i % 2 == 0 {
+                payloads[r.below(payloads.len())].clone()
+            } else {
+                ufz_rand_str(mut r, 64)
+            }
+            std.sys.Fs.write_atomic("$desk/status.json", body)?
+            let u = Updater.open(at)?
+            assert u.s.counted
+        }
+    }
+}

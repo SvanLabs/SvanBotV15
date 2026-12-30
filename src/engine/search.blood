@@ -293,26 +293,100 @@ fn Thought.open(table: svan.poker.Table, also: i32, reach: i32) -> Thought {
     t
 }
 
+/// Reusable per-worker buffers across thinking rounds (never shared across threads).
+/// Pre-sizes `weight`, `sums`, `Runout.place`, and `Tree` buffers by street; post-round `reset`
+/// keeps warm capacity on the fast path and reclaims oversized trees past high-water marks.
+pub struct ThinkScratch {
+    weight: Vec<f32>
+    sums: Vec<f32>
+    places: Vec<Vec<f32>>
+    trees: Vec<Tree>
+    roots: Vec<[u32; 11]>
+    split: Vec<Tally>
+    peak_places: u64 = 0
+}
+
+const HIGH_WATER_PLACES: u64 = 64
+
+pub fn ThinkScratch.sized(street: u64) -> ThinkScratch {
+    let trees: Vec<Tree> = [Tree.sized(street)]
+    ThinkScratch {
+        weight: Vec.with_capacity<f32>(COMBOS * 6),
+        sums: Vec.with_capacity<f32>(COMBOS * 6),
+        places: Vec.with_capacity<Vec<f32>>(if street == 3 { 1 } else { 48 }),
+        trees,
+        roots: Vec.with_capacity<[u32; 11]>(1),
+        split: Vec.with_capacity<Tally>(1),
+    }
+}
+
+/// Drops oversized pooled `Runout.place` buffers and resets trees to baseline street capacity.
+pub fn ThinkScratch.reclaim(mut s: ThinkScratch, street: u64) {
+    if s.places.len() > HIGH_WATER_PLACES {
+        s.places = Vec.with_capacity<Vec<f32>>(if street == 3 { 1 } else { 48 })
+        s.peak_places = 0
+    }
+    for i in 0..s.trees.len() {
+        s.trees[i].reset(street)
+    }
+}
+
 /// Thinks about the spot where it is `k`'s actor's turn, holding `hand`.
 pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> Thought {
+    let scratch = ThinkScratch.sized(k.g.t.street)
+    b.think_with(k, hand, effort, seed, mut scratch)
+}
+
+/// Fills one board's per-street hand ranks into `place` (split out to keep `think_with`'s frame small).
+fn fill_runout_places(b: Brain, k: Track, board: [u8; 5], runs: u64, mut rng: svan.poker.Rng, mut views: [[f32; 8]; 4], mut place: [f32]) {
+    let start = k.g.t.street
+    for street in start..4 {
+        if street > 0 { views[street] = board_view(board[0..street + 2]) }
+        let row = street * COMBOS
+        if row + COMBOS > place.len { break }
+        if street == start {
+            for h in 0..COMBOS {
+                place[row + h] = k.best[h]
+                if row + COMBOS * 4 + h < place.len { place[row + COMBOS * 4 + h] = k.now[h] }
+            }
+        } else if b.atlas is .Some(a) {
+            let set = svan.poker.set_of(board[0..street + 2])
+            a.shares(set, true, mut place[row..row + COMBOS])
+            if row + COMBOS * 5 <= place.len { a.shares(set, false, mut place[row + COMBOS * 4..row + COMBOS * 5]) }
+        } else {
+            let set = svan.poker.set_of(board[0..street + 2])
+            let now = b.combos.made(set)
+            if row + COMBOS * 5 <= place.len { now.shares(mut place[row + COMBOS * 4..row + COMBOS * 5]) }
+            // On the river how hands end up is what they make.
+            if street == 3 { now.shares(mut place[row..row + COMBOS]) }
+            else { b.combos.promise(set, runs, mut rng).shares(mut place[row..row + COMBOS]) }
+        }
+    }
+}
+
+/// `Brain.think` reusing a caller-owned per-worker `ThinkScratch`.
+pub fn Brain.think_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, mut scratch: ThinkScratch) -> Thought {
     if b.count && k.g.t.street == 3 && k.g.t.live_count() == 2 {
         let t = Thought.open(k.g.t, effort.also, b.reach)
         if b.count_river(k, hand, mut t) { return t }
     }
     let rng = svan.poker.Rng.new(seed)
     let hero = k.g.t.actor
-    let n = k.g.t.n
+    let n = std.num.min(k.g.t.n, 6)
     let mine = b.combos.mask[hand]
     // Ranges without our cards or the board, and running sums to draw from.
-    let weight: Vec<f32> = Vec.with_capacity<f32>(COMBOS * 6)
-    let sums: Vec<f32> = Vec.with_capacity<f32>(COMBOS * 6)
+    scratch.weight.clear()
+    scratch.sums.clear()
+    let k_weight = k.weight.view_of()
+    let c_mask = b.combos.mask.view_of()
     for j in 0..n {
         let sum: f32 = 0.0
+        let base = j * COMBOS
         for c in 0..COMBOS {
-            let w: f32 = if b.combos.mask[c] & (mine | k.seen) == 0 { k.weight[j * COMBOS + c] } else { 0.0 }
+            let w: f32 = if c_mask[c] & (mine | k.seen) == 0 { k_weight[base + c] } else { 0.0 }
             sum += w
-            weight.push(w)
-            sums.push(sum)
+            scratch.weight.push(w)
+            scratch.sums.push(sum)
         }
     }
     let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [], voice: ALL }
@@ -320,7 +394,8 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
     let boards = if missing == 0 { 1 } else if missing == 1 { std.num.min(effort.boards, 44) } else { effort.boards }
     let dealt: u64 = 0
     for _ in 0..boards {
-        let o = Runout { cards: k.seen, board: [0u8; 5], views: [[0.0f32; 8]; 4], place: Vec.filled(COMBOS * 8, 0.0f32) }
+        let place = scratch.places.pop() ?? Vec.filled(COMBOS * 8, 0.0f32)
+        let o = Runout { cards: k.seen, board: [0u8; 5], views: [[0.0f32; 8]; 4], place }
         for c in 0..k.board.len() { o.board[c] = k.board[c] }
         let have = k.board.len()
         while have < 5 {
@@ -333,28 +408,8 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
             o.board[have] = c
             have += 1
         }
-        for street in k.g.t.street..4 {
-            if street > 0 { o.views[street] = board_view(o.board[0..street + 2]) }
-            let row = street * COMBOS
-            if street == k.g.t.street {
-                for h in 0..COMBOS {
-                    o.place[row + h] = k.best[h]
-                    o.place[row + COMBOS * 4 + h] = k.now[h]
-                }
-            } else if b.atlas is .Some(a) {
-                let set = svan.poker.set_of(o.board[0..street + 2])
-                a.shares(set, true, mut o.place[row..row + COMBOS])
-                a.shares(set, false, mut o.place[row + COMBOS * 4..row + COMBOS * 5])
-            } else {
-                let set = svan.poker.set_of(o.board[0..street + 2])
-                let now = b.combos.made(set)
-                now.shares(mut o.place[row + COMBOS * 4..row + COMBOS * 5])
-                // On the river how hands end up is what they make.
-                if street == 3 { now.shares(mut o.place[row..row + COMBOS]) }
-                else { b.combos.promise(set, effort.runs, mut rng).shares(mut o.place[row..row + COMBOS]) }
-            }
-        }
-        scene.outs.push(o)
+        fill_runout_places(b, k, o.board, effort.runs, mut rng, mut o.views, mut o.place)
+        scene.outs.push(move o)
     }
     let t = Thought.open(k.g.t, effort.also, b.reach)
     let sum: [f64; 11] = [0.0f64; 11]
@@ -362,14 +417,21 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
     let won: f64 = 0.0
     // One net per deal needs a tree per net.
     let voices = if b.apart { b.voices() } else { 1 }
-    let trees: Vec<Tree> = []
-    for _ in 0..voices { trees.push(Tree.new()) }
-    let roots: Vec<[u32; 11]> = Vec.filled(voices, [NOWHERE; 11])
-    let split: Vec<Tally> = Vec.filled(voices, Tally { sum: [0.0f64; 11], count: 0.0 })
+    let street = k.g.t.street
+    while scratch.trees.len() < voices { scratch.trees.push(Tree.sized(street)) }
+    for v in 0..voices { scratch.trees[v].reset(street) }
+    scratch.roots.clear()
+    scratch.split.clear()
+    for _ in 0..voices {
+        scratch.roots.push([NOWHERE; 11])
+        scratch.split.push(Tally { sum: [0.0f64; 11], count: 0.0 })
+    }
+    let sums_view = scratch.sums.view_of()
+    let outs_len = scene.outs.len()
     for x in 0..effort.samples {
-        let out = x % scene.outs.len()
+        let out = x % outs_len
         // The next net after every round of the boards, so that each meets all of them.
-        let v = x / scene.outs.len() % voices
+        let v = x / outs_len % voices
         if voices > 1 { scene.voice = v }
         let used = scene.outs[out].cards | mine
         let hands: [u64; 6] = [hand; 6]
@@ -378,36 +440,36 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
         for j in 0..n {
             if j == hero || !k.g.t.live(j) { continue }
             let row = j * COMBOS
-            let all = sums[row + COMBOS - 1]
+            let all = sums_view[row + COMBOS - 1]
             if !(all > 0.0) { ok = false; break }
             let found = for _ in 0..30u64 {
-                let lo = pick_hand(sums, row, rng.unit() * all)
-                if b.combos.mask[lo] & used == 0 {
+                let lo = pick_hand(sums_view, row, rng.unit() * all)
+                if c_mask[lo] & used == 0 {
                     hands[j] = lo
-                    used |= b.combos.mask[lo]
+                    used |= c_mask[lo]
                     break true
                 }
             } else { false }
             if !found { ok = false }
             for w in 0..(if b.own.is_some() { 0 } else { WITNESSES }) {
-                seen[j].hand[w] = pick_hand(sums, row, rng.unit() * all).to_u16()
+                seen[j].hand[w] = pick_hand(sums_view, row, rng.unit() * all).to_u16()
                 seen[j].weight[w] = 1.0
             }
         }
         if !ok { continue }
         let dice = svan.poker.Rng.new(rng.next())
         let made: [u32; 6] = [0u32; 6]
-        for j in 0..n { if k.g.t.live(j) { made[j] = svan.poker.evaluate(scene.outs[out].cards | b.combos.mask[hands[j]]) } }
+        for j in 0..n { if k.g.t.live(j) { made[j] = svan.poker.evaluate(scene.outs[out].cards | c_mask[hands[j]]) } }
         for m in 1..t.count {
             let won = if b.own is .Some(own) {
-                if roots[v][m] == NOWHERE { roots[v][m] = trees[v].note(scene, b, own, k.looks, scene.after(t.to[m]), out) }
-                trees[v].play(scene, b, own, k.looks, roots[v][m], hands, made, out, dice).to_f64()
+                if scratch.roots[v][m] == NOWHERE { scratch.roots[v][m] = scratch.trees[v].note(scene, b, own, k.looks, scene.after(t.to[m]), out) }
+                scratch.trees[v].play(scene, b, own, k.looks, scratch.roots[v][m], hands, made, out, dice).to_f64()
             } else { scene.finish(b, k.looks, scene.after(t.to[m]), dice, hands, seen, out).to_f64() }
             sum[m] += won
             square[m] += won * won
-            split[v].sum[m] += won
+            scratch.split[v].sum[m] += won
         }
-        split[v].count += 1.0
+        scratch.split[v].count += 1.0
         let top = true
         let ties: f64 = 1.0
         for j in 0..n {
@@ -418,6 +480,13 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
         if top { won += 1.0 / ties }
         t.samples += 1
     }
+    // Return pooled Runout.place buffers so subsequent rounds reuse them with zero allocations.
+    while !scene.outs.is_empty() {
+        let o = scene.outs.pop() ?? break
+        let Runout { place, .. } = move o
+        scratch.places.push(move place)
+    }
+    if scratch.places.len() > scratch.peak_places { scratch.peak_places = scratch.places.len() }
     if t.samples == 0 {
         // Nothing to go on: take the free or the safe way out.
         t.best = if k.g.t.to_call() == 0 { 1 } else { 0 }
@@ -426,10 +495,10 @@ pub fn Brain.think(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64) -> 
     let count = t.samples.to_f64()
     for m in 1..t.count {
         t.chips[m] = (sum[m] / count).to_f32()
-        t.spread[m] = std.f64.sqrt((square[m] / count - (sum[m] / count) * (sum[m] / count)) / count).to_f32()
+        t.spread[m] = std.f64.sqrt(std.f64.max(square[m] / count - (sum[m] / count) * (sum[m] / count), 0.0) / count).to_f32()
     }
     if voices > 1 && b.doubt > 0.0 {
-        for m in 1..t.count { t.chips[m] -= b.doubt * dispute(split[0..voices], m, t.spread[m]) }
+        for m in 1..t.count { t.chips[m] -= b.doubt * dispute(scratch.split[0..voices], m, t.spread[m]) }
     }
     t.win = (won / count).to_f32()
     t.best = if k.g.t.to_call() > 0 { 0 } else { 1 }
@@ -488,7 +557,7 @@ pub fn Thought.add(mut t: Thought, o: Thought) {
         let gap = t.chips[m] - o.chips[m]
         let v = (t.spread[m] * t.spread[m] * a * a + o.spread[m] * o.spread[m] * b * b + gap * gap * a * b / all) / (all * all)
         t.chips[m] = (t.chips[m] * a + o.chips[m] * b) / all
-        t.spread[m] = std.f32.sqrt(v)
+        t.spread[m] = std.f32.sqrt(std.f32.max(v, 0.0))
     }
     t.win = (t.win * a + o.win * b) / all
     t.samples += o.samples
@@ -501,7 +570,7 @@ pub fn Thought.sure(t: Thought) -> bool {
     for m in 0..t.count {
         if m == t.best || (m == 0 && !t.facing) { continue }
         let d = t.chips[t.best] - t.chips[m]
-        if d * d < 9.0 * (t.spread[m] * t.spread[m] + t.spread[t.best] * t.spread[t.best]) { return false }
+        if !(d * d >= 9.0 * (t.spread[m] * t.spread[m] + t.spread[t.best] * t.spread[t.best])) { return false }
     }
     true
 }

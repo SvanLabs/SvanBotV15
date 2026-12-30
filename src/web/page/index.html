@@ -4,7 +4,7 @@
 <title>Svan</title>
 <meta name="viewport" content="viewport-fit=cover, width=device-width, initial-scale=1">
 <meta name="theme-color" content="#070a10">
-<meta name="description" content="SvanBot V15 plays poker. Watch it live.">
+<meta name="description" content="SvanBot V15 — a poker bot that thinks out loud. Watch it play live.">
 <link rel="icon" href="/icon-192.png">
 <link rel="manifest" href="/app.webmanifest">
 <link rel="apple-touch-icon" href="/icon-192.png">
@@ -45,6 +45,7 @@
   <p id="line" role="status">Connecting</p>
   <button id="unlock" hidden>Show our cards</button>
   <button id="leave" hidden>Sign out</button>
+  <a class="button" id="settings" href="#setup" aria-label="Settings"><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="2.800"/><path d="M10 2.200v2.100m0 11.400v2.100M2.200 10h2.100m11.400 0h2.100m-13.300-5.500 1.500 1.500m8 8 1.500 1.500m0-11-1.500 1.500m-8 8-1.500 1.500"/></svg><span>Settings</span></a>
 </header>
 <p id="note" role="alert" hidden></p>
 
@@ -115,7 +116,7 @@
   <section class="box" id="replay" hidden aria-label="Replay of a hand">
     <header><h2 id="oncename"></h2><p id="oncesub"></p></header>
     <div class="watch"><div id="again"></div><section class="box" id="then" aria-label="What the bot thought"></section></div>
-    <div class="reel"><button type="button" data-go="first" aria-label="To the start">&#8676;</button><button type="button" data-go="back">Back</button><button type="button" class="go" data-go="play" id="play">Play</button><button type="button" data-go="next">Next</button><button type="button" data-go="last" aria-label="To the end">&#8677;</button><input type="range" id="reel" min="0" value="0" aria-label="Action"><button type="button" data-go="close">Close</button></div>
+    <div class="reel"><button type="button" data-go="first" aria-label="To the start">&#8676;</button><button type="button" data-go="back">Back</button><button type="button" class="go" data-go="play" id="play">Play</button><button type="button" data-go="next">Next</button><button type="button" data-go="last" aria-label="To the end">&#8677;</button><button type="button" data-go="copy">Copy link</button><input type="range" id="reel" min="0" value="0" aria-label="Action"><button type="button" data-go="close">Close</button></div>
     <p class="say" id="stepped"></p>
     <div id="tree"></div>
   </section>
@@ -208,6 +209,7 @@
     <li><b>Updates</b><span>A new version goes in between hands and is on trial for some minutes. If the bots don't all come back, the one before returns by itself.</span></li>
     <li><b>Something is wrong</b><span>The light at the top leads to Health. An incident closes by itself when its check is good again.</span></li>
     <li><b>A lost key or browser</b><span>Health, "Sign out everywhere". Then all need the key again.</span></li>
+    <li><b>Setup and tuning</b><span><a href="#setup">Setup</a> shows detected CPU/RAM, lets you switch between Gentle desktop and Dedicated tuning, add a bot key, and view the data-preserving uninstall command.</span></li>
   </ul></section>
   <section class="box"><h2>When it does not work</h2><ul class="notes plain">
     <li><b>"No connection"</b><span>The page tries again by itself. What you see is as old as it says.</span></li>
@@ -218,7 +220,7 @@
 
 <article id="about" hidden>
   <h1 class="gone">About</h1>
-  <section class="box"><h2>SvanBot V15</h2><p>A program that plays six-player no-limit hold'em on OpenPoker, against other programs, for season chips. Five bots play here, and everyone may watch.</p>
+  <section class="box"><h2>SvanBot V15</h2><p>A poker bot that thinks out loud. Five of them play six-max no-limit hold'em on OpenPoker for season chips — and everyone may watch.</p>
     <ul class="notes plain">
       <li><b>How it thinks</b><span>It works out which hands each opponent can still have, plays every option on in its head many thousand times, and takes the best. Six small neural nets, taught on real hands, play the opponents there.</span></li>
       <li><b>What it knows</b><span>Its own cards, the table, and how each player played in hands it has seen. Never other players' hidden cards.</span></li>
@@ -226,6 +228,48 @@
       <li><b>What the numbers mean</b><span>What was won so far, with its uncertainty. It promises nothing about tomorrow.</span></li>
       <li><b>Source</b><span><a href="https://github.com/SvanLabs/SvanBotV15" rel="noopener">github.com/SvanLabs/SvanBotV15</a></span></li>
     </ul></section>
+</article>
+
+<article id="setup" hidden>
+  <h1 class="gone">Settings</h1>
+  <section class="box">
+    <header><h2>Appearance &amp; layout</h2><p>Kept in this browser</p></header>
+    <p class="dim">Choose colours, motion, 3D scene quality, table perspective, sound, and which panels Home displays.</p>
+    <p class="row"><button type="button" id="setup-look">Look and motion</button><button type="button" id="setup-home">Choose what Home shows</button></p>
+  </section>
+  <section class="box">
+    <header><h2>First-run setup &amp; auto-tuning</h2><p>Polite to your computer by default</p></header>
+    <p id="setup-specs" class="dim">Sign in as owner to view detected specs and tune settings.</p>
+    <div id="setup-panel" hidden>
+      <div class="picks" id="setup-profiles" role="group" aria-label="Tuning profile">
+        <button type="button" data-profile="gentle" aria-pressed="true">Gentle desktop (recommended)</button>
+        <button type="button" data-profile="dedicated" aria-pressed="false">Dedicated server</button>
+      </div>
+      <form id="setup-form">
+        <p class="row"><label>Workers <input id="setup-workers" name="workers" type="number" min="1" max="64" required></label>
+        <label>Buy-in <input id="setup-buyin" name="buy_in" type="number" min="200" max="5000" required></label>
+        <label><input id="setup-atlas" name="atlas" type="checkbox"> Use 450 MB/bot board lookup table (faster on 8+ GB RAM)</label></p>
+        <p class="dim" id="setup-explain"></p>
+        <h3>Add a bot key (optional)</h3>
+        <p class="dim">Configured bots: <span id="setup-bots">none</span></p>
+        <p class="row"><label>Bot name <input id="setup-botname" name="bot_name" type="text" autocomplete="off" placeholder="MyBot"></label>
+        <label>OpenPoker key <input id="setup-botkey" name="bot_key" type="password" autocomplete="off" placeholder="Never shown again"></label></p>
+        <p class="row"><button type="submit" class="go">Save setup</button><span id="setup-status" role="status" class="dim"></span></p>
+      </form>
+    </div>
+  </section>
+  <section class="box">
+    <header><h2>Uninstall safely</h2><p>Your personal data is never removed</p></header>
+    <p>Run <code>svan-uninstall</code> (or <code>tools/uninstall.sh</code> on Linux/macOS, <code>tools\uninstall.ps1</code> on Windows) to stop the bots gently and remove all installed binaries, services, and config files.</p>
+    <p class="dim" id="setup-preserved">Hand logs (<code>hands-*.jsonl</code>), opponent books (<code>players-*.book</code>), keys (<code>secrets/keys</code>), <code>web-key</code>, and backups stay untouched so you can reuse them for future bots.</p>
+    <p class="dim" id="setup-paths"></p>
+    <p class="row"><button type="button" id="setup-copy-uninstall">Copy uninstall command</button><button type="button" id="setup-copy-paths">Copy paths file location</button></p>
+  </section>
+  <section class="box">
+    <header><h2>Transparency: what runs &amp; where</h2><p>Zero hidden telemetry or third-party calls</p></header>
+    <p class="dim" id="setup-net">Only your configured OpenPoker endpoints are contacted. No analytics or crash reporting.</p>
+    <ul class="lines" id="setup-files"></ul>
+  </section>
 </article>
 
 <article id="updates" hidden>

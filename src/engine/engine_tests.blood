@@ -199,6 +199,30 @@ test "an opponent who can hold no cards at all gets us a safe answer, not a gues
     assert t2.samples == 0 && t2.best == 0
 }
 
+test "ThinkScratch reuses buffers with fewer steady-state allocations and reclaims past high-water" {
+    let e = Engine.new()
+    let c = e.brain.combos.of(50, 51)
+    let .Some(k) = e.follow(spot_of("AsAh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 90 }], 80, 180, 2000)) else { assert false; return }
+    let scratch = ThinkScratch.sized(k.g.t.street)
+    let effort = Effort { boards: 4, samples: 40, runs: 2 }
+    // Warm up scratch once.
+    let w = e.brain.think_with(k, c, effort, 7, mut scratch)
+    assert w.samples > 0
+    // Steady-state reuse produces identical output with fewer heap allocations than fresh think.
+    let a0 = std.perf.heap_allocs()
+    let r1 = e.brain.think_with(k, c, effort, 9, mut scratch)
+    let reused_allocs = std.perf.heap_allocs() - a0
+    let a1 = std.perf.heap_allocs()
+    let r2 = e.brain.think(k, c, effort, 9)
+    let fresh_allocs = std.perf.heap_allocs() - a1
+    assert r1.samples == r2.samples && r1.best == r2.best && r1.chips[r1.best] == r2.chips[r2.best]
+    assert reused_allocs < fresh_allocs
+    // High-water reclaim resets peak tracker cleanly when oversized.
+    scratch.trees[0].peak_forks = HIGH_WATER_FORKS + 1
+    scratch.reclaim(k.g.t.street)
+    assert scratch.trees[0].peak_forks == 0
+}
+
 test "no cards are ruled out by what a player does, however odd it is for them" {
     let e = Engine.new()
     let shove = svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 1990 }
@@ -218,6 +242,54 @@ test "the bots learn what sets a person apart, and keep it" {
     let h = svan.engine.read_hand(LINE)?
     for _ in 0..3 { e.learn(h) }
     assert e.known() == (3, 6) && e.save().contains("\tlean")
+}
+
+test "meet_all leaves pre-hand Stats untouched and ignores winners and future board cards" {
+    let e = Engine.new()
+    let h1 = svan.engine.read_hand(LINE)?
+    let h2 = h1.clone()
+    h2.winners = [0u8, 1u8, 2u8]
+    let b1 = Book.new()
+    e.brain.meet_all(mut b1, h1)
+    assert b1.len() > 0
+    for p in h1.players {
+        assert b1.get(p.name).hands == 0.0
+        for k in 0..HABITS {
+            assert b1.get(p.name).had[k] == 0.0
+            assert b1.get(p.name).hit[k] == 0.0
+        }
+    }
+    let b2 = Book.new()
+    e.brain.meet_all(mut b2, h2)
+    assert b1.save() == b2.save()
+    // Calling meet_all before Book.learn ensures Lean sees pre-hand Stats (no same-hand leakage).
+    let b_order = Book.new()
+    e.brain.meet_all(mut b_order, h1)
+    let leans_before = b_order.save()
+    b_order.learn(h1)
+    assert b_order.get(h1.players[0].name).hands == 1.0
+    // After Book.learn, Stats changed while Lean stayed identical to pre-learn meet_all output.
+    for p in h1.players {
+        assert b_order.lean(p.name).evidence() == b1.lean(p.name).evidence()
+    }
+    assert leans_before != b_order.save()
+}
+
+test "Book.learn does not leak winners or unacted board cards into pre-action habits" {
+    let h1 = svan.engine.read_hand(LINE)?
+    let h2 = h1.clone()
+    h2.winners = [0u8]
+    let b1 = Book.new()
+    let b2 = Book.new()
+    b1.learn(h1)
+    b2.learn(h2)
+    assert b1.save() == b2.save()
+    // Showdown cards never change observed action counts.
+    let h3 = h1.clone()
+    h3.shown = []
+    let b3 = Book.new()
+    b3.learn(h3)
+    assert b1.save() == b3.save()
 }
 
 test "no raise is weighed that nobody could answer" {

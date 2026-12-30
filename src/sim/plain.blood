@@ -263,7 +263,7 @@ pub fn lead(a: Score, b: Score) -> Vec<f32> {
 
 fn Score.line(s: Score) -> str {
     let all = s.log[0] + s.log[1] + s.log[2] + s.log[3]
-    let out = "${s.name}: ${(all / s.hand.len().to_f64()).to_f32()} nats a hand; an action unraised, raised, free to bet, facing a bet"
+    let out = "${s.name}: ${(all / std.f64.max(s.hand.len().to_f64(), 1.0)).to_f32()} nats a hand; an action unraised, raised, free to bet, facing a bet"
     for k in 0..4u64 { out.push(" ${(s.log[k] / std.f64.max(s.count[k], 1.0)).to_f32()}") }
     out
 }
@@ -274,6 +274,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.write_out("usage: plain HANDS MODELS LEARN EXAM [choose]\n")?
+        return
+    }
     let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
     let learn = std.num.parse_u64(args[2]) ?? 0
     let from = hands.len() - std.num.min(std.num.parse_u64(args[3]) ?? 0, hands.len())

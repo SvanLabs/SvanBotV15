@@ -26,7 +26,9 @@ pub struct Incidents {
 }
 
 pub fn Incidents.open(data: str) -> Incidents needs { std.sys.Fs } {
-    std.json.decode<Incidents>(std.sys.Fs.read_text("$data/web/incidents.json") ?? "") ?? Incidents {}
+    let text = std.sys.Fs.read_text("$data/web/incidents.json") ?? ""
+    if text.len() > 1_000_000 { return Incidents {} }
+    std.json.decode<Incidents>(text) ?? Incidents {}
 }
 
 /// Takes in what is wrong right now, as (kind, words). What is not in it any more is over.
@@ -93,5 +95,23 @@ pub fn Health.wrong(h: Health, m: Machine, saved: str, now: i64) -> Vec<(str, st
         if room > 0 && room < 20_000_000_000 { out.push(("disk", "Only ${room / 1_000_000_000} GB left on the disk")) }
     }
     if m.total > 0 && m.free * 10 < m.total { out.push(("memory", "Only ${m.free / 1_000_000} MB of memory left")) }
+    out
+}
+
+/// A prompt for an AI: everything it needs to look at an incident, in one block of text.
+pub fn Incidents.report(s: Incidents, now: i64, health: str, m: svan.web.Machine, version: str) -> str {
+    let out = "Incident report for SvanBot V15\n"
+    out.push("Generated: ${now}\n")
+    out.push("Version: ${version}\n\n")
+    out.push("Open incidents (${s.list.filter({ x => x.until == 0 }).len()}):\n")
+    for x in s.list {
+        if x.until != 0 { continue }
+        out.push("- [${x.kind}] ${x.what} (since ${x.from}, ${now - x.from} ms ago)\n")
+    }
+    if s.list.filter({ x => x.until == 0 }).is_empty() { out.push("- none\n") }
+    out.push("\nMachine: free=${m.free} total=${m.total} used=${m.used} started=${m.started}\n")
+    out.push("Health (raw): ${health}\n\n")
+    out.push("Please analyze the incidents above. For each: likely root cause, affected component, ")
+    out.push("severity (P0/P1/P2), and a concrete fix with a test. Suggest which ticket to update.\n")
     out
 }

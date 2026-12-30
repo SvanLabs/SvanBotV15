@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the SvanBot V15 daily self-check once a day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

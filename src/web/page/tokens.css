@@ -1,6 +1,6 @@
 /* Every colour, shadow, corner and duration of the page. page.css uses only these names.
    What they mean: beam is what matters now (chosen, live, ours), violet is thought, green and red are only ever chips won
-   and lost or good and bad, amber waits. Three looks: night (as below), day, contrast. look.js picks one before the page shows. */
+   and lost or good and bad, amber waits. Four looks: night (as below), olive, day, contrast. look.js picks one before the page shows. */
 @font-face { font-family: Saira; src: url(/saira.woff2) format("woff2"); font-display: swap; font-weight: 300 700; font-stretch: 87.5% 125% }
 @font-face { font-family: Plain; src: url(/familjen-grotesk.woff2) format("woff2"); font-display: swap; font-weight: 400 700 }
 @font-face { font-family: Data; src: url(/martian-mono.woff2) format("woff2"); font-display: swap; font-weight: 400 600 }
@@ -44,6 +44,24 @@
   --chip-gold: oklch(.8 .13 85); --chip-violet: oklch(.6 .17 295); --chip-ink: oklch(.35 .02 255); --chip-green: oklch(.62 .12 163); --chip-red: oklch(.58 .19 18); --chip-pale: oklch(.72 .02 240);
   --bot-1: oklch(.75 .14 35); --bot-2: oklch(.79 .11 235); --bot-3: oklch(.76 .13 310); --bot-4: oklch(.83 .13 165); --bot-5: oklch(.83 .13 82);
   --beak: oklch(.76 .15 55); --feather: oklch(.97 .008 230);
+}
+:root[data-theme="olive"] {
+  color-scheme: dark;
+  --night: #14170f; --bar: #11140c; --box: #1b2015; --lift: #262c1e; --high: #313826;
+  --edge: #313826; --rim: #434d35; --glint: oklch(1 0 0 / .05);
+  --picked: var(--high);
+  --text: #f0f2e7; --dim: #a6ae93; --ink: #1d1a0e;
+  --beam: #ddb65f; --beam-soft: color-mix(in srgb, #ddb65f 16%, transparent); --beam-far: color-mix(in srgb, #ddb65f 6%, transparent);
+  --steel: #7b8561; --ice: #b9c8a8;
+  --violet: oklch(.76 .075 295); --violet-soft: oklch(.76 .075 295 / .14);
+  --amber: #ddb65f;
+  --up: #86c99e; --down: #e4978f; --alarm: #b33e47; --alarm-back: #2b1817;
+  --s1: #c98500; --s2: #3987e5; --s3: #d55181;
+  --well: #0d100a; --veil: #0d100ac8;
+  --low: 0 1px 2px #00000042, 0 4px 12px #00000024;
+  --glow: 0 0 0 1px var(--beam);
+  --scene-night: #10130c; --scene-ink: #1b2015; --scene-plate: #161b11; --scene-raised: #242b1c; --scene-rail: #313826;
+  --scene-shadow: #14170f; --scene-cloth: #1c2416; --scene-pool: #364428; --scene-line: #7b8561; --scene-bright: #ddb65f; --scene-neon: #ddb65f;
 }
 :root[data-theme="day"] {
   color-scheme: light;

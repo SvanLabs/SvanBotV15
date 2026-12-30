@@ -13,6 +13,13 @@ test "a table is worth what the fit says" {
     // More than we can win does not count, and nothing is too small to be read.
     assert e.table_worth(five, 1000) < e.table_worth(five, 5000)
     assert std.f32.abs(e.table_worth([sat("a", 0)], 0)) < 1000.0
+    // Deep stacks stay at least as valuable as 5,000-chip stacks and never extrapolate downward.
+    let deep: Vec<svan.api.Player> = []
+    for n in ["a", "b", "c", "d", "e"] { deep.push(sat(n, 80_000)) }
+    let w5 = e.table_worth(five, 5_000)
+    let w16 = e.table_worth(deep, 16_000)
+    let w80 = e.table_worth(deep, 80_000)
+    assert w16 > w5 && w80 == w16
 }
 
 test "habits we have seen count, more so the longer we have watched" {

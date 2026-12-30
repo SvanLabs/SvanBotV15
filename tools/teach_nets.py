@@ -55,6 +55,18 @@ def tool(name):
     subprocess.run(['blood', 'build', '--release', f'svan.sim.{name}.main', '-o', path], check=True, stdout=subprocess.DEVNULL)
     return path
 
+def hand_key(d):
+    return d.get('id') or hashlib.sha256(json.dumps(d, sort_keys=True, separators=(',', ':')).encode()).digest()
+
+def dedup_sort(hands):
+    out, seen = [], set()
+    for t, d in sorted(hands, key=lambda h: h[0]):
+        k = hand_key(d)
+        if k in seen: continue
+        seen.add(k)
+        out.append([t, d])
+    return out
+
 def teach(live_dir, old_path, out):
     began = time.time()
     if os.path.exists(out): sys.exit(f'{out} is there already')
@@ -62,7 +74,12 @@ def teach(live_dir, old_path, out):
     live, bad = read(sorted(glob.glob(f'{live_dir}/hands-*.jsonl')))
     learn, exam = cut(live, until)
     if len(learn) + len(exam) < LEAST: sys.exit(f'only {len(learn) + len(exam)} new hands since {stamp(until)}, {LEAST} are needed')
-    before = read([old_path])[0] + [h for h in live if h[0] <= until]
+    before = dedup_sort(read([old_path])[0] + [h for h in live if h[0] <= until])
+    seen_before = {hand_key(d) for _, d in before}
+    learn = [h for h in learn if hand_key(h[1]) not in seen_before]
+    seen_train = seen_before | {hand_key(d) for _, d in learn}
+    exam_overlap = sum(1 for _, d in exam if hand_key(d) in seen_train)
+    if exam_overlap: sys.exit(f'{exam_overlap} exam hands overlap training or warmup history')
     os.makedirs(out)
     write(f'{out}/learn.jsonl', before[-10000:] + learn)
     write(f'{out}/exam.jsonl', (before + learn)[-KNOWN * len(exam):] + exam)

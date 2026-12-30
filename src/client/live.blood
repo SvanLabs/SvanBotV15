@@ -22,8 +22,12 @@ pub struct Settings {
     pub wire: bool = false,
     /// Cores that think about one decision together.
     pub workers: u64 = 16,
+    /// Load and build the 450 MB/bot board lookup table. False saves RAM on smaller computers.
+    pub atlas: bool = true,
     /// The version that runs, as the updater names it. Empty when started by hand.
     pub version: str = "",
+    /// Current season number (0 = unspecified); triggers a one-time 50% book decay on change.
+    pub season: u64 = 0,
 }
 
 /// How long a send may block before the socket counts as dead.
@@ -56,6 +60,8 @@ struct Player {
     /// The newest table event in what we keep of our seat on disk, -1 at no table.
     kept_seq: i64 = 0,
     kept_at: u64 = 0,
+    /// Answers sent since the running hand was last kept, as `Session.sent` stood then.
+    kept_sent: u64 = 0,
     /// Our number in the crew.
     i: u64 = 0,
     bot: Bot,
@@ -113,6 +119,11 @@ fn Player.remember(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         p.engine.fill(std.sys.Fs.read_text(p.cfg.seed_book) ?? "")
         p.older = text
     }
+    if p.cfg.season > 0 {
+        if apply_season_decay(p.cfg.data_dir, p.cfg.season, mut p.engine) {
+            say(p.bot.name, "new season ${p.cfg.season}: decayed opponent reads by 50%")
+        }
+    }
     p.behind = true
     p.catch_up()
     // Nothing has been published yet, so this is still the last picture before the restart.
@@ -139,12 +150,16 @@ priv fn Player.caught_up(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.s
 
 priv fn Player.running_path(p: Player) -> str { "${p.cfg.data_dir}/running-${p.bot.name}.json" }
 
-/// Keeps the running hand on disk, when something in it is new or five seconds passed.
+/// Keeps the running hand on disk, when something in it is new, an answer was sent since, or five
+/// seconds passed. The sent count matters: answered turns are kept with the hand, so a restart
+/// right after answering must not offer the venue the same turn twice.
 priv fn Player.keep_running(mut p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let seq = if p.session.seat.table.is_empty() { -1 } else { p.session.seat.seq }
     let now = now_ms()
-    if seq == p.kept_seq && (seq < 0 || now - p.kept_at < 5_000) { return }
+    let sent = p.session.sent
+    if sent == p.kept_sent && seq == p.kept_seq && (seq < 0 || now - p.kept_at < 5_000) { return }
     p.kept_seq = seq
+    p.kept_sent = sent
     p.kept_at = now
     let text = p.session.running(std.sys.Clock.wall().ns / 1_000_000)
     try { replace_private(p.running_path(), text, false)? } catch { e => say(p.bot.name, "running hand: $e") }
@@ -192,6 +207,7 @@ pub fn boards_path(cfg: Settings) -> str { "${cfg.data_dir}/boards.bin" }
 
 /// Works the table of boards out if there is no whole one yet, so that the bots only have to read it.
 pub fn lay_out_boards(cfg: Settings) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if !cfg.atlas { return }
     try { let _ = svan.engine.Atlas.keep(svan.engine.Combos.new(), boards_path(cfg))? } catch { e => std.sys.Stdio.eprintln("table of boards: $e") }
 }
 
@@ -199,13 +215,17 @@ pub fn lay_out_boards(cfg: Settings) needs { std.sys.Fs, std.sys.Stdio, std.task
 /// `crew` is where our bots tell each other what the venue calls them, and who may play. This is
 /// bot number `i` of it.
 pub fn run_bot(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.HostLookup, http.Client }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls }
 {
     let prefix = "v15-${std.sys.Clock.now()}-${bot.name}"
     let buy_in = cfg.buy_in
     let p = Player { bot, cfg, i, session: Session.new(buy_in, prefix), engine: svan.engine.Engine.new() }
-    if svan.engine.Atlas.read(svan.engine.Combos.new(), boards_path(p.cfg)) is .Some(table) { p.engine.look_up(move table) }
-    else { say(p.bot.name, "no table of boards: every board is ranked anew, which is slower") }
+    if p.cfg.atlas {
+        if svan.engine.Atlas.read(svan.engine.Combos.new(), boards_path(p.cfg)) is .Some(table) { p.engine.look_up(move table) }
+        else { say(p.bot.name, "no table of boards: every board is ranked anew, which is slower") }
+    } else {
+        say(p.bot.name, "table of boards off (SVAN_ATLAS=0): using less memory")
+    }
     p.remember()
     let door = Door {}
     loop {
@@ -254,7 +274,7 @@ fn dial_config(local: bool) -> http.WsDialConfig {
 
 /// One socket's life. Returns why it ended.
 fn Player.connection(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.HostLookup, http.Client }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls }
 {
     let dial = dial_config(p.cfg.local)
     let auth = "Bearer ${p.bot.key}"
@@ -268,7 +288,7 @@ fn Player.connection(mut p: Player, stop: std.sync.Atomic<bool>, crew: std.sync.
 }
 
 priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<bool>, crew: std.sync.Mutex<Crew>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.Client }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.Client, tls.Tls }
 {
     say(p.bot.name, "connected")
     let heard = std.sys.Clock.now()
@@ -361,7 +381,7 @@ priv fn Player.note_unthought(p: Player, hand: str, why: str) needs { std.sys.Fs
 
 /// Carries out what the session asked for. Returns why the socket must be dropped.
 priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.Client }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.Client, tls.Tls }
 {
     let queue = move outs
     while !queue.is_empty() {

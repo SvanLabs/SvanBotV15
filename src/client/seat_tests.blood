@@ -5,6 +5,13 @@ test "held false when out" {
     assert !s.held(0)
 }
 
+test "held does not trap if clock moves backwards" {
+    let s = Seat {}
+    s.joined("t1", 10_000)
+    s.seen("t1", 1, 10_000)
+    assert s.held(9_000)
+}
+
 test "a quiet table is asked once, then left" {
     let s = Seat {}
     s.joined("t1", 1_000)

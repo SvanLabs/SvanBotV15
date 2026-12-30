@@ -5,6 +5,35 @@ test "source defaults empty" {
     assert s.id == "" && s.at == 0 && s.version == ""
 }
 
+/// The restore drill (TKT-0141): a byte copy of the log is taken, the live log is then damaged
+/// (cut mid-line, zeros where letters were), and the copy is put back by replacing the file whole —
+/// never by appending, which the byte-offset readers would count twice. After the restore the log
+/// is byte-identical to the copy and new hands append cleanly after it.
+test "a restored hand log replaces the damaged one and goes on" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hands-me.jsonl"
+        let copy = "${dir.path()}/copy/hands-me.jsonl"
+        let r = svan.api.Record { button: 0, big_blind: 20, players: [], board: [], acts: [], shown: [], winners: [] }
+        history_append(path, r, Source { id: "h1" })?
+        history_append(path, r, Source { id: "h2" })?
+        history_append(path, r, Source { id: "h3" })?
+        let whole = std.sys.Fs.read_text(path)?
+        std.sys.Fs.make_dir_all("${dir.path()}/copy")?
+        std.sys.write_text(copy, whole)?
+        // Damage: cut in the middle of the second line, then zeros where letters were.
+        std.sys.write_text(path, "${whole[0..whole.len() / 2]}\0\0\0")?
+        // Restore: the copy takes the file's place whole.
+        std.sys.write_text(path, std.sys.Fs.read_text(copy)?)?
+        assert std.sys.Fs.read_text(path)? == whole
+        history_append(path, r, Source { id: "h4" })?
+        let lines = std.sys.Fs.read_text(path)?.lines()
+        assert lines.len() == 4
+        assert lines[0].contains("\"h1\"") && lines[1].contains("\"h2\"") && lines[2].contains("\"h3\"") && lines[3].contains("\"h4\"")
+    }
+}
+
 test "a line cut short by a power cut costs no other line" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("svan")?

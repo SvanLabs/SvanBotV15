@@ -40,12 +40,20 @@ const NOWHERE: u64 = 0xFFFF_FFFF
 
 /// Build a side, scaling its weights to sum to 1.
 pub fn side(move hands: Vec<Hand>, move weight: Vec<f64>, move rank: Vec<u32>) -> Side {
+    let ws: [f64] = weight
+    let wn = ws.len()
     let total = 0.0
-    for i in 0..weight.len() { total += weight[i] }
-    let scaled: Vec<f64> = []
-    for i in 0..weight.len() { scaled.push(weight[i] / total) }
-    let order: Vec<u64> = []
-    for i in 0..rank.len() { order.push(i) }
+    for w in ws { total += w }
+    let scaled: Vec<f64> = Vec.with_capacity<f64>(wn)
+    let fallback = if wn > 0 { 1.0 / wn.to_f64() } else { 0.0 }
+    if total > 0.0 {
+        for w in ws { scaled.push(w / total) }
+    } else {
+        for _ in 0..wn { scaled.push(fallback) }
+    }
+    let rn = rank.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(rn)
+    for i in 0..rn { order.push(i) }
     order.sort_by { x, y => rank[x].cmp(rank[y]) }
     Side { hands: hands, weight: scaled, rank: rank, order: order, twin: [] }
 }
@@ -53,15 +61,17 @@ pub fn side(move hands: Vec<Hand>, move weight: Vec<f64>, move rank: Vec<u32>) -
 /// Finds each two-card hand of `s` among the hands of `o`.
 fn twins(s: Side, o: Side) -> Vec<u64> {
     let at: Vec<u64> = Vec.filled<u64>(52 * 52, NOWHERE)
-    for j in 0..o.hands.len() {
-        let h = o.hands[j]
+    let oh: [Hand] = o.hands
+    for j in 0..oh.len() {
+        let h = oh[j]
         if h.b == NONE { continue }
         at[h.a.to_u64() * 52 + h.b.to_u64()] = j
         at[h.b.to_u64() * 52 + h.a.to_u64()] = j
     }
-    let out: Vec<u64> = []
-    for i in 0..s.hands.len() {
-        let h = s.hands[i]
+    let sh: [Hand] = s.hands
+    let out: Vec<u64> = Vec.with_capacity<u64>(sh.len())
+    for i in 0..sh.len() {
+        let h = sh[i]
         out.push(if h.b == NONE { NOWHERE } else { at[h.a.to_u64() * 52 + h.b.to_u64()] })
     }
     out
@@ -149,6 +159,11 @@ fn play(mut b: Builder, actor: u64, kids: Vec<u64>, put: [f64; 2]) -> u64 {
     b.nodes.len() - 1
 }
 
+priv fn seen_value(xs: [f64], v: f64) -> bool {
+    for x in xs { if std.f64.abs(x - v) <= 1.0e-9 { return true } }
+    false
+}
+
 /// Adds the round from `put` on, with `actor` to act after `raised` raises. Returns its node.
 pub fn build(mut b: Builder, sp: Spot, put: [f64; 2], actor: u64, raised: u64) -> u64 {
     if put[0] >= sp.stack && put[1] >= sp.stack { return leaf(mut b, SHOW, 0, put) }
@@ -163,10 +178,12 @@ pub fn build(mut b: Builder, sp: Spot, put: [f64; 2], actor: u64, raised: u64) -
         called[actor] = put[other]
         kids.push(leaf(mut b, SHOW, 0, called))
         if raised < sp.max_raises && sp.stack - put[actor] > owe {
+            let seen_to: Vec<f64> = []
             for s in 0..sp.raises.len() {
                 let to = put[other] + sp.raises[s] * (pot + owe)
                 if to > sp.stack { to = sp.stack }
-                if to <= put[other] { continue }
+                if to <= put[other] || seen_value(seen_to, to) { continue }
+                seen_to.push(to)
                 let r = put
                 r[actor] = to
                 kids.push(build(mut b, sp, r, other, raised + 1))
@@ -179,11 +196,13 @@ pub fn build(mut b: Builder, sp: Spot, put: [f64; 2], actor: u64, raised: u64) -
         } else {
             kids.push(leaf(mut b, SHOW, 0, put))
         }
+        let seen_amt: Vec<f64> = []
         for s in 0..sp.sizes.len() {
             let room = sp.stack - put[actor]
             let amount = sp.sizes[s] * pot
             if amount > room { amount = room }
-            if amount <= 0.0 { continue }
+            if amount <= 0.0 || seen_value(seen_amt, amount) { continue }
+            seen_amt.push(amount)
             let r = put
             r[actor] = put[actor] + amount
             kids.push(build(mut b, sp, r, other, raised))
@@ -215,60 +234,188 @@ struct Pile {
 @inline
 fn Pile.add(mut p: Pile, h: Hand, r: f64) {
     p.all += r
-    p.card[h.a.to_u64()] += r
-    if h.b != NONE { p.card[h.b.to_u64()] += r }
+    let a = h.a.to_u64()
+    if a < 52 { p.card[a] += r }
+    if h.b != NONE {
+        let b = h.b.to_u64()
+        if b < 52 { p.card[b] += r }
+    }
 }
 
 /// The pile without the hands that share a card with `h`. `same` is the reach of `h` itself if it
 /// is in the pile: it was counted under both its cards.
 @inline
 fn Pile.without(p: Pile, h: Hand, same: f64) -> f64 {
-    let out = p.all - p.card[h.a.to_u64()]
-    if h.b != NONE { out += same - p.card[h.b.to_u64()] }
+    let a = h.a.to_u64()
+    let out = if a < 52 { p.all - p.card[a] } else { p.all }
+    if h.b != NONE {
+        let b = h.b.to_u64()
+        if b < 52 { out += same - p.card[b] } else { out += same }
+    }
     out
 }
 
-/// Values of `who`'s hands at a round's end, against the reach `rq` of the other side. At a
-/// showdown both have put in the same, so equal hands win nothing. One sweep from the weakest hand
-/// up sees who is beaten, one from the strongest down sees who is ahead.
-fn terminal(g: Game, nd: Node, who: u64, rq: [f64]) -> Vec<f64> {
+/// Values of `who`'s hands at a round's end, written into `out` against the reach `rq` of the
+/// other side. One sweep from the weakest hand up sees who is beaten, one from the strongest down
+/// sees who is ahead.
+fn terminal_into(g: Game, nd: Node, who: u64, rq: [f64], mut out: [f64]) {
     let me = g.side(who)
     let foe = g.side(1 - who)
     let n = me.hands.len()
     let m = foe.hands.len()
-    let out: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    if out.len() < n { return }
+    let me_hands: [Hand] = me.hands.view_of()[0..n]
+    let me_rank: [u32] = me.rank.view_of()[0..n]
+    let me_order: [u64] = me.order.view_of()[0..n]
+    let me_twin: [u64] = me.twin.view_of()[0..n]
+    let foe_hands: [Hand] = foe.hands.view_of()[0..m]
+    let foe_rank: [u32] = foe.rank.view_of()[0..m]
+    let foe_order: [u64] = foe.order.view_of()[0..m]
+    let rq_s: [f64] = rq[0..m]
     if nd.kind == FOLD {
         let x = if nd.actor == who { -(g.tree.half + nd.put[who]) } else { g.tree.half + nd.put[1 - who] }
         let pile = Pile {}
-        for j in 0..m { pile.add(foe.hands[j], rq[j]) }
+        for j in 0..m { pile.add(foe_hands[j], rq_s[j]) }
         for i in 0..n {
-            let same: f64 = if me.twin[i] == NOWHERE { 0.0 } else { rq[me.twin[i]] }
-            out[i] = pile.without(me.hands[i], same) * x
+            let tw = me_twin[i]
+            let same: f64 = if tw == NOWHERE || tw >= m { 0.0 } else { rq_s[tw] }
+            out[i] = pile.without(me_hands[i], same) * x
         }
-        return out
+        return
     }
     let x = g.tree.half + nd.put[0]
     let below = Pile {}
     let j: u64 = 0
     for k in 0..n {
-        let i = me.order[k]
-        while j < m && foe.rank[foe.order[j]] < me.rank[i] {
-            below.add(foe.hands[foe.order[j]], rq[foe.order[j]])
+        let i = me_order[k]
+        if i >= n { continue }
+        let mr = me_rank[i]
+        while j < m {
+            let fi = foe_order[j]
+            if fi >= m || foe_rank[fi] >= mr { break }
+            below.add(foe_hands[fi], rq_s[fi])
             j += 1
         }
-        out[i] = below.without(me.hands[i], 0.0) * x
+        out[i] = below.without(me_hands[i], 0.0) * x
     }
     let above = Pile {}
     j = m
     for k in 0..n {
-        let i = me.order[n - 1 - k]
-        while j > 0 && foe.rank[foe.order[j - 1]] > me.rank[i] {
+        let i = me_order[n - 1 - k]
+        if i >= n { continue }
+        let mr = me_rank[i]
+        while j > 0 {
+            let fi = foe_order[j - 1]
+            if fi >= m || foe_rank[fi] <= mr { break }
             j -= 1
-            above.add(foe.hands[foe.order[j]], rq[foe.order[j]])
+            above.add(foe_hands[fi], rq_s[fi])
         }
-        out[i] -= above.without(me.hands[i], 0.0) * x
+        out[i] -= above.without(me_hands[i], 0.0) * x
     }
-    out
+}
+
+/// Reusable per-depth scratch buffers for CFR+ tree walks.
+/// Kept outside `mut Run` so LLVM can prove scratch stores do not alias regrets,
+/// strategy sums, or average strategies.
+pub struct SolveScratch {
+    sig: Vec<Vec<f64>>
+    r: Vec<Vec<f64>>
+    vals: Vec<Vec<f64>>
+    child: Vec<Vec<f64>>
+    out: Vec<f64>
+    peak_sig: Vec<u64>
+    peak_r: Vec<u64>
+    peak_vals: Vec<u64>
+    peak_child: Vec<u64>
+    peak_out: u64
+    base: u64
+}
+
+pub fn new_scratch(base: u64) -> SolveScratch {
+    SolveScratch {
+        sig: [],
+        r: [],
+        vals: [],
+        child: [],
+        out: Vec.with_capacity<f64>(base),
+        peak_sig: [],
+        peak_r: [],
+        peak_vals: [],
+        peak_child: [],
+        peak_out: 0,
+        base: base,
+    }
+}
+
+@inline
+fn swap_buf(mut pool: Vec<Vec<f64>>, d: u64, move val: Vec<f64>) -> Vec<f64> {
+    try { std.Vec.replace(mut pool, d, move val)? } catch { std.NotFound { .. } => Vec.new<f64>() }
+}
+
+@cold
+fn grow_len(mut v: Vec<f64>, n: u64) {
+    let missing = n - v.len()
+    v.reserve(missing)
+    for _ in 0..missing { v.push(0.0) }
+}
+
+@inline(always)
+fn ensure_len(mut v: Vec<f64>, n: u64) {
+    if v.len() < n { grow_len(mut v, n) }
+}
+
+fn grow_depth(mut s: SolveScratch, depth: u64) {
+    while s.sig.len() <= depth {
+        s.sig.push(Vec.new<f64>())
+        s.r.push(Vec.new<f64>())
+        s.vals.push(Vec.new<f64>())
+        s.child.push(Vec.new<f64>())
+        s.peak_sig.push(0)
+        s.peak_r.push(0)
+        s.peak_vals.push(0)
+        s.peak_child.push(0)
+    }
+}
+
+fn reset_pool(mut pool: Vec<Vec<f64>>, mut peaks: Vec<u64>, high_water: u64, base: u64) {
+    let cap = if base < high_water { base } else { high_water }
+    for d in 0..pool.len() {
+        if peaks[d] > high_water {
+            let _ = swap_buf(mut pool, d, Vec.with_capacity<f64>(cap))
+        } else {
+            let buf = swap_buf(mut pool, d, Vec.new<f64>())
+            buf.clear()
+            let _ = swap_buf(mut pool, d, move buf)
+        }
+        peaks[d] = 0
+    }
+}
+
+/// Clears all scratch buffers for reuse (fast path). Any buffer whose tracked peak
+/// exceeded `high_water` is replaced with a fresh `Vec.with_capacity(min(base, high_water))`
+/// so rare wide spikes do not stay pinned in memory.
+pub fn SolveScratch.reset(mut s: SolveScratch, high_water: u64) {
+    reset_pool(mut s.sig, mut s.peak_sig, high_water, s.base)
+    reset_pool(mut s.r, mut s.peak_r, high_water, s.base)
+    reset_pool(mut s.vals, mut s.peak_vals, high_water, s.base)
+    reset_pool(mut s.child, mut s.peak_child, high_water, s.base)
+    if s.peak_out > high_water {
+        let cap = if s.base < high_water { s.base } else { high_water }
+        s.out = Vec.with_capacity<f64>(cap)
+    } else {
+        s.out.clear()
+    }
+    s.peak_out = 0
+}
+
+/// Largest buffer length recorded in `s` since construction or the last `reset`.
+priv fn scratch_peak(s: SolveScratch) -> u64 {
+    let m = s.peak_out
+    for x in s.peak_sig { if x > m { m = x } }
+    for x in s.peak_r { if x > m { m = x } }
+    for x in s.peak_vals { if x > m { m = x } }
+    for x in s.peak_child { if x > m { m = x } }
+    m
 }
 
 /// How a decision is played.
@@ -303,79 +450,163 @@ pub fn new_run(g: Game) -> Run {
     }
 }
 
-/// How hand `i` of the actor plays at a decision, written to `sig`.
-@inline
-fn Run.mix(run: Run, s: u64, k: u64, mut sig: [f64]) {
-    if run.mode != TRAIN {
-        for a in 0..k { sig[a] = run.avg[s + a] }
-        return
-    }
-    let total = 0.0
-    for a in 0..k { total += run.regret[s + a] }
-    for a in 0..k { sig[a] = if total > 0.0 { run.regret[s + a] / total } else { 1.0 / k.to_f64() } }
-}
-
-/// Values of every hand of `run.who` from node `n`. `rp` and `rq` are the reach of `run.who` and
-/// of the other side: the chance that a hand got this far under its player's strategy.
-fn walk(g: Game, n: u64, rp: [f64], rq: [f64], mut run: Run) -> Vec<f64> {
+/// Values of every hand of `run.who` from node `n`, written directly into `out`. `rp` and `rq`
+/// are the reach of `run.who` and of the other side, passed zero-copy as slices. `scratch` holds
+/// per-depth reusable buffers outside `mut run` to preserve alias separation.
+fn walk_into(g: Game, n: u64, rp: [f64], rq: [f64], mut run: Run, mut scratch: SolveScratch, depth: u64, mut out: [f64]) {
     let nd = g.tree.nodes[n]
     let who = run.who
-    if nd.kind != PLAY { return terminal(g, nd, who, rq) }
+    if nd.kind != PLAY {
+        terminal_into(g, nd, who, rq, mut out)
+        return
+    }
+    if depth >= scratch.sig.len() { grow_depth(mut scratch, depth) }
     let k = nd.count
+    if k == 0 { return }
     let mine = nd.actor == who
     let np = if mine { rp.len } else { rq.len }
     let best_here = mine && run.mode == BEST
-    // sig[i * k + a]: how often the actor's hand i does a.
-    let sig: Vec<f64> = Vec.filled<f64>(np * k, 0.0)
-    if !best_here { for i in 0..np { run.mix(nd.slot + i * k, k, mut sig[i * k..i * k + k]) } }
+    let n_sig = np * k
+    let kids: [u64] = g.tree.kids.view_of()[nd.first..nd.first + k]
 
-    let out: Vec<f64> = Vec.filled<f64>(rp.len, 0.0)
+    // sig[i * k + a]: how often the actor's hand i does a (skipped when best_here).
+    let sig: Vec<f64> = if best_here { Vec.new<f64>() } else { swap_buf(mut scratch.sig, depth, Vec.new<f64>()) }
+    if !best_here {
+        ensure_len(mut sig, n_sig)
+        if n_sig > scratch.peak_sig[depth] { scratch.peak_sig[depth] = n_sig }
+        let sig_s: [f64] = sig.slice_mut(0, n_sig)
+        if run.mode != TRAIN {
+            let avg_s: [f64] = run.avg.view_of()[nd.slot..nd.slot + n_sig]
+            for idx in 0..n_sig { sig_s[idx] = avg_s[idx] }
+        } else {
+            let reg_s: [f64] = run.regret.view_of()[nd.slot..nd.slot + n_sig]
+            let inv_k = 1.0 / k.to_f64()
+            for i in 0..np {
+                let row = i * k
+                let total = 0.0
+                for a in 0..k { total += reg_s[row + a] }
+                if total > 0.0 {
+                    for a in 0..k { sig_s[row + a] = reg_s[row + a] / total }
+                } else {
+                    for a in 0..k { sig_s[row + a] = inv_k }
+                }
+            }
+        }
+    }
+
     if !mine {
-        let r: Vec<f64> = Vec.filled<f64>(np, 0.0)
+        let nr = rp.len
+        if out.len() < nr { return }
+        let r = swap_buf(mut scratch.r, depth, Vec.new<f64>())
+        ensure_len(mut r, np)
+        if np > scratch.peak_r[depth] { scratch.peak_r[depth] = np }
+        let child = swap_buf(mut scratch.child, depth, Vec.new<f64>())
+        ensure_len(mut child, nr)
+        if nr > scratch.peak_child[depth] { scratch.peak_child[depth] = nr }
+        for i in 0..nr { out[i] = 0.0 }
+        let sig_s: [f64] = sig.view_of()[0..n_sig]
+        let r_s: [f64] = r.slice_mut(0, np)
+        let child_s: [f64] = child.slice_mut(0, nr)
+        let rq_s: [f64] = rq[0..np]
         for a in 0..k {
-            for i in 0..np { r[i] = rq[i] * sig[i * k + a] }
-            let v = walk(g, g.tree.kids[nd.first + a], rp, r, mut run)
-            for i in 0..rp.len { out[i] += v[i] }
+            for i in 0..np { r_s[i] = rq_s[i] * sig_s[i * k + a] }
+            walk_into(g, kids[a], rp, r_s, mut run, mut scratch, depth + 1, mut child_s)
+            for i in 0..nr { out[i] += child_s[i] }
         }
-        return out
+        let _ = swap_buf(mut scratch.child, depth, move child)
+        let _ = swap_buf(mut scratch.r, depth, move r)
+        let _ = swap_buf(mut scratch.sig, depth, move sig)
+        return
     }
-    // vals[a * np + i]: the value of hand i after action a.
-    let vals: Vec<f64> = Vec.with_capacity<f64>(np * k)
-    let r: Vec<f64> = Vec.filled<f64>(np, 0.0)
-    for a in 0..k {
-        for i in 0..np { r[i] = if best_here { rp[i] } else { rp[i] * sig[i * k + a] } }
-        vals.append_copy(walk(g, g.tree.kids[nd.first + a], r, rq, mut run))
-    }
-    for i in 0..np {
-        let v = if best_here { vals[i] } else { 0.0 }
+
+    if out.len() < np { return }
+    // vals[a * np + i]: the value of hand i after action a, filled directly by each child call.
+    let vals = swap_buf(mut scratch.vals, depth, Vec.new<f64>())
+    ensure_len(mut vals, n_sig)
+    if n_sig > scratch.peak_vals[depth] { scratch.peak_vals[depth] = n_sig }
+    let vals_s: [f64] = vals.slice_mut(0, n_sig)
+    if best_here {
         for a in 0..k {
-            let x = vals[a * np + i]
-            if best_here { v = if x > v { x } else { v } } else { v += sig[i * k + a] * x }
+            let base_a = a * np
+            walk_into(g, kids[a], rp, rq, mut run, mut scratch, depth + 1, mut vals_s[base_a..base_a + np])
         }
-        out[i] = v
-        if run.mode != TRAIN { continue }
-        let s = nd.slot + i * k
+        for i in 0..np {
+            let v = vals_s[i]
+            for a in 0..k {
+                let x = vals_s[a * np + i]
+                if x > v { v = x }
+            }
+            out[i] = v
+        }
+    } else {
+        let r = swap_buf(mut scratch.r, depth, Vec.new<f64>())
+        ensure_len(mut r, np)
+        if np > scratch.peak_r[depth] { scratch.peak_r[depth] = np }
+        let r_s: [f64] = r.slice_mut(0, np)
+        let sig_s: [f64] = sig.view_of()[0..n_sig]
+        let rp_s: [f64] = rp[0..np]
         for a in 0..k {
-            let r = run.regret[s + a] + vals[a * np + i] - v
-            run.regret[s + a] = if r > 0.0 { r } else { 0.0 }
-            run.sum[s + a] += run.t * rp[i] * sig[i * k + a]
+            for i in 0..np { r_s[i] = rp_s[i] * sig_s[i * k + a] }
+            let base_a = a * np
+            walk_into(g, kids[a], r_s, rq, mut run, mut scratch, depth + 1, mut vals_s[base_a..base_a + np])
         }
+        if run.mode == TRAIN {
+            let reg_s: [f64] = run.regret.slice_mut(nd.slot, nd.slot + n_sig)
+            let sum_s: [f64] = run.sum.slice_mut(nd.slot, nd.slot + n_sig)
+            let t_val = run.t
+            for i in 0..np {
+                let row = i * k
+                let v = 0.0
+                for a in 0..k { v += sig_s[row + a] * vals_s[a * np + i] }
+                out[i] = v
+                let trp = t_val * rp_s[i]
+                for a in 0..k {
+                    let reg = reg_s[row + a] + vals_s[a * np + i] - v
+                    reg_s[row + a] = if reg > 0.0 { reg } else { 0.0 }
+                    sum_s[row + a] += trp * sig_s[row + a]
+                }
+            }
+        } else {
+            for i in 0..np {
+                let row = i * k
+                let v = 0.0
+                for a in 0..k { v += sig_s[row + a] * vals_s[a * np + i] }
+                out[i] = v
+            }
+        }
+        let _ = swap_buf(mut scratch.r, depth, move r)
+        let _ = swap_buf(mut scratch.sig, depth, move sig)
     }
-    out
+    let _ = swap_buf(mut scratch.vals, depth, move vals)
 }
 
-/// Walks the whole round for `run.who`.
-fn from_top(g: Game, mut run: Run) -> Vec<f64> {
-    walk(g, g.tree.root, g.side(run.who).weight, g.side(1 - run.who).weight, mut run)
+/// Walks the whole round for `run.who`, storing player values in `scratch.out`.
+fn from_top(g: Game, mut run: Run, mut scratch: SolveScratch) {
+    let n = g.side(run.who).hands.len()
+    let out = std.mem.replace(mut scratch.out, Vec.new<f64>())
+    ensure_len(mut out, n)
+    if n > scratch.peak_out { scratch.peak_out = n }
+    walk_into(g, g.tree.root, g.side(run.who).weight, g.side(1 - run.who).weight, mut run, mut scratch, 0, mut out[0..n])
+    scratch.out = out
 }
 
 /// Sum of the chance of the pairs of hands that can meet. Values are divided by it so they are
 /// the expectation over the deal.
 pub fn meet(g: Game) -> f64 {
     let z = 0.0
-    for i in 0..g.a.hands.len() {
-        for j in 0..g.b.hands.len() {
-            if !clash(g.a.hands[i], g.b.hands[j]) { z += g.a.weight[i] * g.b.weight[j] }
+    let ah: [Hand] = g.a.hands
+    let bh: [Hand] = g.b.hands
+    let aw: [f64] = g.a.weight
+    let bw: [f64] = g.b.weight
+    let na = ah.len()
+    let nb = bh.len()
+    let aw_s: [f64] = aw[0..na]
+    let bw_s: [f64] = bw[0..nb]
+    for i in 0..na {
+        let ha = ah[i]
+        let wi = aw_s[i]
+        for j in 0..nb {
+            if !clash(ha, bh[j]) { z += wi * bw_s[j] }
         }
     }
     z
@@ -387,54 +618,88 @@ pub fn average(g: Game, mut run: Run) {
         let nd = g.tree.nodes[n]
         if nd.kind != PLAY { continue }
         let np = if nd.actor == 0 { g.a.hands.len() } else { g.b.hands.len() }
-        for i in 0..np {
-            let s = nd.slot + i * nd.count
+        let k = nd.count
+        let n_sig = np * k
+        let sum_s: [f64] = run.sum.view_of()[nd.slot..nd.slot + n_sig]
+        let avg_s: [f64] = run.avg.slice_mut(nd.slot, nd.slot + n_sig)
+        let inv_k = 1.0 / k.to_f64()
+        let row: u64 = 0
+        for _ in 0..np {
+            let srow: [f64] = sum_s[row..row + k]
             let total = 0.0
-            for a in 0..nd.count { total += run.sum[s + a] }
-            for a in 0..nd.count {
-                run.avg[s + a] = if total > 0.0 { run.sum[s + a] / total } else { 1.0 / nd.count.to_f64() }
+            for a in 0..k { total += srow[a] }
+            if total > 0.0 {
+                for a in 0..k { avg_s[row + a] = srow[a] / total }
+            } else {
+                for a in 0..k { avg_s[row + a] = inv_k }
             }
+            row += k
         }
     }
 }
 
-/// Runs CFR+ for `iters` iterations, alternating the two players.
-pub fn solve(g: Game, iters: u64) -> Run {
+/// Runs CFR+ for `iters` iterations using a caller-owned reusable `scratch`.
+pub fn solve_with(g: Game, iters: u64, mut scratch: SolveScratch) -> Run {
+    let n = if g.a.hands.len() > g.b.hands.len() { g.a.hands.len() } else { g.b.hands.len() }
+    scratch.reset(n * 8)
     let run = new_run(g)
     for it in 1..=iters {
         run.t = it.to_f64()
         for who in 0..2 {
             run.mode = TRAIN
             run.who = who
-            let _ = from_top(g, mut run)
+            from_top(g, mut run, mut scratch)
         }
     }
     run
 }
 
+/// Runs CFR+ for `iters` iterations, alternating the two players.
+pub fn solve(g: Game, iters: u64) -> Run {
+    let base = if g.a.hands.len() > g.b.hands.len() { g.a.hands.len() } else { g.b.hands.len() }
+    let scratch = new_scratch(base)
+    solve_with(g, iters, mut scratch)
+}
+
 /// Player 0's expected chips from the start of the round under the average strategy.
-pub fn value(g: Game, mut run: Run) -> f64 {
+priv fn value(g: Game, mut run: Run) -> f64 {
+    let z = meet(g)
+    if z <= 0.0 { return 0.0 }
     average(g, mut run)
     run.mode = AVERAGE
     run.who = 0
-    let z = meet(g)
-    let v = from_top(g, mut run)
+    let scratch = new_scratch(g.a.hands.len())
+    from_top(g, mut run, mut scratch)
+    let na = g.a.hands.len()
+    let aw: [f64] = g.a.weight.view_of()[0..na]
+    let out_s: [f64] = scratch.out.view_of()[0..na]
     let total = 0.0
-    for i in 0..g.a.hands.len() { total += g.a.weight[i] * v[i] }
+    for i in 0..na { total += aw[i] * out_s[i] }
     total / z
+}
+
+/// Best-response exploitability using a caller-owned reusable `scratch`.
+pub fn exploitability_with(g: Game, mut run: Run, mut scratch: SolveScratch) -> f64 {
+    let z = meet(g)
+    if z <= 0.0 { return 0.0 }
+    average(g, mut run)
+    let total = 0.0
+    for who in 0..2 {
+        run.mode = BEST
+        run.who = who
+        from_top(g, mut run, mut scratch)
+        let n = g.side(who).hands.len()
+        let sw: [f64] = g.side(who).weight.view_of()[0..n]
+        let out_s: [f64] = scratch.out.view_of()[0..n]
+        for i in 0..n { total += sw[i] * out_s[i] / z }
+    }
+    total / 2.0
 }
 
 /// How much a best response gains against the average strategy, as the mean over both players.
 /// Zero at an equilibrium, in the same chips as the pot's halves.
 pub fn exploitability(g: Game, mut run: Run) -> f64 {
-    average(g, mut run)
-    let z = meet(g)
-    let total = 0.0
-    for who in 0..2 {
-        run.mode = BEST
-        run.who = who
-        let v = from_top(g, mut run)
-        for i in 0..v.len() { total += g.side(who).weight[i] * v[i] / z }
-    }
-    total / 2.0
+    let base = if g.a.hands.len() > g.b.hands.len() { g.a.hands.len() } else { g.b.hands.len() }
+    let scratch = new_scratch(base)
+    exploitability_with(g, mut run, mut scratch)
 }

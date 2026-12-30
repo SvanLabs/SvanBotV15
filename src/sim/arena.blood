@@ -188,6 +188,7 @@ pub fn play_watched(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, wh
 
 /// Mean, its standard error, and the mean with results over 3,000 chips cut off.
 pub fn sum_up(v: [f32]) -> (f32, f32, f32) {
+    if v.is_empty() { return (0.0, 0.0, 0.0) }
     let sum: f64 = 0.0
     let square: f64 = 0.0
     let cut: f64 = 0.0
@@ -199,7 +200,8 @@ pub fn sum_up(v: [f32]) -> (f32, f32, f32) {
     }
     let n = v.len().to_f64()
     let mean = sum / n
-    (mean.to_f32(), std.f64.sqrt((square / n - mean * mean) / n).to_f32(), (cut / n).to_f32())
+    let variance = std.f64.max(square / n - mean * mean, 0.0)
+    (mean.to_f32(), std.f64.sqrt(variance / n).to_f32(), (cut / n).to_f32())
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
@@ -237,6 +239,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let field = load_brain(args[2])?
     let count = std.num.parse_u64(args[3]) ?? 1000
     let all = setups(hands, svan.sim.train.unseen_from(hands.len()))
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
     let jobs: Vec<u64> = []
     for i in 0..count { jobs.push(i) }
     let effort = svan.engine.Effort { boards: 24, samples: 192, runs: 4 }

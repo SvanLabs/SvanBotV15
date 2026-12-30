@@ -162,3 +162,31 @@ test "a corrupted line over BITE bytes is skipped instead of stalling catch_up" 
         assert hands_of(p, "ann") == 1.0
     }
 }
+
+test "apply_season_decay decays once per season transition and is idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svansn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let e = svan.engine.Engine.new()
+        let b = svan.engine.Book.new()
+        let s = svan.engine.Stats.new()
+        s.hands = 40.0
+        b.put("ann", s)
+        e.load(b.save())
+        // First observation records season 20 without decaying.
+        assert !apply_season_decay(dir.path(), 20, mut e)
+        assert hands_of_engine(e, "ann") == 40.0
+        // Same season does nothing.
+        assert !apply_season_decay(dir.path(), 20, mut e)
+        assert hands_of_engine(e, "ann") == 40.0
+        // Transition to season 21 decays exactly once by 50%.
+        assert apply_season_decay(dir.path(), 21, mut e)
+        assert hands_of_engine(e, "ann") == 20.0
+        assert !apply_season_decay(dir.path(), 21, mut e)
+        assert hands_of_engine(e, "ann") == 20.0
+    }
+}
+
+priv fn hands_of_engine(e: svan.engine.Engine, name: str) -> f32 {
+    svan.engine.Book.load(e.save()).get(name).hands
+}

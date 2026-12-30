@@ -37,6 +37,24 @@ jobs:
       - name: Fetch packages
         run: blood pkg fetch
 
+      - name: Verify Blood package digests
+        run: blood pkg fetch --frozen
+
+      - name: Generate SBOM
+        run: python3 tools/sbom.py --out sbom.cdx.json
+
+      - name: Validate SBOM
+        run: python3 -c "import json; d=json.load(open('sbom.cdx.json')); assert d['bomFormat']=='CycloneDX'; print('sbom components:', len(d['components']))"
+
+      - name: Build release binary
+        run: blood build --release svan.main -o target/svan
+
+      - name: Record release artifact checksums
+        run: |
+          mkdir -p dist
+          sha256sum target/svan > dist/svan.sha256
+          python3 tools/sbom.py --checksums target/svan --out sbom.cdx.json
+
       - name: Check
         run: blood check
 

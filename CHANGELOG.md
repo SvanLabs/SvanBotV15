@@ -7,7 +7,36 @@ Play-strength changes are only released after passing paired `svan.sim.compare` 
 
 ## [Unreleased]
 
+### Added
+- **Blood `0.0.27` toolchain upgrade (PR #223)**: explicit `tls.Tls` capability wiring (`tls.Unaudited` in production binaries, `tls.Disabled` in localhost tests), direct `tls` dep, updated `package.lock`, bit-identical replay and `v-pace` answers.
+- **Automated SBOM & release provenance (TKT-0127, PR #225)**: stdlib-only `tools/sbom.py` (CycloneDX 1.5 & SPDX 2.3), `blood pkg fetch --frozen` and SHA-256 checksums in `.github/workflows/ci.yml`.
+- **Real-binary web E2E tests (TKT-0143, PR #226)**: `tools/e2e_web_check.mjs` drives headless Chromium against real `target/svan-web` (9/9 workflows pass).
+- **Adversarial fuzzing harness (TKT-0146, PR #229)**: 140k+ deterministic mutated inputs across client wire JSON, `Book`/`Lean`, web parsers, and updater manifests.
+- **Retrain & real-field calibration tools (TKT-0150, PR #231)**: `tools/retrain.sh` and stdlib-only `tools/calibration_report.py` with live-hands/holdout report.
+- **V14 guardrails (TKT-0157, PRs #232, #237)**: `data/no-trials` pause check, `Lean.decay`/`Book.decay`/`Engine.decay` + `apply_season_decay`, `should_take_over` (`z >= 2.5`) + `own.net.tried` snapshot.
+- **Engineering docs (PR #224)**: OSINT study (`TKT-0147`), PR #150–#152 adversarial review & `page.js` decision (`TKT-0148`), frontend JS audit (`TKT-0134`), `PERFORMANCE_BUDGET.md`, `RUNBOOK.md`, `THREAT_MODEL.md`, `FEATURE_FLAGS.md`, `docs/versioning.md`.
+- **Settings** link (`#settings` / `#setup`) placed directly to the right side of **Sign out** (`#leave`) in the web header, with **Appearance & layout** quick controls (`Look and motion`, `Choose what Home shows`) available to both guests and owners.
+- Engineering evidence and audit documentation in `docs/engineering/` (architecture, system inventory, bug register, primary research register, ADRs, security audit, performance baseline/results, SBOM, and verification report).
+- Auto-tuning web installer (`tools/websetup.sh`, `tools/websetup.ps1`) with a polite **Gentle desktop** default (~50% cores, `nice 10`, idle I/O on Linux, `BelowNormal` on Windows, RAM-safe `SVAN_ATLAS` toggle) and an optional **Dedicated** profile.
+- Manifest-driven data-preserving uninstallers (`tools/uninstall.sh`, `tools/uninstall.ps1`) that stop services gently and remove binaries, wrappers, user units, and config while strictly refusing to delete personal data (`SVAN_DATA`, hand logs, opponent books, `secrets/keys`, `web-key`, backups).
+- `SVAN_ATLAS` client environment flag (`0` skips the 450 MB/bot board table on lower-memory computers).
+- Owner-only first-run setup backend (`src/web/setup.blood`, `GET /api/setup`, `POST /setup`) and `#setup` web page showing detected specs, profile toggles, key entry (names only ever returned), the full-path list location, and safe uninstall instructions.
+- Human-readable `svanbot-paths.txt` written into the preserved personal data folder with full paths to all installed binaries, launchers, services, config files, and personal data files (kept and stamped on uninstall).
+- Restored the classic Olive & Brass theme (`olive`) alongside Night, Day, and High contrast in Look and motion and the command palette.
+- Transparency documentation (`docs/transparency.md`), live data-file size listing + endpoints + zero-telemetry status in `GET /api/setup` and `#setup`, and `svan --doctor` local non-network preflight check (never prints keys).
+- CLI `--help` / `-h` on `svan`, `svan-web`, and `svan-update`, keyboard shortcuts (`t` cycles themes with auto-clearing toast, `?` opens Help), replay **Copy link** button, `#setup` copy buttons, palette entries (`Cycle colours`, `First-run setup`), and `PATH` hint in `tools/websetup.sh`.
+
 ### Fixed
+- **Web graceful shutdown (TKT-0155, PR #230)**: `svan-web` handles `SIGINT`/`SIGTERM` cleanly via `std.sys.Signals` + `http.BoundServer.bind` + `run_on_signals` (exit 0 in ~976 ms; all 6 `web/*.json` files valid).
+- **Defensive guards & incident report (PR #227)**: `msg.blood` caps (`str_of` 256, `list_of` 1024), div-by-zero/empty-key/side-pot guards, 1 MB/100 MB web caps, owner-only `GET /api/incident-report` documented in `docs/api.md`.
+- **Sim audit (TKT-0156, PR #228)**: line-by-line audit of all 43 `src/sim/` production files; 25 files patched with numerical/bounds/empty-input/sort-precision guards + 9 test files.
+- **Solver & engine perf (TKT-0130, TKT-0132, PRs #233, #234)**: `SolveScratch` (`v-solve 100` median 272 -> 164 ms, -39.7%, allocs -97.6%, `terminal_into` LoopTraps 29 -> 0) and `ThinkScratch`/`Tree.sized` (`Tree.note` reallocs -60% to -83%, `Table.payout`/`Tree.play` LoopTraps cleared from top 3), all bit-identical.
+- **Disk I/O & fuzz findings (TKT-0133, PR #235)**: pre-sized `Bytes` in `Book.save`/`marks_text`, indexed timestamp-window reader in `src/web/past.blood`, fixed `day_of` `i64` overflow trap and `Book.load` bare-`\r` asymmetry.
+- **Decision traceability (TKT-0138, PR #236)**: enriched `Session.decision_line` with `pot`, `hero`, `button`, `bb`, guarded empty `s.think` with `{}`, added cross-street consistency test.
+- **Client & security**: stop falling back to `api.openpoker.ai` (or keeping invalid/plaintext remote `SVAN_API`) when a custom `SVAN_URL` is configured; guard unsigned `u64` timestamp subtractions in `Crew.dial`, `Door.closed`, and `Seat.held` against backwards clocks; enforce cross-platform `valid_bot_name` and case-insensitive duplicate bot checks across `parse_keys` and `add_bot_key`.
+- **Engine, book & stats**: clamp `E[X^2] - E[X]^2` variance numerators before `sqrt` in `Brain.think`, `think_short`, and `think_mended` and make `Thought.sure()` NaN-safe; clamp effective stack to `[20, 16000]` in `Engine.table_worth` so ultra-deep stacks never extrapolate downward; cap loaded book counts at `1e9` and clamp/reject impossible `hit > had` / `fold + raise > had` corruption; guard `Running.variance` and `Sequential.verdict` against invalid domain inputs.
+- **Solver (`svan.solve`)**: deduplicate identical clamped all-in bet/raise subtrees in `build`, guard zero-weight and clashing ranges against `0/0` NaN, evaluate river hands with bitmasks in `strengths_on`, and write terminal/child outputs directly into slices (`walk_into`, ~15% faster median on `v-solve 100`).
+- **Web observatory**: record `setup` audit entries in `doors.jsonl` on successful `POST /setup`, preserve UTF-8 prefixes in `doors.blood` `short()`, serve `app.webmanifest` with `no-store`, prevent 390px phone header wrapping/CLS, and add `#setup` + `fillSetup()` coverage to `tools/page_check.mjs`.
 - Filtered cross-platform test namespaces with `-k` in `tools/setup.ps1` so Blood `0.0.26` does not pull in Linux-only `svan.update` tests on Windows.
 
 ## [15.0.0] - 2026-12-29

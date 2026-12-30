@@ -54,6 +54,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let count = std.num.parse_u64(args[4]) ?? 1000
     let results = args[5]
     let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
     let effort = svan.engine.Effort { boards: 24, samples: 192, runs: 4 }
     let jobs: Vec<u64> = []
     for i in 0..count { jobs.push(i) }

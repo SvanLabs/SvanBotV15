@@ -51,17 +51,17 @@ body > header {
   :root:not([data-theme="contrast"]) body > header { background: none }
   :root:not([data-theme="contrast"]) body > header::before { content: ""; position: absolute; z-index: -1; inset: 0; background: color-mix(in oklch, var(--bar) 78%, transparent); backdrop-filter: blur(18px) saturate(1.5) }
 }
-.name { display: flex; align-items: center; gap: 9px; margin-right: 18px; font: 600 20px/1 var(--display); font-stretch: 125%; letter-spacing: .1em; text-decoration: none }
+.name { display: flex; align-items: center; gap: 9px; margin-right: 8px; font: 600 20px/1 var(--display); font-stretch: 125%; letter-spacing: .1em; text-decoration: none }
 .name svg { width: 31px; height: 27px; color: var(--feather) }
 :root[data-theme="day"] .name svg { color: var(--text) }
 .name b { font-weight: 300; color: var(--beam) }
 nav { display: flex; font-family: var(--display); font-size: 14.5px; letter-spacing: .015em }
-nav a { position: relative; display: flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 12px; color: var(--dim); text-decoration: none; border-radius: var(--round-small); transition: color var(--quick) }
+nav a { position: relative; display: flex; align-items: center; gap: 5px; min-height: 44px; padding: 0 9px; color: var(--dim); text-decoration: none; border-radius: var(--round-small); transition: color var(--quick) }
 nav a:hover { color: var(--text) }
 nav [aria-current] { color: var(--text) }
 nav [aria-current] svg { color: var(--beam) }
 /* One line of light moves from page to page: the browser glides it, since it has a name. */
-nav [aria-current]::after { content: ""; position: absolute; inset: auto 12px -7px; height: 2px; border-radius: var(--pill); background: var(--beam) }
+nav [aria-current]::after { content: ""; position: absolute; inset: auto 9px -7px; height: 2px; border-radius: var(--pill); background: var(--beam) }
 nav svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round }
 #mark { position: absolute; top: 9px; left: 25px; width: 10px; height: 10px; border-radius: var(--pill); background: var(--amber); border: 2px solid var(--bar) }
 #line { margin-left: auto; color: var(--dim); font-size: 14px; white-space: nowrap }
@@ -472,7 +472,7 @@ dialog p { margin: 12px 0 }
 dialog input { display: block; width: 100% }
 .row { display: flex; gap: 10px; margin: 18px 0 0 }
 
-@media (max-width: 1240px) { nav a { padding: 0 9px } nav a svg { display: none } #mark { left: auto; right: 0 } #light span { display: none } .name { margin-right: 6px } nav [aria-current]::after { inset-inline: 9px } }
+@media (max-width: 1240px) { body > header { gap: 6px } nav a { padding: 0 8px } nav a svg { display: none } #mark { left: auto; right: 0 } #light span { display: none } .name { margin-right: 6px } nav [aria-current]::after { inset-inline: 8px } #settings svg { display: none } #unlock, #leave, #settings { padding-inline: 11px; font-size: 14px } }
 @media (max-width: 1060px) {
   .halves, .watch { grid-template-columns: minmax(0, 1fr) }
   .halves { column-gap: 0 }
@@ -482,17 +482,23 @@ dialog input { display: block; width: 100% }
   nav { position: fixed; inset: auto 0 0; padding-bottom: env(safe-area-inset-bottom); background: var(--bar); border-top: 1px solid var(--edge) }
   nav a { flex: 1; flex-direction: column; justify-content: center; gap: 2px; min-height: 62px; padding: 0; font-size: 13px }
   nav a svg { display: block }
+  #settings svg { display: block }
   #mark { left: calc(50% + 7px); right: auto }
   nav [aria-current]::after { inset: 0 22% auto }
 }
 @media (max-width: 640px) {
-  .name { margin: 0; font-size: 17px; gap: 7px }
+  body > header { gap: 6px }
+  .name { margin: 0; font-size: 17px; gap: 6px }
+  .name svg { width: 26px; height: 23px }
   /* The dot says enough: green is live, red is lost. The words are read aloud. */
-  #line { width: 0; overflow: hidden }
+  #line { position: absolute; width: 0; overflow: hidden; margin-left: 0 }
   #line::before { content: none }
-  #line.lost { width: 14px }
+  #line.lost { position: static; width: 14px; margin-left: auto }
   #line.lost::before { content: "● " }
-  #unlock, #leave { font-size: 13px; padding-inline: 10px }
+  #unlock, #leave { font-size: 13px; padding-inline: 8px; white-space: nowrap }
+  #unlock { margin-left: auto }
+  #settings { padding: 0 8px }
+  #settings span { display: none }
   .tiles div, #money div { flex-basis: 30%; padding: 11px 12px }
   .tiles dd, #money dd { font-size: 21px }
   .tiles dt { font-size: 12.5px }
@@ -549,11 +555,15 @@ dialog input { display: block; width: 100% }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important } }
 :root[data-motion="off"] :is(*, ::before, ::after) { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important }
 
-/* the light, the search, what Home shows */
+/* the light, the search, settings, what Home shows */
 #light { display: flex; align-items: center; min-height: 44px; color: var(--dim); text-decoration: none; white-space: nowrap }
 #light:hover { color: var(--text) }
 #seekopen { padding: 0 12px }
 #seekopen svg { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round }
+#unlock, #leave, #settings { padding-inline: 12px }
+#settings { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap }
+#settings svg { flex: none; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round }
+#settings[aria-current] { border-color: var(--beam); background: var(--picked) }
 #seek { width: min(560px, 94vw); max-width: none; margin-top: 12vh }
 #found { max-height: 46vh; overflow: auto; scrollbar-gutter: stable; margin-top: 10px }
 #found li > :first-child { flex: 1; min-width: 0; text-align: left }

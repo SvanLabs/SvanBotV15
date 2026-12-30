@@ -9,9 +9,14 @@ const BITE: u64 = 1024 * 1024
 /// How far each log was read, in bytes. In the memory's own file, so that the two can't come apart. Versions
 /// that don't know these lines pass over them.
 fn marks_text(marks: Map<str, u64>) -> str {
-    let out: str = ""
-    for (name, at) in marks.entries() { out.push("$name\tread $at\n") }
-    out
+    let out = std.bytes.Bytes.with_capacity(marks.len() * 48)
+    for (name, at) in marks.entries() {
+        out.push_str(name)
+        out.push_str("\tread ")
+        out.push_u64(at)
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
 }
 
 fn marks_of(text: str) -> Map<str, u64> {
@@ -94,4 +99,16 @@ fn learn_logs(mut e: svan.engine.Engine, mut marks: Map<str, u64>, dir: str, own
 priv fn sits(h: svan.api.Record, me: Vec<str>) -> bool {
     for p in h.players { if me.contains(std.text.lower(p.name)) { return true } }
     false
+}
+
+/// Decays opponent reads by 50% once when the season number changes (V14 ADR-0007).
+/// On first observation (no `<data_dir>/season-id`), records `season` without decaying.
+pub fn apply_season_decay(data_dir: str, season: u64, mut e: svan.engine.Engine) -> bool needs { std.sys.Fs } {
+    if season == 0 { return false }
+    let path = "$data_dir/season-id"
+    let prev = std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0
+    if prev == season { return false }
+    if prev > 0 { e.decay(0.5) }
+    try { std.sys.Fs.write_atomic(path, "$season\n")? } catch { std.sys.IoError { .. } => return false }
+    prev > 0
 }

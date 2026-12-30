@@ -45,6 +45,7 @@ pub fn weigh(c: svan.engine.Combos, weight: [f32], dead: u64, held: u64, worth: 
         if weight[h] > weight[held] { likelier += w } else if weight[h] == weight[held] { likelier += w * 0.5 }
         if worth[h] < worth[held] { weaker += w } else if worth[h] == worth[held] { weaker += w * 0.5 }
     }
+    if all <= 0.0 { return (std.f64.ln(1.0e-9), 0.5, 0.5, 0.0) }
     let bits: f64 = 0.0
     for h in 0..svan.engine.COMBOS {
         let p = weight[h].to_f64() / all
@@ -91,7 +92,7 @@ fn study(b: svan.engine.Brain, h: Case, number: u64, ours: Vec<str>) -> Vec<Seen
     let left: u64 = 0
     for i in 0..n {
         let hole: u64 = 9999
-        for s in h.record.shown { if s.cards.len() == 2 && r.at[s.seat.to_u64()].to_u64() == i { hole = b.combos.of(s.cards[0], s.cards[1]) } }
+        for s in h.record.shown { if s.seat <= 15 && s.cards.len() == 2 && r.at[s.seat.to_u64()].to_u64() == i { hole = b.combos.of(s.cards[0], s.cards[1]) } }
         held.push(hole)
         if k.g.t.live(i) {
             left += 1

@@ -73,3 +73,20 @@ test "the search that stops at a street's end answers, the same for the same see
         for v in ends { assert v.deep >= 0.0 }
     }
 }
+
+test "Thought.sure never treats NaN spread as certain" {
+    let t = Thought {
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11],
+        count: 3, samples: 1200, best: 2, win: 0.5, facing: true,
+    }
+    t.chips[1] = 10.0
+    t.chips[2] = 100.0
+    t.spread[1] = 1.0
+    t.spread[2] = 1.0
+    assert t.sure()
+    t.spread[2] = std.f32.NAN
+    assert !t.sure()
+    t.spread[2] = 1.0
+    t.spread[1] = std.f32.NAN
+    assert !t.sure()
+}
