@@ -77,11 +77,20 @@ priv fn run(at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, 
 }
 
 /// What systemd says about a unit, empty when it says nothing.
-priv fn property(units: str, unit: str, name: str) -> str needs { std.sys.Process } {
+priv fn property(units: str, unit: str, name: str) -> str needs { std.sys.Process, std.sys.Stdio } {
     let cmd = std.sys.command("systemctl")
     cmd.args = [units.clone(), "show", "--property=$name", "--value", unit.clone()]
     cmd.timeout_ns = 10_000_000_000
-    try { std.sys.Process.run(cmd)?.stdout.trim().clone() } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => "" }
+    try { std.sys.Process.run(cmd)?.stdout.trim().clone() } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("systemctl show $name $unit: $kind $path")
+            ""
+        },
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.eprintln("systemctl show $name $unit: ${output.status}")
+            ""
+        },
+    }
 }
 
 pub layer Linux(site: str, units: str): Machine needs { std.sys.Process, std.sys.Stdio, http.Client } {

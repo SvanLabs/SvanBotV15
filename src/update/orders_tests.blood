@@ -184,29 +184,29 @@ priv fn Shot.key(s: Shot) -> str {
 /// Nobody touches anything any more and the bots may play. Returns what is wrong then. `known` holds the states
 /// from which this was tried before.
 priv fn Shot.settles(s: Shot, home: str, mut known: Set<str>) -> str needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
-    let s = s.clone()
-    s.paused = false
+    let cur = s.clone()
+    cur.paused = false
     o_file("$home/data/web/paused", "")?
-    if s.halted {
-        let wrong = s.meet(home, .Switch)?
+    if cur.halted {
+        let wrong = cur.meet(home, .Switch)?
         if !wrong.is_empty() { return wrong }
     }
-    s.playing = false
+    cur.playing = false
     for round in 0..2u64 {
         let steps: u64 = 0
-        while steps == 0 || !s.order.is_empty() || !s.journal.contains("\"phase\":\"idle\"") {
-            let wrong = s.pass(home, 9, 9)?
+        while steps == 0 || !cur.order.is_empty() || !cur.journal.contains("\"phase\":\"idle\"") {
+            let wrong = cur.pass(home, 9, 9)?
             if !wrong.is_empty() { return wrong }
-            let key = "$round ${s.key()}"
+            let key = "$round ${cur.key()}"
             if known.contains(key) { return "" }
             known.insert(key)
             steps += 1
             if steps > 200 { return "not at rest after half an hour, in round $round" }
         }
-        if s.link == "cccc" && !s.excused { return "the deaf version stays: ${s.journal}" }
-        if round == 0 && s.link == "bbbb" { return "" }
-        if round == 1 { return if s.link == "bbbb" || s.crashes > 2 { "" } else { "a good version is not installed any more" } }
-        let wrong = s.meet(home, .Install(1))?
+        if cur.link == "cccc" && !cur.excused { return "the deaf version stays: ${cur.journal}" }
+        if round == 0 && cur.link == "bbbb" { return "" }
+        if round == 1 { return if cur.link == "bbbb" || cur.crashes > 2 { "" } else { "a good version is not installed any more" } }
+        let wrong = cur.meet(home, .Install(1))?
         if !wrong.is_empty() { return wrong }
     }
     ""

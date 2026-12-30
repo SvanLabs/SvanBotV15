@@ -3,14 +3,16 @@
 namespace svan.update
 
 /// A computer in a folder. `pids` holds the two process numbers.
-layer Pretend(home: str): Machine needs { std.sys.Fs } {
+layer Pretend(home: str): Machine needs { std.sys.Fs, std.sys.Stdio } {
     fn pid(unit: str) -> u64 { std.num.parse_u64(first_line("$home/pid-$unit")) ?? 0 }
     fn halted(unit: str) -> bool { std.sys.Fs.exists("$home/halted-$unit") ?? false }
     fn stop(pid: u64, _hard: bool) {
         for unit in [BOTS, SITE] {
             if first_line("$home/pid-$unit") != "$pid" { continue }
             // systemd starts whatever `current` is now.
-            try { std.sys.Fs.write_atomic("$home/pid-$unit", "${pid + 10}")? } catch { std.sys.IoError { .. } => () }
+            try { std.sys.Fs.write_atomic("$home/pid-$unit", "${pid + 10}")? } catch {
+                e => std.sys.Stdio.eprintln("pretend stop $unit ($pid): $e"),
+            }
         }
     }
     fn site_answers() -> bool { !first_line("$home/current/page/index.html").contains("broken") }
@@ -44,10 +46,9 @@ priv fn offer_files(next: str, line: str, svan: str, page: str) needs { std.sys.
 /// Lets the bots draw their tables, as the version that runs does.
 priv fn bots_draw(home: str, now: i64, state: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let good = first_line("$home/current/svan").starts_with("plays")
-    let offline_state = "offline"
-    for name in ["a", "b"] {
-        put("$home/data/live/$name.json", "{\"at\":$now,\"state\":\"${if good || name == "a" { state.clone() } else { offline_state }}\",\"x\":1}")?
-    }
+    let a_line = "{\"at\":$now,\"state\":\"$state\",\"x\":1}"
+    put("$home/data/live/a.json", a_line)?
+    put("$home/data/live/b.json", if good { a_line } else { "{\"at\":$now,\"state\":\"offline\",\"x\":1}" })?
 }
 
 priv fn places(home: str) -> Places { Places { home: home.clone(), data: "$home/data", next: "$home/next", desk: "$home/desk", signer: "$home/signer" } }

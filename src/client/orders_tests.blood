@@ -251,16 +251,16 @@ priv fn o_explore(chips: Option<i64>, long: u64) -> (str, u64, Vec<Life>) fails 
 /// `table` is where it has us sitting, empty for nowhere. Returns how long it takes until the bot thinks about a
 /// turn in a hand it knows, or what went wrong.
 priv fn Life.plays_again(l: Life, table: str) -> (str, u64) {
-    let l = l.clone()
+    let sim = l.clone()
     let at = table.clone()
-    let from = l.now
+    let from = sim.now
     let queued = false
     let hand: u64 = 0
     // Whatever was asked for before is long lost: the timer brings the next request.
-    l.asks = []
-    while l.now < from + 3_600_000 {
+    sim.asks = []
+    while sim.now < from + 3_600_000 {
         let news: Vec<str> = []
-        for a in l.asks {
+        for a in sim.asks {
             if a.contains("join_lobby") {
                 if at.is_empty() { queued = true; news.push(r#"{"type":"lobby_joined"}"#) }
                 else { news.push("{\"type\":\"error\",\"code\":\"already_seated\",\"table_id\":\"$at\"}") }
@@ -274,9 +274,9 @@ priv fn Life.plays_again(l: Life, table: str) -> (str, u64) {
                 news.push(r#"{"type":"rebuy_confirmed","chip_balance":1500}"#)
             }
         }
-        l.asks = []
+        sim.asks = []
         if news.is_empty() && !at.is_empty() {
-            l.now += 10_000
+            sim.now += 10_000
             hand += 1
             let id = "\"table_id\":\"$at\",\"hand_id\":\"r$hand\",\"table_seq\":${hand * 10 + 100}"
             news = ["{\"type\":\"table_state\",\"table_id\":\"$at\",\"street\":\"idle\",\"dealer_seat\":0,\"big_blind\":20,\"seats\":[{\"seat\":0,\"name\":\"al\",\"stack\":2000},{\"seat\":2,\"name\":\"me\",\"stack\":3000},{\"seat\":4,\"name\":\"ca\",\"stack\":3000}]}",
@@ -287,24 +287,24 @@ priv fn Life.plays_again(l: Life, table: str) -> (str, u64) {
                 "{\"type\":\"hand_result\",$id,\"winners\":[{\"seat\":0,\"amount\":100}],\"final_stacks\":{\"0\":2030,\"2\":2990,\"4\":2980}}"]
         } else if news.is_empty() && queued {
             queued = false
-            l.now += 5_000
+            sim.now += 5_000
             at = "t9"
             news = [r#"{"type":"table_joined","table_id":"t9","seat":2,"players":[]}"#]
         }
         let asks: Vec<str> = []
         for text in news {
-            let wrong = l.act(l.s.handle(text, l.now))
+            let wrong = sim.act(sim.s.handle(text, sim.now))
             if !wrong.is_empty() { return (wrong, 0) }
-            if l.thought > 0 { return ("", l.now - from) }
-            asks.append_move(std.mem.take(mut l.asks))
+            if sim.thought > 0 { return ("", sim.now - from) }
+            asks.append_move(std.mem.take(mut sim.asks))
         }
-        if news.is_empty() { l.now = std.num.max(l.now, l.s.seat.due) }
-        if l.now >= l.s.seat.due {
-            let wrong = l.act(l.s.wake(l.now))
+        if news.is_empty() { sim.now = std.num.max(sim.now, sim.s.seat.due) }
+        if sim.now >= sim.s.seat.due {
+            let wrong = sim.act(sim.s.wake(sim.now))
             if !wrong.is_empty() { return (wrong, 0) }
-            asks.append_move(std.mem.take(mut l.asks))
+            asks.append_move(std.mem.take(mut sim.asks))
         }
-        l.asks = asks
+        sim.asks = asks
     }
     ("not playing after an hour", 0)
 }
@@ -435,13 +435,13 @@ priv fn House.key(h: House) -> str {
 
 /// How many seconds until a bot plays again when the venue's mood stays like this. 0: not in an hour.
 priv fn House.somebody(h: House, mood: Mood) -> u64 {
-    let h = h.clone()
-    h.mood = mood
-    h.paused = false
-    h.crew.pro = false
+    let sim = h.clone()
+    sim.mood = mood
+    sim.paused = false
+    sim.crew.pro = false
     for t in 1u64..4_000 {
-        if !h.second().is_empty() { return 0 }
-        for at in h.on { if at != 0 { return t } }
+        if !sim.second().is_empty() { return 0 }
+        for at in sim.on { if at != 0 { return t } }
     }
     0
 }
