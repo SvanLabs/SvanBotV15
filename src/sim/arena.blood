@@ -205,6 +205,332 @@ pub fn play_watched_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setu
     (k.g.t.stack[s.hero] + k.g.t.payout(value)[s.hero] - start).to_f32()
 }
 
+/// Minimum action probability evaluated in Layer-2 opponent action control variate.
+/// Setting h(a) = 0 below this floor keeps E[h(A) - E[h(A)]] == 0 identically.
+const CV_PROB_FLOOR: f32 = 0.005
+const CV_BOARD_SAMPLES: u64 = 64
+
+/// Evaluates all live hands on a 5-card `board` mask and returns hero's pot payout share.
+pub fn payout_at(t: svan.poker.Table, hero: u64, masks: [u64; 6], board: u64) -> f64 {
+    if t.won_early() { return t.payout([0u32; 6])[hero].to_f64() }
+    let value: [u32; 6] = [0u32; 6]
+    let n = std.num.min(t.n, 6)
+    for j in 0..n {
+        if t.live(j) { value[j] = svan.poker.evaluate(board | masks[j]) }
+    }
+    t.payout(value)[hero].to_f64()
+}
+
+/// Collects cards `0..52` not present in `used` into `rem`, returning the count.
+fn remaining_cards(used: u64, mut rem: [u8; 52]) -> u64 {
+    let m: u64 = 0
+    for c in 0..52u8 {
+        if used & svan.poker.card_bit(c) == 0 {
+            rem[m] = c
+            m += 1
+        }
+    }
+    m
+}
+
+/// Exact expected pot payout for `hero` given a 4-card board, averaging over every remaining river
+/// card. `used_all` must include ALL dealt hole cards (including folded seats) plus `board4`.
+pub fn exact_river_ev(t: svan.poker.Table, hero: u64, masks: [u64; 6], board4: u64, used_all: u64) -> f64 {
+    if t.won_early() { return t.payout([0u32; 6])[hero].to_f64() }
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    for c in 0..52u8 {
+        let bit = svan.poker.card_bit(c)
+        if used_all & bit != 0 { continue }
+        sum += payout_at(t, hero, masks, board4 | bit)
+        count += 1.0
+    }
+    if count > 0.0 { sum / count } else { 0.0 }
+}
+
+/// Exact `(turn_ev, flop_ev)` pot payouts for `hero` in a single pass over all remaining `(c4, c5)`
+/// pairs on `board3`. `used_all` must include ALL dealt hole cards (including folded seats) plus `board3`.
+pub fn exact_turn_pair_ev(t: svan.poker.Table, hero: u64, masks: [u64; 6], board3: u64, turn_card: u8, used_all: u64) -> (f64, f64) {
+    if t.won_early() {
+        let v = t.payout([0u32; 6])[hero].to_f64()
+        return (v, v)
+    }
+    let rem: [u8; 52] = [0u8; 52]
+    let m = remaining_cards(used_all | board3, mut rem)
+    let all_sum: f64 = 0.0
+    let all_n: f64 = 0.0
+    let turn_sum: f64 = 0.0
+    let turn_n: f64 = 0.0
+    for i in 0..m {
+        let b4 = board3 | svan.poker.card_bit(rem[i])
+        let hit_i = rem[i] == turn_card
+        for j in (i + 1)..m {
+            let v = payout_at(t, hero, masks, b4 | svan.poker.card_bit(rem[j]))
+            all_sum += v
+            all_n += 1.0
+            if hit_i || rem[j] == turn_card {
+                turn_sum += v
+                turn_n += 1.0
+            }
+        }
+    }
+    let flop_ev = if all_n > 0.0 { all_sum / all_n } else { 0.0 }
+    let turn_ev = if turn_n > 0.0 { turn_sum / turn_n } else { flop_ev }
+    (turn_ev, flop_ev)
+}
+
+/// Evaluates all currently-live seats on `board` (5-card mask).
+fn eval_row(t: svan.poker.Table, masks: [u64; 6], board: u64) -> [u32; 6] {
+    let ev: [u32; 6] = [0u32; 6]
+    let n = std.num.min(t.n, 6)
+    for j in 0..n {
+        if t.live(j) { ev[j] = svan.poker.evaluate(board | masks[j]) }
+    }
+    ev
+}
+
+/// Builds street-only showdown evaluations (never peeking at undealt future board cards) for
+/// Layer-2 opponent action control variates and preflop chance CV.
+pub fn build_street_evals(t: svan.poker.Table, masks: [u64; 6], board_now: u64, used_all: u64, mut mc_rng: svan.poker.Rng) -> Vec<[u32; 6]> {
+    let out: Vec<[u32; 6]> = []
+    let street = t.street
+    if street == 3 {
+        out.push(eval_row(t, masks, board_now))
+        return out
+    }
+    let rem: [u8; 52] = [0u8; 52]
+    let m = remaining_cards(used_all | board_now, mut rem)
+    if street == 2 {
+        for i in 0..m { out.push(eval_row(t, masks, board_now | svan.poker.card_bit(rem[i]))) }
+        return out
+    }
+    if street == 1 {
+        let total = if m >= 2 { m * (m - 1) / 2 } else { 0 }
+        let take = std.num.min(total, CV_BOARD_SAMPLES)
+        if take == 0 { return out }
+        let target: u64 = 0
+        let seen: u64 = 0
+        let next_at: u64 = 0
+        for i in 0..m {
+            let b4 = board_now | svan.poker.card_bit(rem[i])
+            for j in (i + 1)..m {
+                if seen == next_at && target < take {
+                    out.push(eval_row(t, masks, b4 | svan.poker.card_bit(rem[j])))
+                    target += 1
+                    next_at = target * total / take
+                }
+                seen += 1
+            }
+        }
+        return out
+    }
+    // Preflop: draw independent random 5-card boards avoiding all dealt hole cards.
+    for _ in 0..CV_BOARD_SAMPLES {
+        let used = used_all
+        let board: u64 = 0
+        while board.popcount() < 5 {
+            let c = mc_rng.below(52).to_u8()
+            let bit = svan.poker.card_bit(c)
+            if used & bit == 0 {
+                used |= bit
+                board |= bit
+            }
+        }
+        out.push(eval_row(t, masks, board))
+    }
+    out
+}
+
+/// Mean pot payout for `hero` across precomputed `evals`.
+pub fn payout_from_evals(t: svan.poker.Table, hero: u64, evals: [[u32; 6]]) -> f64 {
+    if t.won_early() { return t.payout([0u32; 6])[hero].to_f64() }
+    if evals.len() == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for ev in evals { sum += t.payout(ev)[hero].to_f64() }
+    sum / evals.len().to_f64()
+}
+
+/// Approximate terminal net chips for `hero` after action `a` using current-street `evals`.
+fn action_approx_ev(t: svan.poker.Table, hero: u64, start: i32, a: u64, evals: [[u32; 6]]) -> f64 {
+    let tn = t
+    if a == 0 { tn.fold() }
+    else if a == 1 { tn.call() }
+    else { tn.raise_to(svan.engine.size_to(tn, a - 2)) }
+    if tn.won_early() { return (tn.stack[hero] + tn.payout([0u32; 6])[hero] - start).to_f64() }
+    if evals.len() == 0 { return 0.0 }
+    let hero_turn_facing = tn.actor == hero && tn.to_call() > 0
+    if hero_turn_facing {
+        let v_fold = (tn.stack[hero] - start).to_f64()
+        let tc = tn
+        tc.call()
+        let sum: f64 = 0.0
+        for ev in evals {
+            let v_call = (tc.stack[hero] + tc.payout(ev)[hero] - start).to_f64()
+            sum += std.f64.max(v_fold, v_call)
+        }
+        return sum / evals.len().to_f64()
+    }
+    let sum: f64 = 0.0
+    for ev in evals { sum += (tn.stack[hero] + tn.payout(ev)[hero] - start).to_f64() }
+    sum / evals.len().to_f64()
+}
+
+/// Zero-mean Layer-2 AIVAT control variate for one opponent action drawn from `p`.
+pub fn action_cv(t: svan.poker.Table, hero: u64, start: i32, p: [f32; 10], chosen: u64, evals: [[u32; 6]]) -> f64 {
+    let mean: f64 = 0.0
+    let h_chosen: f64 = 0.0
+    for a in 0..10u64 {
+        if p[a] < CV_PROB_FLOOR { continue }
+        let v = action_approx_ev(t, hero, start, a, evals)
+        mean += p[a].to_f64() * v
+        if a == chosen { h_chosen = v }
+    }
+    h_chosen - mean
+}
+
+/// Exact action probability distribution of `stand_in`.
+pub fn stand_in_probs(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, push: [f32]) -> [f32; 10] {
+    let i = k.g.t.actor
+    let t = svan.engine.traits(k.g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
+    svan.engine.choose(b.curve(k.g, k.view, k.looks[i], push), t, k.g.t.to_call() > 0, k.g.t.can_raise())
+}
+
+/// Exact action probability distribution of `by_rule`, mapping effective illegal raises to call (1).
+pub fn by_rule_probs(k: svan.engine.Track, hand: u64, kind: u64) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let u = k.now[hand]
+    let t = k.g.t
+    let call = t.to_call().to_f32()
+    let odds = call / (t.pot.to_f32() + call)
+    let raise: f32 = if kind == 0 { 0.96 } else if kind == 1 { 0.93 } else if kind == 2 { 0.62 } else { 0.85 }
+    let enter: f32 = if kind == 0 { 0.25 } else if kind == 1 { 0.80 } else if kind == 2 { 0.35 } else { 0.68 }
+    let bluff: f32 = if kind == 2 { 0.30 } else if kind == 3 { 0.10 } else { 0.0 }
+    let again = t.raises.to_f32() * 0.04
+    let can_raise = t.can_raise()
+    if u > raise + again {
+        if !can_raise { p[1] = 1.0 }
+        else if kind == 2 { p[9] = 0.3; p[6] = 0.7 }
+        else { p[5] = 1.0 }
+        return p
+    }
+    let pass_p: f32 = 1.0
+    if t.raises < 2 && bluff > 0.0 {
+        if !can_raise { p[1] += bluff }
+        else if kind == 2 { p[9] += bluff }
+        else { p[5] += bluff }
+        pass_p = 1.0 - bluff
+    }
+    let need = if t.street == 0 { enter + (if t.raises > 0 { 0.08 } else { 0.0 }) } else { enter * 0.6 + odds * 0.9 + (if kind == 0 { -0.15 } else { 0.05 }) }
+    if call == 0.0 || u > need { p[1] += pass_p } else { p[0] += pass_p }
+    p
+}
+
+/// Plays one hand with optional hole-card rotation (`rot`) and exact unit-weight two-layer AIVAT
+/// control variates (chance transitions + opponent action expectations). With `rot == 0 && !aivat`,
+/// behavior matches `play_with` bit-for-bit.
+pub fn play_aivat_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup, who: Pilot, crowd: Crowd, effort: svan.engine.Effort, seed: u64, rot: u64, aivat: bool, idx_b: svan.engine.AtlasIndex, raw_b: [u8], idx_field: svan.engine.AtlasIndex, raw_field: [u8]) -> f32 {
+    let deck_rng = svan.poker.Rng.new(seed)
+    let deck: [u8; 52] = [0u8; 52]
+    for i in 0..52u64 { deck[i] = i.to_u8() }
+    for i in 0..17u64 {
+        let j = i + deck_rng.below(52 - i)
+        let c = deck[i]
+        deck[i] = deck[j]
+        deck[j] = c
+    }
+    let rng = if rot == 0 { deck_rng } else { svan.poker.Rng.new(seed ^ rot.wrapping_mul(0x9e37_79b9_7f4a_7c15)) }
+    let n = s.t.n
+    let hands: [u64; 6] = [0u64; 6]
+    let masks: [u64; 6] = [0u64; 6]
+    let used_all: u64 = 0
+    for i in 0..n {
+        let src = (i + rot) % n
+        hands[i] = b.combos.of(deck[5 + src * 2], deck[6 + src * 2])
+        masks[i] = b.combos.mask[hands[i]]
+        used_all |= masks[i]
+    }
+    let dice: [svan.poker.Rng; 6] = [rng; 6]
+    for i in 0..6u64 { dice[i] = svan.poker.Rng.new(rng.next()) }
+    let looks = s.looks
+    if who is .Field { looks[s.hero] = [0.0f32; 19] }
+    if crowd is .Rules { looks = [[0.0f32; 19]; 6] }
+    let k = svan.engine.Track.new(b, s.t, looks, rng.next())
+    if b.personal { k.know(s.leans) }
+    let truth = svan.engine.pushes(s.truth)
+    let start = s.t.stack[s.hero] + s.t.street_in[s.hero]
+    let mc_rng = svan.poker.Rng.new(seed ^ rot.wrapping_mul(0x517c_c1b7_2722_0a95) ^ 0xA17A_7001)
+    let evals: Vec<[u32; 6]> = if aivat { build_street_evals(k.g.t, masks, 0, used_all, mut mc_rng) } else { [] }
+    let adj: f64 = 0.0
+    loop {
+        if k.g.t.won_early() { break }
+        let i = k.g.t.actor
+        if i == k.g.t.n {
+            let st = k.g.t.street
+            if st == 3 { break }
+            if k.g.t.active_count() <= 1 {
+                if !aivat { return all_in(b, k.g.t, s.hero, hands, k.seen, mut rng) - start.to_f32() }
+                let ev_all: f64 = if st == 2 {
+                    k.g.t.stack[s.hero].to_f64() + exact_river_ev(k.g.t, s.hero, masks, k.seen, used_all)
+                } else if st == 1 {
+                    let (_, flop_ev) = exact_turn_pair_ev(k.g.t, s.hero, masks, k.seen, 255, used_all)
+                    k.g.t.stack[s.hero].to_f64() + flop_ev
+                } else {
+                    all_in(b, k.g.t, s.hero, hands, k.seen, mut rng).to_f64()
+                }
+                return (ev_all - start.to_f64() - adj).to_f32()
+            }
+            if aivat && k.g.t.live(s.hero) {
+                if st == 0 {
+                    let board3 = svan.poker.set_of(deck[0..3])
+                    let (_, flop_ev) = exact_turn_pair_ev(k.g.t, s.hero, masks, board3, 255, used_all)
+                    let pre_ev = payout_from_evals(k.g.t, s.hero, evals)
+                    adj += flop_ev - pre_ev
+                } else if st == 1 {
+                    let board3 = svan.poker.set_of(deck[0..3])
+                    let (turn_ev, flop_ev) = exact_turn_pair_ev(k.g.t, s.hero, masks, board3, deck[3], used_all)
+                    adj += turn_ev - flop_ev
+                } else {
+                    let board4 = svan.poker.set_of(deck[0..4])
+                    let board5 = svan.poker.set_of(deck[0..5])
+                    adj += payout_at(k.g.t, s.hero, masks, board5) - exact_river_ev(k.g.t, s.hero, masks, board4, used_all)
+                }
+            }
+            if raw_b.len > 0 { k.street_with(b, deck[0..st + 3], 24, idx_b, raw_b) }
+            else { k.street_with(b, deck[0..st + 3], 24, idx_field, raw_field) }
+            if aivat && k.g.t.live(s.hero) {
+                evals = build_street_evals(k.g.t, masks, k.seen, used_all, mut mc_rng)
+            }
+            continue
+        }
+        let did: (u64, i32) = (0, 0)
+        if i == s.hero {
+            if who is .Mind {
+                let t = b.think_atlas(k, hands[i], effort, dice[i].next(), idx_b, raw_b)
+                did = if t.best < 2 { (t.best, 0) } else { (2, t.to[t.best]) }
+            } else { did = stand_in(field, k, hands[i], truth, mut dice[i]) }
+        } else if aivat && k.g.t.live(s.hero) {
+            let p = if crowd is .Rules { by_rule_probs(k, hands[i], (i + seed) % 4) } else { stand_in_probs(field, k, hands[i], truth) }
+            let act: u64 = 0
+            if crowd is .Rules {
+                did = by_rule(b, k, hands[i], (i + seed) % 4, mut dice[i])
+                act = if did.0 == 0 { 0 } else if did.0 == 1 || !k.g.t.can_raise() { 1 } else { 2 + svan.engine.size_kind(k.g.t, did.1) }
+            } else {
+                act = svan.engine.draw(p, dice[i].unit())
+                did = if act > 1 { (2, svan.engine.size_to(k.g.t, act - 2)) } else { (act, 0) }
+            }
+            adj += action_cv(k.g.t, s.hero, start, p, act, evals)
+        } else if crowd is .Rules { did = by_rule(b, k, hands[i], (i + seed) % 4, mut dice[i]) }
+        else { did = stand_in(field, k, hands[i], truth, mut dice[i]) }
+        k.act(b, did.0, did.1)
+    }
+    let value: [u32; 6] = [0u32; 6]
+    if !k.g.t.won_early() {
+        let board = svan.poker.set_of(deck[0..5])
+        for j in 0..n { if k.g.t.live(j) { value[j] = svan.poker.evaluate(board | masks[j]) } }
+    }
+    ((k.g.t.stack[s.hero] + k.g.t.payout(value)[s.hero] - start).to_f64() - adj).to_f32()
+}
+
 /// Mean, its standard error, and the mean with results over 3,000 chips cut off.
 pub fn sum_up(v: [f32]) -> (f32, f32, f32) {
     if v.is_empty() { return (0.0, 0.0, 0.0) }

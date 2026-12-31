@@ -27,6 +27,20 @@ test "a net's origin names its hands, and changes with them" {
     assert a != origin("1\n3\n", std.bytes.of_str("abc"), 41639, 36609, 28, 3)
 }
 
+test "large_raise_x catches shoves and >=3x-pot raises" {
+    let x = [0.0f32; 64]
+    assert !large_raise_x(x, 1.0)
+    x[8] = 0.9
+    assert !large_raise_x(x, 1.0)
+    x[8] = 1.0
+    assert large_raise_x(x, 1.0)
+    x[8] = 0.0
+    x[11] = 1.0
+    assert large_raise_x(x, 1000.0)
+    x[11] = 0.0
+    assert !large_raise_x(x, 1000.0)
+}
+
 test "load_hands deduplicates hand ids and normalizes millisecond timestamps" {
     let h1 = "{\"id\":\"h1\",\"t\":1700000010000,\"bb\":20,\"deal\":{\"btn\":0,\"seats\":[[0,\"a\",1990,10],[1,\"b\",1980,20]]},\"cuts\":[],\"a\":[[0,\"f\",0]],\"b\":\"\",\"sd\":{}}\n"
     let h1_dup = "{\"id\":\"h1\",\"t\":1700000020,\"bb\":20,\"deal\":{\"btn\":0,\"seats\":[[0,\"a\",1990,10],[1,\"b\",1980,20]]},\"cuts\":[],\"a\":[[0,\"c\",10],[1,\"x\",0]],\"b\":\"\",\"sd\":{}}\n"

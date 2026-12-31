@@ -41,3 +41,175 @@ test "observe clamps bet size share safely" {
     observe(g, mut s, .Raise, 0)
     assert std.f32.is_finite(s.hit[BET_SIZE]) && s.hit[BET_SIZE] >= 0.0 && s.hit[BET_SIZE] <= 1.0
 }
+test "observe counts position, c-bet, check-raise, overbet and showdown strength" {
+    let stacks: [i32] = [2000i32, 2000, 2000, 2000, 2000, 2000]
+    let posts: [i32] = [0i32, 10, 20, 0, 0, 0]
+    let t = svan.poker.Table.deal(stacks, posts, 0, 20)
+    let g = Game.new(t)
+    assert g.t.actor == 3
+    let ep = Stats.new()
+    observe(g, mut ep, .Raise, 60)
+    assert ep.had[OPEN_EP] == 1.0 && ep.hit[OPEN_EP] == 1.0 && ep.had[OPEN_LP] == 0.0
+    assert ep.had[OVERBET] == 0.0
+    g.t.actor = 0
+    let lp = Stats.new()
+    observe(g, mut lp, .Raise, 60)
+    assert lp.had[OPEN_LP] == 1.0 && lp.hit[OPEN_LP] == 1.0 && lp.had[OPEN_EP] == 0.0
+    g.t.raises = 1
+    g.t.actor = 3
+    let three_ep = Stats.new()
+    observe(g, mut three_ep, .Raise, 80)
+    assert three_ep.had[RERAISE_EP] == 1.0 && three_ep.hit[RERAISE_EP] == 1.0
+    g.t.actor = 0
+    let three_lp = Stats.new()
+    observe(g, mut three_lp, .Raise, 80)
+    assert three_lp.had[RERAISE_LP] == 1.0 && three_lp.hit[RERAISE_LP] == 1.0
+
+    let t2 = svan.poker.Table.deal(stacks, posts, 0, 20)
+    let g2 = Game.new(t2)
+    g2.t.street = 1
+    g2.t.street_in = [0i32; 6]
+    g2.t.high = 0
+    g2.t.pot = 100
+    g2.t.raises = 0
+    g2.t.actor = 3
+    g2.t.prev_aggressor = 3
+    let cb = Stats.new()
+    observe(g2, mut cb, .Raise, 60)
+    assert cb.had[CBET] == 1.0 && cb.hit[CBET] == 1.0
+    assert cb.had[OVERBET] == 1.0 && cb.hit[OVERBET] == 0.0
+    g2.t.actor = 1
+    observe(g2, mut cb, .Raise, 50)
+    assert cb.had[CBET] == 1.0
+
+    let t3 = svan.poker.Table.deal(stacks, posts, 0, 20)
+    let g3 = Game.new(t3)
+    g3.t.street = 1
+    g3.t.street_in = [0i32; 6]
+    g3.t.high = 100
+    g3.t.pot = 200
+    g3.t.raises = 1
+    g3.t.actor = 3
+    g3.t.prev_aggressor = 3
+    g3.checked |= svan.poker.bit(3)
+    let cr = Stats.new()
+    observe(g3, mut cr, .Raise, 300)
+    assert cr.had[CHECK_RAISE] == 1.0 && cr.hit[CHECK_RAISE] == 1.0
+    assert cr.had[RAISE_POST] == 1.0 && cr.hit[RAISE_POST] == 1.0
+
+    let t4 = svan.poker.Table.deal(stacks, posts, 0, 20)
+    let g4 = Game.new(t4)
+    g4.t.street = 1
+    g4.t.street_in = [0i32; 6]
+    g4.t.high = 0
+    g4.t.pot = 100
+    g4.t.raises = 0
+    g4.t.actor = 3
+    let big = Stats.new()
+    observe(g4, mut big, .Raise, 150)
+    assert big.had[OVERBET] == 1.0 && big.hit[OVERBET] == 1.0
+
+    let board = svan.poker.parse_cards(std.bytes.of_str("KhQhJh2c3d")) ?? []
+    let royal = svan.poker.parse_cards(std.bytes.of_str("AhTh")) ?? []
+    let weak = svan.poker.parse_cards(std.bytes.of_str("7s8s")) ?? []
+    assert shown_strength(board.view_of(), royal.view_of()) > 0.99
+    assert shown_strength(board.view_of(), weak.view_of()) < 0.5
+    let b = Book.new()
+    let rec = svan.api.Record {
+        button: 0, big_blind: 20,
+        players: [
+            svan.api.Player { seat: 0, name: "strong", stack: 2000, post: 10 },
+            svan.api.Player { seat: 1, name: "weak", stack: 2000, post: 20 },
+        ],
+        board, acts: [],
+        shown: [
+            svan.api.Shown { seat: 0, cards: royal },
+            svan.api.Shown { seat: 1, cards: weak },
+        ],
+        winners: [],
+    }
+    b.learn(rec)
+    assert b.get("strong").had[SHOW_STRENGTH] == 1.0
+    assert b.get("strong").shown_residual() > 0.05
+    assert b.get("weak").shown_residual() < 0.0
+}
+
+test "Book.score reports unseen log-likelihood of a hand's decisions" {
+    let rec = svan.api.Record {
+        button: 0, big_blind: 20,
+        players: [
+            svan.api.Player { seat: 0, name: "a", stack: 2000, post: 0 },
+            svan.api.Player { seat: 1, name: "b", stack: 2000, post: 10 },
+            svan.api.Player { seat: 2, name: "c", stack: 2000, post: 20 },
+            svan.api.Player { seat: 3, name: "d", stack: 2000, post: 0 },
+            svan.api.Player { seat: 4, name: "e", stack: 2000, post: 0 },
+            svan.api.Player { seat: 5, name: "f", stack: 2000, post: 0 },
+        ],
+        board: [],
+        acts: [svan.api.Act { seat: 3, street: 0, kind: .Raise, added: 40, forced: false }],
+        shown: [], winners: [],
+    }
+    let b = Book.new()
+    let (v2, v1, events) = b.score(rec)
+    assert events == 1
+    assert std.f64.is_finite(v2) && std.f64.is_finite(v1) && v2 < 0.0 && v1 < 0.0
+    b.learn(rec)
+    let (v2b, v1b, eventsb) = b.score(rec)
+    assert eventsb == 1 && std.f64.is_finite(v2b) && std.f64.is_finite(v1b)
+}
+
+
+test "inputs 4x vs 20x pot bet distinct" {
+    let t1 = svan.poker.Table.deal([10000i32, 10000i32], [0i32, 0i32], 0, 20)
+    t1.street = 1
+    t1.pot = 1000
+    t1.high = 400
+    t1.street_in[0] = 0
+    t1.street_in[1] = 400
+    t1.stack[0] = 9000
+    t1.stack[1] = 9600
+    t1.actor = 0
+    t1.aggressor = 1
+    let g1 = Game.new(t1)
+    let look: [f32; 19] = [0.0f32; 19]
+    let board: [f32; 8] = [0.0f32; 8]
+    let x1 = inputs(g1, board, look)
+
+    let t2 = svan.poker.Table.deal([10000i32, 10000i32], [0i32, 0i32], 0, 20)
+    t2.street = 1
+    t2.pot = 1000
+    t2.high = 952
+    t2.street_in[0] = 0
+    t2.street_in[1] = 952
+    t2.stack[0] = 9000
+    t2.stack[1] = 9048
+    t2.actor = 0
+    t2.aggressor = 1
+    let g2 = Game.new(t2)
+    let x2 = inputs(g2, board, look)
+    assert x1[8] != x2[8]
+}
+
+test "inputs IP vs OOP distinct postflop" {
+    // IP: actor after aggressor (seat 1 vs aggressor seat 0)
+    let t1 = svan.poker.Table.deal([1000i32, 1000i32, 1000i32], [0i32, 0i32, 0i32], 0, 20)
+    t1.street = 1
+    t1.pot = 100
+    t1.actor = 1
+    t1.aggressor = 0
+    t1.button = 0
+    let g1 = Game.new(t1)
+    // OOP: actor before aggressor (seat 0 vs aggressor seat 1)
+    let t2 = svan.poker.Table.deal([1000i32, 1000i32, 1000i32], [0i32, 0i32, 0i32], 0, 20)
+    t2.street = 1
+    t2.pot = 100
+    t2.actor = 0
+    t2.aggressor = 1
+    t2.button = 0
+    let g2 = Game.new(t2)
+    let look: [f32; 19] = [0.0f32; 19]
+    let board: [f32; 8] = [0.0f32; 8]
+    let x1 = inputs(g1, board, look)
+    let x2 = inputs(g2, board, look)
+    assert x1[28] != x2[28] || x1[29] != x2[29]
+}

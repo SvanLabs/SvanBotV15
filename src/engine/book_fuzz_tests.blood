@@ -20,7 +20,7 @@ priv fn bfz_num_token(mut r: svan.poker.Rng) -> str {
 
 priv fn bfz_assert_stats(s: Stats) {
     assert std.f32.is_finite(s.hands) && s.hands >= 0.0
-    for h in 0..HABITS {
+    for h in 0..STATS {
         assert std.f32.is_finite(s.hit[h]) && s.hit[h] >= 0.0
         assert std.f32.is_finite(s.had[h]) && s.had[h] >= 0.0
         assert s.hit[h] <= s.had[h] + 1.0e-3
@@ -33,8 +33,10 @@ priv fn bfz_assert_lean(l: Lean) {
     for i in 0..LEANS {
         assert std.f32.is_finite(l.base[i]) && l.base[i].abs() <= 100.0
         assert std.f32.is_finite(l.grow[i]) && l.grow[i].abs() <= 100.0
+        assert std.f32.is_finite(l.polar[i]) && l.polar[i].abs() <= 100.0
         assert std.f32.is_finite(l.base_sure[i]) && l.base_sure[i] >= 0.0
         assert std.f32.is_finite(l.grow_sure[i]) && l.grow_sure[i] >= 0.0
+        assert std.f32.is_finite(l.polar_sure[i]) && l.polar_sure[i] >= 0.0
     }
 }
 
@@ -71,9 +73,10 @@ test "fuzz Book.load and Book.sound over 10000 mutated lines" {
             3 => "$name\tlean ${bfz_num_token(mut r)} ${bfz_num_token(mut r)}",
             4 => "no_tab_${bfz_num_token(mut r)}\t\textra",
             _ => {
-                // Well-formed line so the sound/load roundtrip is exercised heavily too.
+                // Well-formed lines of both widths so the sound/load roundtrip is exercised heavily too.
+                let slots: u64 = if (i / 6) % 2 == 0 { STATS } else { HABITS }
                 let s = "$name\t${r.below(200)}"
-                for _ in 0..HABITS {
+                for _ in 0..slots {
                     let had = r.below(50)
                     let hit = r.below(had + 1)
                     s.push(" $hit $had")
@@ -85,7 +88,7 @@ test "fuzz Book.load and Book.sound over 10000 mutated lines" {
         let doc = "${headers[r.below(headers.len())]}$line$end"
         let b = Book.load(doc)
         let sound = Book.sound(doc)
-        if !doc.starts_with(HEAD) || !doc.ends_with("\n") { assert !sound }
+        if (!doc.starts_with(HEAD) && !doc.starts_with(HEAD_V1)) || !doc.ends_with("\n") { assert !sound }
         if b.len() > 0 {
             loaded += 1
             for candidate in names { bfz_assert_stats(b.get(candidate)) }
@@ -109,7 +112,7 @@ test "fuzz Book.load and Book.sound over 10000 mutated lines" {
 test "fuzz Lean.load over 10000 mutated word arrays" {
     let r = svan.poker.Rng.new(0xB00F_0002)
     let base: Vec<str> = Lean.new().save().split(" ")
-    let want_len = 1 + LEANS * 4
+    let want_len = 1 + LEANS * 6
     assert base.len() == want_len
     for i in 0..BFZ_ITERS {
         let words = base.clone()
@@ -133,8 +136,8 @@ test "fuzz Lean.load over 10000 mutated word arrays" {
             },
             2 => {
                 // Boundary values inside range and just outside range.
-                let k = r.below(4)
-                let idx = 1 + r.below(LEANS) * 4 + k
+                let k = r.below(6)
+                let idx = 1 + r.below(LEANS) * 6 + k
                 words[idx] = match r.below(6) {
                     0 => "100000",
                     1 => "-100000",
@@ -149,12 +152,16 @@ test "fuzz Lean.load over 10000 mutated word arrays" {
                 for j in 0..LEANS {
                     let b = r.below(2000).to_i64() - 1000
                     let g = r.below(2000).to_i64() - 1000
+                    let p = r.below(2000).to_i64() - 1000
                     let bs = r.below(5000)
                     let gs = r.below(5000)
-                    words[1 + j * 4] = "$b"
-                    words[1 + j * 4 + 1] = "$g"
-                    words[1 + j * 4 + 2] = "$bs"
-                    words[1 + j * 4 + 3] = "$gs"
+                    let ps = r.below(5000)
+                    words[1 + j * 6] = "$b"
+                    words[1 + j * 6 + 1] = "$g"
+                    words[1 + j * 6 + 2] = "$p"
+                    words[1 + j * 6 + 3] = "$bs"
+                    words[1 + j * 6 + 4] = "$gs"
+                    words[1 + j * 6 + 5] = "$ps"
                 }
             },
             _ => {
@@ -164,7 +171,7 @@ test "fuzz Lean.load over 10000 mutated word arrays" {
             },
         }
         if Lean.load(words.view_of()) is .Some(l) {
-            assert words.len() == want_len
+            assert words.len() == want_len || words.len() == 1 + LEANS * 4
             bfz_assert_lean(l)
         }
     }

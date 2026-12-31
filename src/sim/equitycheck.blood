@@ -98,11 +98,11 @@ fn run_choose(b: svan.engine.Brain) -> str {
         }
     }
     // Extreme logits edge test for exp8 clamping & finiteness.
-    let extreme: [f32; 128] = [0.0f32; 128]
+    let extreme: [f32; 192] = [0.0f32; 192]
     extreme[0] = -1000.0
     extreme[1] = 1000.0
     extreme[2] = -50.0
-    let tr_ex: [f32; 12] = [0.0f32; 12]
+    let tr_ex: [f32; 16] = [0.0f32; 16]
     tr_ex[0] = 1.0
     for facing in [false, true] {
         for can_raise in [false, true] {

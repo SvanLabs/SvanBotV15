@@ -2,8 +2,8 @@
 /// No third-party code: only Blood's own standard library and packages.
 Package {
     name: "svan"
-    version: "15.0.0"
-    toolchain: "0.0.28"
+    version: "15.0.1"
+    toolchain: "0.0.29"
     entry: "svan.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

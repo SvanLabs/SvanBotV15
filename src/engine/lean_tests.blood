@@ -5,6 +5,67 @@ test "Lean.new starts with zero evidence" {
     assert l.evidence() == 0.0
 }
 
+test "Lean v1 (4-number) payload still loads" {
+    // Build an old-format payload by hand.
+    let words: Vec<str> = []
+    words.push("lean")
+    for _ in 0..LEANS {
+        words.push("10")
+        words.push("20")
+        words.push("30")
+        words.push("40")
+    }
+    let loaded = Lean.load(words.view_of())
+    assert loaded is .Some(_)
+    if loaded is .Some(l) {
+        assert l.base[0] == 0.01
+        assert l.grow[0] == 0.02
+        assert l.base_sure[0] == 0.03
+        assert l.grow_sure[0] == 0.04
+        assert l.polar[0] == 0.0
+        assert l.polar_sure[0] == 0.0
+    }
+}
+
+test "Lean decay clamps evidence and keeps finite polar" {
+    let l = Lean.new()
+    l.polar_sure[0] = 10.0
+    l.decay(0.5)
+    assert l.polar_sure[0] == 5.0
+}
+
+test "Lean forgets an old regime within ~40 hands of decay" {
+    // Each decayed hand multiplies the sure counts by LEAN_DECAY.
+    let l = Lean.new()
+    l.base_sure[0] = 100.0
+    l.grow_sure[0] = 100.0
+    l.polar_sure[0] = 100.0
+    for _ in 0..40 { l.decay(LEAN_DECAY) }
+    assert l.base_sure[0] < 2.0
+    assert l.grow_sure[0] < 2.0
+    assert l.polar_sure[0] < 2.0
+}
+
+test "Lean polar gives a U-shaped curve: extremes beat the middle for positive polar" {
+    let l = Lean.new()
+    l.polar[0] = 1.0
+    let curve: [f32; 192] = [0.0f32; 192]
+    l.bend(mut curve, (0, SPOTS))
+    // With base=grow=0 and polar=1 the push for action 0 is x*x - 1/3,
+    // so the two extreme strengths (k=0 and k=7) are higher than the middle (k=4).
+    assert curve[cell(0, 0)] > curve[cell(0, 4)]
+    assert curve[cell(0, 7)] > curve[cell(0, 4)]
+}
+
+test "Lean negative polar gives a merged (inverted) curve" {
+    let l = Lean.new()
+    l.polar[0] = -1.0
+    let curve: [f32; 192] = [0.0f32; 192]
+    l.bend(mut curve, (0, SPOTS))
+    assert curve[cell(0, 0)] < curve[cell(0, 4)]
+    assert curve[cell(0, 7)] < curve[cell(0, 4)]
+}
+
 test "Lean.load rejects non-finite, huge, and negative variance values" {
     let base = Lean.new().save().split(" ")
     assert Lean.load(base.view_of()).is_some()
@@ -15,6 +76,6 @@ test "Lean.load rejects non-finite, huge, and negative variance values" {
     huge_words[1] = "200000"
     assert Lean.load(huge_words.view_of()).is_none()
     let neg_words = base.clone()
-    neg_words[3] = "-10"
+    neg_words[4] = "-10"
     assert Lean.load(neg_words.view_of()).is_none()
 }

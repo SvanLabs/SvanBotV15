@@ -32,7 +32,7 @@ const HIGH_WATER_DEALS: u64 = 524288
 
 struct Tree {
     forks: Vec<Fork>
-    curves: Vec<[f32; 128]>
+    curves: Vec<[f32; 192]>
     deals: Vec<u32>
     peak_forks: u64 = 0
     peak_curves: u64 = 0
@@ -48,7 +48,7 @@ fn Tree.sized(street: u64) -> Tree {
     let s = street_index(street)
     Tree {
         forks: Vec.with_capacity<Fork>(BASE_FORKS[s]),
-        curves: Vec.with_capacity<[f32; 128]>(BASE_CURVES[s]),
+        curves: Vec.with_capacity<[f32; 192]>(BASE_CURVES[s]),
         deals: Vec.with_capacity<u32>(BASE_DEALS[s]),
     }
 }
@@ -67,7 +67,7 @@ fn Tree.reset(mut t: Tree, street: u64) {
         t.forks.clear()
     }
     if t.peak_curves > HIGH_WATER_CURVES {
-        t.curves = Vec.with_capacity<[f32; 128]>(BASE_CURVES[s])
+        t.curves = Vec.with_capacity<[f32; 192]>(BASE_CURVES[s])
         t.peak_curves = 0
     } else {
         t.curves.clear()
@@ -94,11 +94,11 @@ fn run_out(mut g: Game) {
 }
 
 /// The actor's curves: our own net for us, the opponents' net with their habits for them.
-fn Scene.curve(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64) -> [f32; 128] {
+fn Scene.curve(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64) -> [f32; 192] {
     s.curve_with(b, own, looks, g, out, s.push.view_of())
 }
 
-fn Scene.curve_with(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64, push: [f32]) -> [f32; 128] {
+fn Scene.curve_with(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64, push: [f32]) -> [f32; 192] {
     let view = s.outs.view_of()[out].views[g.t.street]
     if g.t.actor != s.hero { return b.heard(s.voice, g, view, looks[g.t.actor], push) }
     let h1: [f32; 64] = [0.0f32; 64]
@@ -153,7 +153,7 @@ enum Step {
     MissAct(u64, u64, Game)
 }
 
-fn walk_tree(forks: [Fork], curves: [[f32; 128]], deals: [u32], s: Scene, place: [f32], ca: [u8], cb: [u8], from: u64, hands: [u64; 6], made: [u32; 6], out: u64, mut rng: svan.poker.Rng) -> Step {
+fn walk_tree(forks: [Fork], curves: [[f32; 192]], deals: [u32], s: Scene, b: Brain, place: [f32], ca: [u8], cb: [u8], from: u64, hands: [u64; 6], made: [u32; 6], out: u64, mut rng: svan.poker.Rng) -> Step {
     let at = from
     let hero = s.hero
     if hero >= 6 { return .Done(0.0) }
@@ -187,7 +187,7 @@ fn walk_tree(forks: [Fork], curves: [[f32; 128]], deals: [u32], s: Scene, place:
         let next = forks[at].next[act]
         if next == NOWHERE {
             let g = g_now
-            if act == 0 { g.fold() } else if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
+            if act == 0 { g.fold() } else if act == 1 { g.call() } else { g.raise_to(size_to_ev(g.t, act - 2, b.ev_size_adjust)) }
             return .MissAct(act, at, g)
         }
         at = next.to_u64()
@@ -201,7 +201,7 @@ fn Tree.play_with(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19
     let ca = b.combos.a.view_of()
     let cb = b.combos.b.view_of()
     loop {
-        match walk_tree(t.forks.view_of(), t.curves.view_of(), t.deals.view_of(), s, place, ca, cb, at, hands, made, out, mut rng) {
+        match walk_tree(t.forks.view_of(), t.curves.view_of(), t.deals.view_of(), s, b, place, ca, cb, at, hands, made, out, mut rng) {
             .Done(v) => return v
             .MissDeal(row, _, g) => {
                 if t.full() { return s.finish_with(b, looks, g, rng, hands, NOBODY, out, push) }

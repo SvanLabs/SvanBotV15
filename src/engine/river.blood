@@ -12,7 +12,7 @@ const REPLIES: [u64; 2] = [3, 7]
 struct Holdings {
     hero: u64
     before: i32
-    traits: Vec<[f32; 12]>
+    traits: Vec<[f32; 16]>
     /// 1 where we win at showdown, 0.5 for a tie, 0 where we lose.
     beats: Vec<f32>
 }
@@ -53,7 +53,7 @@ fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], vie
         if depth == 0 || !g.t.can_raise() { return best }
         for kind in REPLIES {
             let up = g
-            up.raise_to(size_to(g.t, kind))
+            up.raise_to(size_to_ev(g.t, kind, b.ev_size_adjust))
             best = std.f32.max(best, s.worth(b, looks, push, view, up, reach, depth - 1))
         }
         return best
@@ -73,7 +73,7 @@ fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], vie
     for a in 0..ACTIONS {
         if a == 0 && !facing || a > 1 && !can_raise { continue }
         let next = g
-        if a == 0 { next.fold() } else if a == 1 { next.call() } else { next.raise_to(size_to(g.t, a - 2)) }
+        if a == 0 { next.fold() } else if a == 1 { next.call() } else { next.raise_to(size_to_ev(g.t, a - 2, b.ev_size_adjust)) }
         sum += s.worth(b, looks, push, view, next, went[a * n..a * n + n], depth)
     }
     sum
@@ -81,6 +81,8 @@ fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], vie
 
 /// Fills in what each option of `t` is worth. False if no hand of theirs fits.
 fn Brain.count_river(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
+    // TKT-0173: try the exact CFR river solver first; fall back to rollout if it doesn't fit.
+    if b.solve_river(k, hand, mut t, 80, .None) { return true }
     let hero = k.g.t.actor
     let foe: u64 = 0
     while foe == hero || !k.g.t.live(foe) { foe += 1 }

@@ -128,20 +128,28 @@ priv fn Table.high_live(t: Table, i: u64) -> i32 {
 /// Chips the actor needs to call, capped by the stack.
 @inline
 pub fn Table.to_call(t: Table) -> i32 {
+    if t.actor >= t.n { return 0 }
     let i = t.actor
     std.num.min(std.num.max(t.high_live(i) - t.street_in[i], 0), t.stack[i])
 }
 
 /// The most the actor can raise to.
 @inline
-pub fn Table.max_to(t: Table) -> i32 { t.street_in[t.actor] + t.stack[t.actor] }
+pub fn Table.max_to(t: Table) -> i32 {
+    if t.actor >= t.n { return 0 }
+    t.street_in[t.actor] + t.stack[t.actor]
+}
 
 /// The least a raise must reach (less when it is all-in).
 @inline
-pub fn Table.min_to(t: Table) -> i32 { std.num.min(t.high.to_i64() + t.step.to_i64(), t.max_to().to_i64()).to_i32() }
+pub fn Table.min_to(t: Table) -> i32 {
+    if t.actor >= t.n { return 0 }
+    std.num.min(t.high.to_i64() + t.step.to_i64(), t.max_to().to_i64()).to_i32()
+}
 
 @inline
 pub fn Table.can_raise(t: Table) -> bool {
+    if t.actor >= t.n { return false }
     let i = t.actor
     // Whoever acted had matched the bet, so what is missing now came since.
     let open = (t.acted >> i.to_u32()) & 1 == 0 || t.high - t.street_in[i] >= t.step

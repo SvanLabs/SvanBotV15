@@ -13,6 +13,8 @@ pub struct Thought {
     pub to: [i32; 11]
     pub chips: [f32; 11]
     pub spread: [f32; 11]
+    /// Paired standard error of (option - passive) under common random numbers.
+    pub paired: [f32; 11]
     pub count: u64
     pub samples: u64
     pub best: u64
@@ -71,14 +73,14 @@ const FIRM: [f32; 4] = [2.0, 4.0, 6.5, 0.0]
 
 /// The traits of a hand using already-hoisted slice views.
 @inline
-fn traits_at(street: u64, place: [f32], ca: [u8], cb: [u8], hand: u64) -> [f32; 12] {
+fn traits_at(street: u64, place: [f32], ca: [u8], cb: [u8], hand: u64) -> [f32; 16] {
     let at = street * COMBOS + hand
     traits(street, place[at], place[at + COMBOS * 4], ca[hand], cb[hand])
 }
 
 /// The traits of a hand on a street of a runout.
 @inline
-fn Scene.traits(s: Scene, b: Brain, out: u64, street: u64, hand: u64) -> [f32; 12] {
+fn Scene.traits(s: Scene, b: Brain, out: u64, street: u64, hand: u64) -> [f32; 16] {
     traits_at(street, s.outs.view_of()[out].place.view_of(), b.combos.a.view_of(), b.combos.b.view_of(), hand)
 }
 
@@ -139,7 +141,7 @@ fn Scene.ours_with(s: Scene, b: Brain, looks: [[f32; 19]; 6], g: Game, out: u64,
     let deep = g.t.stack[g.t.actor].to_f32() / (pot + call)
     for t in 0..3u64 {
         let kind: u64 = if t == 0 { 1 } else if t == 1 { 3 } else if deep < 1.6 { 7 } else { 5 }
-        let to = size_to(g.t, kind)
+        let to = size_to_ev(g.t, kind, b.ev_size_adjust)
         let after = g
         after.raise_to(to)
         let j = after.t.actor
@@ -251,7 +253,7 @@ fn Scene.finish_with(s: Scene, b: Brain, looks: [[f32; 19]; 6], from: Game, dice
                 let curve = own.run(inputs(g, out_views[street], company(g.t, looks, i)), mut h1, mut h2)
                 let act = draw(choose(curve, traits_at(street, place, ca, cb, s.hand), g.t.to_call() > 0, g.t.can_raise()), rng.unit())
                 if act == 0 { return (g.t.stack[i] - before).to_f32() }
-                if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
+                if act == 1 { g.call() } else { g.raise_to(size_to_ev(g.t, act - 2, b.ev_size_adjust)) }
                 continue
             }
             let to = s.ours_with(b, looks, g, out, known, push)
@@ -275,7 +277,7 @@ fn Scene.finish_with(s: Scene, b: Brain, looks: [[f32; 19]; 6], from: Game, dice
                 known[i].weight[w] *= choose(curve, traits_at(street, place, ca, cb, known[i].hand[w].to_u64()), facing, can_raise)[act] + 0.003
             }
         }
-        if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
+        if act == 1 { g.call() } else { g.raise_to(size_to_ev(g.t, act - 2, b.ev_size_adjust)) }
     }
     let value: [u32; 6] = [0u32; 6]
     if !g.t.won_early() {
@@ -310,22 +312,61 @@ priv fn answerable(t: svan.poker.Table) -> bool {
 /// All options, not weighed yet. `also` is one more raise to look at, 0 for none.
 fn Thought.open(table: svan.poker.Table, also: i32, reach: i32) -> Thought {
     let t = Thought {
-        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], count: 2, samples: 0, best: 1, win: 0.0,
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11], count: 2, samples: 0, best: 1, win: 0.0,
         facing: table.to_call() > 0,
     }
     t.to[1] = 1
     if t.facing { t.best = 0 }
     if table.can_raise() && answerable(table) {
+        let base = (table.pot + table.to_call()).to_f32()
+        let spr = table.stack[table.actor].to_f32() / std.f32.max(base, 1.0)
+        let max_to = table.max_to()
+        // Candidate raise-to totals, street- and SPR-aware, deduplicated below.
+        let cands: [i32; 11] = [0i32; 11]
+        let nc: u64 = 0
+        if table.street == 0 {
+            // Preflop: geometric open/3-bet/4-bet/iso multiples.
+            let mults: [f32; 7] = [2.0, 2.5, 3.0, 3.4, 4.0, 4.8, 6.0]
+            for mi in 0..7u64 {
+                let to = std.num.min((table.high.to_f32() + mults[mi] * base).to_i64(), max_to.to_i64()).to_i32()
+                if to > table.high && nc < 11 { cands[nc] = to; nc += 1 }
+            }
+        } else {
+            // Postflop: pot fractions.
+            let fracs: [f32; 6] = [0.33, 0.5, 0.67, 1.0, 1.5, 2.0]
+            for fi in 0..6u64 {
+                let to = std.num.min((table.high.to_f32() + fracs[fi] * base).to_i64(), max_to.to_i64()).to_i32()
+                if to > table.high && nc < 11 { cands[nc] = to; nc += 1 }
+            }
+            // Deep-SPR intermediate overbets.
+            if spr > 4.0 {
+                let overs: [f32; 3] = [2.6, 3.5, 5.0]
+                for oi in 0..3u64 {
+                    let to = std.num.min((table.high.to_f32() + overs[oi] * base).to_i64(), max_to.to_i64()).to_i32()
+                    if to > table.high && nc < 11 { cands[nc] = to; nc += 1 }
+                }
+            }
+        }
+        // All-in.
+        if nc < 11 { cands[nc] = max_to; nc += 1 }
+        // Deduplicate (sorted ascending) and store.
         let last: i32 = 0
-        for kind in 0..SIZES {
-            let to = size_to(table, kind)
+        for i in 0..nc {
+            if t.count >= 10 { break }
+            let to = cands[i]
             if to > last && !beyond(table, to, reach) {
                 t.to[t.count] = to
                 t.count += 1
                 last = to
             }
         }
-        if also > 0 {
+        // Ensure all-in is always a candidate when there is room.
+        // t.to has 11 slots (0..10). Leave room for `also` when it is set.
+        if max_to > last && !beyond(table, max_to, reach) && (t.count < 10 || (also == 0 && t.count < 11)) {
+            t.to[t.count] = max_to
+            t.count += 1
+        }
+        if also > 0 && t.count < 11 {
             t.to[t.count] = also
             t.count += 1
         }
@@ -443,6 +484,10 @@ fn fill_sums(k_weight: [f32], c_mask: [u64], n: u64, blocked: u64, mut sums: [f3
 
 /// `Brain.think` reusing a caller-owned per-worker `ThinkScratch` and a borrowed `atlas`/`raw`.
 pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, mut scratch: ThinkScratch, atlas: AtlasIndex, raw: [u8]) -> Thought {
+    if b.count && k.g.t.street == 2 && k.g.t.live_count() == 2 {
+        let t = Thought.open(k.g.t, effort.also, b.reach)
+        if b.count_turn(k, hand, mut t) { return t }
+    }
     if b.count && k.g.t.street == 3 && k.g.t.live_count() == 2 {
         let t = Thought.open(k.g.t, effort.also, b.reach)
         if b.count_river(k, hand, mut t) { return t }
@@ -484,6 +529,8 @@ pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, see
     let t = Thought.open(k.g.t, effort.also, b.reach)
     let sum: [f64; 11] = [0.0f64; 11]
     let square: [f64; 11] = [0.0f64; 11]
+    let sum_diff: [f64; 11] = [0.0f64; 11]
+    let square_diff: [f64; 11] = [0.0f64; 11]
     let won: f64 = 0.0
     // One net per deal needs a tree per net.
     let voices = if b.apart { b.voices() } else { 1 }
@@ -499,6 +546,7 @@ pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, see
     let sums_view = scratch.sums.view_of()
     let outs_view = scene.outs.view_of()
     let outs_len = outs_view.len
+    if outs_len == 0 { return t }
     let has_own = b.own.is_some()
     let opt_count = t.count
     let opt_to = t.to
@@ -507,7 +555,7 @@ pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, see
     for x in 0..effort.samples {
         let out = x % outs_len
         // The next net after every round of the boards, so that each meets all of them.
-        let v = x / outs_len % voices
+        let v = (x / outs_len) % voices
         if voices > 1 { scene.voice = v }
         let out_cards = outs_view[out].cards
         let used = out_cards | mine
@@ -541,19 +589,33 @@ pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, see
         let made: [u32; 6] = [0u32; 6]
         for j in 0..n { if is_live[j] { made[j] = svan.poker.evaluate(out_cards | c_mask[hands[j]]) } }
         if b.own is .Some(own) {
+            let w_passive: f64 = 0.0
             for m in 1..opt_count {
                 if scratch.roots[v][m] == NOWHERE { scratch.roots[v][m] = scratch.trees[v].note_with(scene, b, own, k_looks, scene.after(opt_to[m]), out, push_view) }
                 let w = scratch.trees[v].play_with(scene, b, own, k_looks, scratch.roots[v][m], hands, made, out, dice, push_view).to_f64()
                 sum[m] += w
                 square[m] += w * w
                 scratch.split[v].sum[m] += w
+                if m == 1 { w_passive = w }
+                else {
+                    let diff = w - w_passive
+                    sum_diff[m] += diff
+                    square_diff[m] += diff * diff
+                }
             }
         } else {
+            let w_passive: f64 = 0.0
             for m in 1..opt_count {
                 let w = scene.finish_with(b, k_looks, scene.after(opt_to[m]), dice, hands, seen, out, push_view).to_f64()
                 sum[m] += w
                 square[m] += w * w
                 scratch.split[v].sum[m] += w
+                if m == 1 { w_passive = w }
+                else {
+                    let diff = w - w_passive
+                    sum_diff[m] += diff
+                    square_diff[m] += diff * diff
+                }
             }
         }
         scratch.split[v].count += 1.0
@@ -583,6 +645,13 @@ pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, see
     for m in 1..t.count {
         t.chips[m] = (sum[m] / count).to_f32()
         t.spread[m] = std.f64.sqrt(std.f64.max(square[m] / count - (sum[m] / count) * (sum[m] / count), 0.0) / count).to_f32()
+        if m == 1 {
+            t.paired[m] = 0.0
+        } else {
+            let diff_mean = sum_diff[m] / count
+            let diff_var = std.f64.max(square_diff[m] / count - diff_mean * diff_mean, 0.0)
+            t.paired[m] = std.f64.sqrt(diff_var / count).to_f32()
+        }
     }
     if voices > 1 && b.doubt > 0.0 {
         for m in 1..t.count { t.chips[m] -= b.doubt * dispute(scratch.split[0..voices], m, t.spread[m]) }
@@ -603,6 +672,7 @@ struct Tally {
 /// How far the nets lie apart on what option `m` brings, in chips: their standard deviation, less
 /// what the luck of so few deals explains. `spread` is the standard error over all deals.
 fn dispute(split: [Tally], m: u64, spread: f32) -> f32 {
+    if split.len() <= 1 { return 0.0 }
     let n = split.len.to_f64()
     let sum: f64 = 0.0
     let square: f64 = 0.0
@@ -651,6 +721,10 @@ pub fn Thought.add(mut t: Thought, o: Thought) {
         let v = (t.spread[m] * t.spread[m] * a * a + o.spread[m] * o.spread[m] * b * b + gap * gap * a * b / all) / (all * all)
         t.chips[m] = (t.chips[m] * a + o.chips[m] * b) / all
         t.spread[m] = std.f32.sqrt(std.f32.max(v, 0.0))
+        // Combine paired SE similarly.
+        let gap_p = t.paired[m] - o.paired[m]
+        let vp = (t.paired[m] * t.paired[m] * a * a + o.paired[m] * o.paired[m] * b * b + gap_p * gap_p * a * b / all) / (all * all)
+        t.paired[m] = std.f32.sqrt(std.f32.max(vp, 0.0))
     }
     t.win = (t.win * a + o.win * b) / all
     t.samples += o.samples
@@ -663,7 +737,16 @@ pub fn Thought.sure(t: Thought) -> bool {
     for m in 0..t.count {
         if m == t.best || (m == 0 && !t.facing) { continue }
         let d = t.chips[t.best] - t.chips[m]
-        if !(d * d >= 9.0 * (t.spread[m] * t.spread[m] + t.spread[t.best] * t.spread[t.best])) { return false }
+        if !std.f32.is_finite(t.spread[m]) || !std.f32.is_finite(t.spread[t.best]) { return false }
+        // Paired SE when one side is the passive (option 1); independent SE otherwise.
+        let se2: f32 = if t.best == 1 || m == 1 {
+            let paired = if t.best == 1 { t.paired[m] } else { t.paired[t.best] }
+            if !std.f32.is_finite(paired) { return false }
+            paired * paired
+        } else {
+            t.spread[m] * t.spread[m] + t.spread[t.best] * t.spread[t.best]
+        }
+        if !(d * d >= 9.0 * se2) { return false }
     }
     true
 }

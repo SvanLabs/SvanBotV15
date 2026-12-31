@@ -33,3 +33,101 @@ test "sum_up error is zero for identical values" {
     let (m, e, c) = sum_up([3.0f32, 3.0f32, 3.0f32])
     assert m == 3.0 && e == 0.0 && c == 3.0
 }
+
+priv fn test_masks(c0: str, c1: str, c2: str) -> ([u64; 6], u64) {
+    let m0 = svan.poker.set_of(svan.poker.parse_cards(c0) ?? [])
+    let m1 = svan.poker.set_of(svan.poker.parse_cards(c1) ?? [])
+    let m2 = svan.poker.set_of(svan.poker.parse_cards(c2) ?? [])
+    ([m0, m1, m2, 0, 0, 0], m0 | m1 | m2)
+}
+
+test "river chance control variate has exact zero mean excluding folded cards" {
+    let t = svan.poker.Table.deal([2000, 2000, 2000], [0, 10, 20], 0, 20)
+    // Seat 0 calls, seat 1 calls, seat 2 folds (its hole cards remain excluded from remaining deck).
+    t.raise_to(100)
+    t.call()
+    t.fold()
+    let (masks, used_hole) = test_masks("AsKs", "QhQd", "2s3s")
+    let board4 = svan.poker.set_of(svan.poker.parse_cards("7s8sJc4d") ?? [])
+    let used_all = used_hole | board4
+    let expected = exact_river_ev(t, 0, masks, board4, used_all)
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    for c in 0..52u8 {
+        let bit = svan.poker.card_bit(c)
+        if used_all & bit != 0 { continue }
+        sum += payout_at(t, 0, masks, board4 | bit) - expected
+        count += 1.0
+    }
+    assert count == 42.0
+    assert std.f64.abs(sum / count) < 1e-6
+}
+
+test "turn chance control variate has exact zero mean over all turn cards" {
+    let t = svan.poker.Table.deal([2000, 2000, 2000], [0, 10, 20], 0, 20)
+    t.raise_to(80)
+    t.call()
+    t.fold()
+    let (masks, used_hole) = test_masks("AsKs", "9h9d", "3s4s")
+    let board3 = svan.poker.set_of(svan.poker.parse_cards("7s8cTd") ?? [])
+    let used_all = used_hole | board3
+    let (_, flop_ev) = exact_turn_pair_ev(t, 0, masks, board3, 255, used_all)
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    for c in 0..52u8 {
+        let bit = svan.poker.card_bit(c)
+        if used_all & bit != 0 { continue }
+        let (turn_ev, flop_check) = exact_turn_pair_ev(t, 0, masks, board3, c, used_all)
+        assert std.f64.abs(flop_check - flop_ev) < 1e-9
+        sum += turn_ev - flop_ev
+        count += 1.0
+    }
+    assert count == 43.0
+    assert std.f64.abs(sum / count) < 1e-6
+}
+
+test "opponent action control variate has exact zero mean including floor-skipped actions" {
+    let t2 = svan.poker.Table.deal([2000, 2000], [10, 20], 0, 20)
+    t2.call()
+    t2.call()
+    t2.next_street()
+    t2.next_street()
+    t2.next_street()
+    // Villain is seat 1 (acting first on river), hero is seat 0.
+    let (masks, _) = test_masks("AsAh", "KhKd", "2c3d")
+    let board5 = svan.poker.set_of(svan.poker.parse_cards("2d5c9sJhQd") ?? [])
+    let rng = svan.poker.Rng.new(7)
+    let evs = build_street_evals(t2, masks, board5, board5, mut rng)
+    // Include probability mass both below CV_PROB_FLOOR (0.002) and above.
+    let p: [f32; 10] = [0.0, 0.598, 0.15, 0.0, 0.20, 0.05, 0.002, 0.0, 0.0, 0.0]
+    let sum: f64 = 0.0
+    for a in 0..10u64 {
+        sum += p[a].to_f64() * action_cv(t2, 0, 2000, p, a, evs)
+    }
+    assert std.f64.abs(sum) < 1e-6
+}
+
+test "by_rule_probs sums to 1 across rule styles and states" {
+    let b = svan.engine.Brain {
+        policy: svan.engine.Policy.new(1),
+        more: [],
+        own: .None,
+        combos: svan.engine.Combos.new(),
+    }
+    let t = svan.poker.Table.deal([2000, 2000, 2000], [0, 10, 20], 0, 20)
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = svan.engine.Track.new(b, t, looks, 1)
+    for kind in 0..4u64 {
+        let p = by_rule_probs(k, 0, kind)
+        let s: f32 = 0.0
+        for x in p { s += x }
+        assert std.f32.abs(s - 1.0) < 1e-5
+    }
+    k.act(b, 2, 100)
+    for kind in 0..4u64 {
+        let p = by_rule_probs(k, 100, kind)
+        let s: f32 = 0.0
+        for x in p { s += x }
+        assert std.f32.abs(s - 1.0) < 1e-5
+    }
+}

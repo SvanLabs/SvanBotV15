@@ -103,6 +103,7 @@ priv fn Trend.slower(t: Trend) -> Option<(str, str)> {
     let p: Vec<Point> = []
     for x in t.points { if x.turns - x.safe >= FEW { p.push(x) } }
     if p.len() < LATEST + BEFORE { return .None }
+    if p.len() < LATEST { return .None }
     let cut = p.len() - LATEST
     let (speed, usual_speed) = (middle(p, cut, p.len(), |x| x.speed), middle(p, 0, cut, |x| x.speed))
     if speed > 0 && speed * 2 < usual_speed { return .Some(("slower", "Thinking is slower than it was: $speed deals looked at in a second, usually $usual_speed")) }

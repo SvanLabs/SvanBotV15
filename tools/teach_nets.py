@@ -5,7 +5,10 @@
   tools/teach_nets.py take OUT        puts the taught nets of OUT into models/, the program and docs/nets.md
 The hands since the nets last learned are cut by time: the newest quarter is the exam, the rest is learned. Each of the
 six goes on from itself. OUT gets the nets with their .from, and report.md with the verdict. One exam says who foresees
-players better. Whether that wins chips is for tools/play_check.sh, and shipping stays a pull request."""
+players better. Whether that wins chips is for tools/play_check.sh, and shipping stays a pull request.
+
+Optional large-raise weighting: set LARGE_RAISE_WEIGHT (default 1) and/or LARGE_RAISE_X8 (default 1, >=3x pot)
+to add extra weight to teaching lines that contain a shove or such a raise. Defaults leave the math unchanged."""
 import calendar, glob, hashlib, json, os, re, subprocess, sys, time
 HOME = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 DOC = 'docs/nets.md'
@@ -86,9 +89,12 @@ def teach(live_dir, old_path, out):
     write(f'{out}/exam.jsonl', (before + learn)[-KNOWN * len(exam):] + exam)
     teacher, examiner = tool('teach'), tool('forecast')
     names = nets('models')
+    extra = []
+    if os.environ.get('LARGE_RAISE_WEIGHT'): extra.append(f"large={os.environ['LARGE_RAISE_WEIGHT']}")
+    if os.environ.get('LARGE_RAISE_X8'): extra.append(f"x8={os.environ['LARGE_RAISE_X8']}")
     def start(name):
         n = names.index(name) + 1
-        return subprocess.Popen([teacher, f'{out}/learn.jsonl', f'{out}/{name}', str(PASSES), str(int(began) % 100000 * 10 + n), 'on', f'models/{name}', RATE, str(len(learn))],
+        return subprocess.Popen([teacher, f'{out}/learn.jsonl', f'{out}/{name}', str(PASSES), str(int(began) % 100000 * 10 + n), 'on', f'models/{name}', RATE, str(len(learn)), *extra],
                                 stdout=open(f'{out}/{name}.log', 'w'), stderr=subprocess.STDOUT)
     # The first one leaves the table of boards for the others.
     for group in names[:1], names[1:]:

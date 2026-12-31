@@ -17,6 +17,7 @@ pub fn set_of(cards: [u8]) -> u64 {
 }
 
 pub fn card_text(card: u8) -> str {
+    if card > 51 { return "??" }
     let out = std.bytes.Bytes.new()
     out.push_byte(RANKS[(card >> 2).to_u64()])
     out.push_byte(SUITS[(card & 3).to_u64()])

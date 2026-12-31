@@ -16,7 +16,12 @@ from collections import Counter, defaultdict
 OURS = {'svanbotv15', 'svanbotv14', 'sursvan', 'suragunnar', 'svanar', 'svanism'}
 KNOWN = {'at', 'v', 'hand', 'street', 'hole', 'board', 'call', 'players', 'ms', 'think'}
 THINK = {'move', 'win', 'samples', 'options', 'others'}
-rows = lambda p: [json.loads(l) for l in open(p)]
+def rows(p):
+    try:
+        with open(p) as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except FileNotFoundError:
+        sys.exit(f'leak_check: missing file: {p}')
 pairs = lambda t: [t[i:i + 2] for i in range(0, len(t), 2)]
 
 def replay(h):

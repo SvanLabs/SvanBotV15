@@ -23,7 +23,7 @@ priv fn typed() -> svan.client.Typed needs { std.sys.Env } {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let text = "svan 15.0.0 - SvanBot V15 poker bot\n\nUsage: svan [--check | --doctor | --version | --help]\n\nFlags:\n  --check     Play one local spot without network and exit 0/1\n  --doctor    Run a local non-network preflight check (never prints keys)\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_KEYS     Keys file of 'name key' lines (default: secrets/keys)\n  SVAN_DATA     Personal data folder (default: data)\n  SVAN_BUY_IN   Table buy-in chips, 200..5000 (default: 5000)\n  SVAN_WORKERS  Cores per decision, 1..64 (default: 16)\n  SVAN_ATLAS    1 to map shared 450 MB board table, 0 to save RAM (default: 1)\n  SVAN_URL      Venue WebSocket (default: wss://openpoker.ai/ws)\n  SVAN_API      Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_LOCAL    Allow ws:// and local addresses for testing\n  SVAN_WIRE     Keep raw venue messages in <data>/wire-<bot>.log\n"
+    let text = "svan 15.0.1 - SvanBot V15 poker bot\n\nUsage: svan [--check | --doctor | --version | --help]\n\nFlags:\n  --check     Play one local spot without network and exit 0/1\n  --doctor    Run a local non-network preflight check (never prints keys)\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_KEYS     Keys file of 'name key' lines (default: secrets/keys)\n  SVAN_DATA     Personal data folder (default: data)\n  SVAN_BUY_IN   Table buy-in chips, 1000..5000 (default: 5000)\n  SVAN_WORKERS  Cores per decision, 1..64 (default: 16)\n  SVAN_ATLAS    1 to map shared 450 MB board table, 0 to save RAM (default: 1)\n  SVAN_URL      Venue WebSocket (default: wss://openpoker.ai/ws)\n  SVAN_API      Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_LOCAL    Allow ws:// and local addresses for testing\n  SVAN_WIRE     Keep raw venue messages in <data>/wire-<bot>.log\n"
     std.sys.Stdio.write_out(text) ?? ()
 }
 
@@ -34,7 +34,7 @@ priv fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if keys_path.is_empty() { keys_path = "secrets/keys" }
     let checked = svan.client.check_settings(typed())
     let data_dir = if checked.cfg is .Some(c) { c.data_dir.clone() } else { "data" }
-    std.sys.Stdio.write_out("svan 15.0.0$suffix --doctor (local only, no network)\n") ?? ()
+    std.sys.Stdio.write_out("svan 15.0.1$suffix --doctor (local only, no network)\n") ?? ()
     std.sys.Stdio.write_out("telemetry: none (zero third-party network calls)\n") ?? ()
     let ok = true
     match checked.cfg {
@@ -83,7 +83,7 @@ pub fn main() -> u8 {
         if args.contains("--version") {
             let id = svan.update.id_of(svan.update.first_line("version")) ?? ""
             let suffix = if id.is_empty() { "" } else { " ($id)" }
-            std.sys.Stdio.write_out("svan 15.0.0$suffix\n") ?? ()
+            std.sys.Stdio.write_out("svan 15.0.1$suffix\n") ?? ()
             return 0
         }
         if args.contains("--doctor") { return doctor() }

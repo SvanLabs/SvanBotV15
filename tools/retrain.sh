@@ -11,6 +11,8 @@
 #   TABLES      Tables per round (default: 1000)
 #   PASSES      Gradient passes per round (default: 8)
 #   MIX         Optional rule-player share for svan.sim.improve (e.g. 0.25)
+#   LARGE_RAISE_WEIGHT  Optional extra weight for large-raise lessons (default 1)
+#   LARGE_RAISE_X8      Optional raise-size threshold (default 1, >=3x pot)
 #   DECISIONS   Optional decisions-*.jsonl log for svan.sim.truth evaluation
 #   BOT_NAMES   Bot names for svan.sim.truth (default: SvanBotV15 SvanBotV14 Svanar Svanism SurSvan SuraGunnar)
 #   BACKUP_DIR  Explicit backup directory (default: target/retrain/backup-<timestamp>)
@@ -33,6 +35,8 @@ DECISIONS="${6:-${DECISIONS:-}}"
 MIX="${MIX:-}"
 BOT_NAMES="${BOT_NAMES:-SvanBotV15 SvanBotV14 Svanar Svanism SurSvan SuraGunnar}"
 EVAL_ONLY="${EVAL_ONLY:-0}"
+LARGE_RAISE_WEIGHT="${LARGE_RAISE_WEIGHT:-1}"
+LARGE_RAISE_X8="${LARGE_RAISE_X8:-1}"
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="target/retrain"
@@ -76,6 +80,16 @@ improve_args=("$HANDS" "$MODELS" "$ROUNDS" "$TABLES" "$PASSES")
 if [ -n "$MIX" ]; then
     improve_args+=("mix=$MIX")
 fi
+EXTRA=()
+if [ -n "${LARGE_RAISE_WEIGHT:-}" ] && [ "$LARGE_RAISE_WEIGHT" != "1" ]; then
+    EXTRA+=("large=$LARGE_RAISE_WEIGHT")
+fi
+if [ -n "${LARGE_RAISE_X8:-}" ] && [ "$LARGE_RAISE_X8" != "1" ]; then
+    EXTRA+=("x8=$LARGE_RAISE_X8")
+fi
+if [ ${#EXTRA[@]} -gt 0 ]; then
+    improve_args+=("${EXTRA[@]}")
+fi
 
 if [ "$EVAL_ONLY" = "1" ]; then
     echo "EVAL_ONLY=1: skipping svan.sim.improve" | tee "$IMPROVE_LOG"
@@ -104,7 +118,7 @@ fi
     echo "- Hands: \`$HANDS\`"
     echo "- Models dir: \`$MODELS\`"
     echo "- Backup dir: \`$BACKUP_DIR\` ($backed_up files)"
-    echo "- Improve params: rounds=$ROUNDS, tables=$TABLES, passes=$PASSES${MIX:+, mix=$MIX}"
+    echo "- Improve params: rounds=$ROUNDS, tables=$TABLES, passes=$PASSES${MIX:+, mix=$MIX}${LARGE_RAISE_WEIGHT:+, large=$LARGE_RAISE_WEIGHT}${LARGE_RAISE_X8:+, x8=$LARGE_RAISE_X8}"
     echo "- Eval only: \`$EVAL_ONLY\`"
     echo
     echo "## Net checksums (SHA-256)"

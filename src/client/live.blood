@@ -438,7 +438,7 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
                 .Done(id, record, hole, net) => {
                     p.finished(id, move record, hole, net, boards_idx, boards_raw)
                     // Only what is known of everyone in public goes into this.
-                    let worth = p.engine.table_worth(p.session.others(), p.session.stack())
+                    let worth = p.engine.table_worth(p.session.others(), p.session.stack(), (p.session.table.hero ?? 0).to_u64())
                     next.append_move(p.session.weigh(worth, now_ms()))
                 },
                 .Balance => {
@@ -458,7 +458,8 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
 
 fn Player.finished(mut p: Player, id: str, move record: svan.api.Record, hole: str, net: Option<i64>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let path = "${p.cfg.data_dir}/hands-${p.bot.name}.jsonl"
-    let already = !id.is_empty() && p.saved_ids.contains(id)
+    // A lagging or restarted process must not save the same hand twice: check both our memory and the file.
+    let already = !id.is_empty() && (p.saved_ids.contains(id) || saved_hand_ids(path, FINISHED).contains(id))
     if !already {
         let from = Source { id: id.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: hole.clone(), net }
         // From the log we learn our own hand and what the others have seen meanwhile.
@@ -475,6 +476,9 @@ fn Player.finished(mut p: Player, id: str, move record: svan.api.Record, hole: s
                 p.engine.learn_with(record, boards_idx, boards_raw)
             },
         }
+    } else if !id.is_empty() && !p.saved_ids.contains(id) {
+        p.saved_ids.push(id.clone())
+        p.saved_ids = keep_last(std.mem.take(mut p.saved_ids), FINISHED)
     }
     p.trim_logs()
     p.session.stamp(std.sys.Clock.wall().ns / 1_000_000)

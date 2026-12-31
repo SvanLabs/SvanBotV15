@@ -67,3 +67,11 @@ print('\n## Time per decision\n'); print(times)
 P
 mv "$out.new" "$out"
 grep -E '^ALARM|^No alarm' "$out"
+work=${SVAN_WORK:-$HOME/work}
+if [ -x "$work/queue/review.py" ]; then
+    {
+        echo
+        echo "## Workspace"
+        python3 -I "$work/queue/review.py" | head -80
+    } >>"$out"
+fi

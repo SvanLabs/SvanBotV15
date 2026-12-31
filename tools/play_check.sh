@@ -7,12 +7,48 @@
 #   and no field lies below 0 with its whole interval. Anything else is FAIL.
 # Where a NAME starts depends on the NAME, so no two changes are judged on tables picked for them.
 # TABLES makes parts of another size, for trying the script. Parts are kept in target/play/NAME: started again, it goes on where it stopped.
+# GAUNTLET=1 runs the fast 5-field 6-max AIVAT Gauntlet (svan.sim.gauntlet.main) on two deterministic seeds derived from NAME.
 set -euo pipefail
+
+# Log every run, including failures, for the workspace review. Skipped when the
+# workspace log directory is not writable, so the script stays portable.
+RUN_LOG=${RUN_LOG:-${SVAN_WORK:-$HOME/work}/runs.tsv}
+START_MS=$(date +%s%3N)
+LOGGED=0
+ARGS="$*"
+PLAY_NAME=${1:-}
+log_run() {
+    local rc=$1
+    [ "$LOGGED" = 1 ] && return 0
+    [ -d "$(dirname "$RUN_LOG")" ] || return 0
+    LOGGED=1
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "play_check${PLAY_NAME:+:$PLAY_NAME}" "$rc" \
+        "$(( $(date +%s%3N) - START_MS ))" "play_check $ARGS" >>"$RUN_LOG"
+}
+trap 'log_run $?' EXIT
+
 cd "$(dirname "$0")/.."
 name=$1 new=$2 old=$3 parts=${4:-6} hands=${HANDS:-data/hands.jsonl}
 tables=${TABLES:-6000}
 fields=${FIELDS:-models/rival.net}
 dir=target/play/$name; mkdir -p "$dir"
+if [ "${GAUNTLET:-0}" = 1 ]; then
+    [ -x target/play/gauntlet ] || { mkdir -p target/play; blood build --release svan.sim.gauntlet.main -o target/play/gauntlet; }
+    rival=$(printf '%s\n' $fields | head -n1)
+    scale=${SCALE:-100}
+    live_flag=${GAUNTLET_LIVE:-}
+    base=$((1 + $(printf %s "$name" | cksum | cut -d' ' -f1) % 10000))
+    for run in 1 2; do
+        seed=$((base + (run - 1) * 7919))
+        log="$dir/gauntlet-$run.log"
+        target/play/gauntlet "$hands" "$new,atlas" "$old,atlas" "$rival,atlas" "$seed" "$scale" $live_flag >"$log" 2>&1
+        cat "$log"
+        grep -q '^GAUNTLET: PASS$' "$log" || { echo FAIL; exit 1; }
+    done
+    echo PASS
+    exit 0
+fi
 [ -x target/play/compare ] || { mkdir -p target/play; blood build --release svan.sim.compare.main -o target/play/compare; }
 said="$new against $old, $parts parts, fields: $fields, $(sha256sum target/play/compare | cut -c1-12)"
 [ -f "$dir/what" ] || echo "$said" >"$dir/what"

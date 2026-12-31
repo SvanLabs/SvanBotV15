@@ -1,0 +1,142 @@
+namespace svan.sim.gauntlet
+
+fn make_track(combos: svan.engine.Combos, t: svan.poker.Table, now_val: f32, best_val: f32) -> svan.engine.Track {
+    let b = svan.engine.Brain {
+        policy: svan.engine.Policy.new(1),
+        more: [],
+        own: .None,
+        combos: combos.clone(),
+    }
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = svan.engine.Track.new(b, t, looks, 7)
+    for i in 0..svan.engine.COMBOS {
+        k.now[i] = now_val
+        k.best[i] = best_val
+    }
+    k
+}
+
+fn sum_probs(p: [f32; 10]) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..10u64 {
+        assert p[i] >= 0.0 && std.f32.is_finite(p[i])
+        s += p[i]
+    }
+    s
+}
+
+fn raise_mass(p: [f32; 10]) -> f32 {
+    let s: f32 = 0.0
+    for i in 2..10u64 { s += p[i] }
+    s
+}
+
+test "all archetypes return legal probability distributions summing to 1" {
+    let combos = svan.engine.Combos.new()
+    let hand = combos.of(48, 49)
+    let arches: [Archetype; 6] = [
+        Archetype.Balanced,
+        Archetype.Maniac,
+        Archetype.Trapper,
+        Archetype.Folder,
+        Archetype.Caller,
+        Archetype.Punisher,
+    ]
+    // Preflop facing big blind (can_fold=true, can_raise=true).
+    let t_pre = svan.poker.Table.deal([2000; 6], [0, 10, 20, 0, 0, 0], 0, 20)
+    let k_pre = make_track(combos, t_pre, 0.72, 0.75)
+    for arch in arches {
+        let p = hunter_probs(arch, k_pre, hand, combos)
+        assert std.f32.abs(sum_probs(p) - 1.0) < 1e-4
+    }
+    // Postflop checked-to (can_fold=false).
+    let t_chk = svan.poker.Table.deal([2000; 6], [0, 10, 20, 0, 0, 0], 0, 20)
+    t_chk.street = 1
+    t_chk.high = 0
+    t_chk.street_in = [0; 6]
+    let k_chk = make_track(combos, t_chk, 0.55, 0.65)
+    for arch in arches {
+        let p = hunter_probs(arch, k_chk, hand, combos)
+        assert std.f32.abs(sum_probs(p) - 1.0) < 1e-4
+        assert p[0] == 0.0
+    }
+    // Facing all-in (can_raise=false).
+    let t_ai = svan.poker.Table.deal([2000; 6], [0, 10, 20, 0, 0, 0], 0, 20)
+    t_ai.street = 2
+    t_ai.high = 2000
+    t_ai.all_in = svan.poker.bit(0)
+    t_ai.actor = 1
+    t_ai.street_in[1] = 20
+    t_ai.stack[1] = 1000
+    t_ai.step = 2000
+    let k_ai = make_track(combos, t_ai, 0.60, 0.60)
+    if !k_ai.g.t.can_raise() {
+        for arch in arches {
+            let p = hunter_probs(arch, k_ai, hand, combos)
+            assert std.f32.abs(sum_probs(p) - 1.0) < 1e-4
+            assert raise_mass(p) == 0.0
+        }
+    }
+}
+
+test "hunter archetypes show expected behavioral separation" {
+    let combos = svan.engine.Combos.new()
+    let hand = combos.of(48, 49)
+    let t_pre = svan.poker.Table.deal([2000; 6], [0, 10, 20, 0, 0, 0], 0, 20)
+    let k_mid = make_track(combos, t_pre, 0.65, 0.65)
+    let p_maniac = hunter_probs(.Maniac, k_mid, hand, combos)
+    let p_caller = hunter_probs(.Caller, k_mid, hand, combos)
+    assert raise_mass(p_maniac) > raise_mass(p_caller)
+    // Folder folds more than Caller facing big pressure (>120bb).
+    let t_big = svan.poker.Table.deal([5000; 6], [0, 10, 20, 0, 0, 0], 0, 20)
+    t_big.street = 2
+    t_big.high = 3000
+    t_big.street_in[t_big.actor] = 100
+    t_big.pot = 3500
+    let k_big = make_track(combos, t_big, 0.50, 0.50)
+    let p_folder = hunter_probs(.Folder, k_big, hand, combos)
+    let p_caller_big = hunter_probs(.Caller, k_big, hand, combos)
+    assert p_folder[0] > p_caller_big[0]
+    // Trapper slow-plays flop nuts and raises big (kind=5 -> index 7) on river.
+    let t_flop = svan.poker.Table.deal([2000; 6], [0, 10, 20, 0, 0, 0], 0, 20)
+    t_flop.street = 1
+    t_flop.high = 0
+    t_flop.street_in = [0; 6]
+    let k_nuts_flop = make_track(combos, t_flop, 0.96, 0.96)
+    let p_trap_flop = hunter_probs(.Trapper, k_nuts_flop, hand, combos)
+    assert p_trap_flop[1] > 0.99 && raise_mass(p_trap_flop) == 0.0
+    let t_riv = t_flop
+    t_riv.street = 3
+    let k_nuts_riv = make_track(combos, t_riv, 0.96, 0.96)
+    let p_trap_riv = hunter_probs(.Trapper, k_nuts_riv, hand, combos)
+    assert p_trap_riv[7] > 0.99
+}
+
+test "summarize passes only when overall low > 0 and no field high < 0" {
+    let ok = FieldResult { tables: 100, bb100: 20.0, se: 5.0, low: 10.2, high: 29.8, mde: 14.0, outcome: .Better, wall_ms: 1 }
+    let flat = FieldResult { tables: 100, bb100: 2.0, se: 5.0, low: -7.8, high: 11.8, mde: 14.0, outcome: .Unclear, wall_ms: 1 }
+    let bad = FieldResult { tables: 100, bb100: -15.0, se: 5.0, low: -24.8, high: -5.2, mde: 14.0, outcome: .Worse, wall_ms: 1 }
+    let pass_sum = summarize([ok, ok, flat, ok, ok])
+    assert pass_sum.passed && pass_sum.total_tables == 500 && pass_sum.low > 0.0
+    let fail_sum = summarize([ok, ok, ok, ok, bad])
+    assert !fail_sum.passed
+    let unclear_sum = summarize([flat, flat, flat, flat, flat])
+    assert !unclear_sum.passed
+}
+
+test "play_arch_aivat_with is deterministic and gives exact zero for identical builds" {
+    let b = svan.engine.Brain {
+        policy: svan.engine.Policy.new(1),
+        more: [],
+        own: .Some(svan.engine.Policy.new(2)),
+        combos: svan.engine.Combos.new(),
+    }
+    let effort = svan.engine.Effort { boards: 4, samples: 16, runs: 2 }
+    let modes: [FieldMode; 3] = [FieldMode.Balanced, FieldMode.Hunters, FieldMode.Champ]
+    for mode in modes {
+        let wa = play_arch_aivat_with(b, b, mode, effort, 17, svan.engine.AtlasIndex.empty(), b"")
+        let wb = play_arch_aivat_with(b, b, mode, effort, 17, svan.engine.AtlasIndex.empty(), b"")
+        assert wa == wb
+        assert wa - wb == 0.0
+    }
+}

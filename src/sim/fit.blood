@@ -63,6 +63,35 @@ pub fn gap(all: [Tally]) -> (f64, f64, f64, f64) {
     (n, did / n, said / n, 1.96 * std.f64.sqrt(square * players / (players - 1.0)) / n)
 }
 
+/// Mean and 95% margin of paired differences, one hand counting as one sample.
+pub fn paired(diffs: [f64]) -> (f64, f64) {
+    let n = diffs.len
+    if n < 2 { return (0.0, 0.0) }
+    let sum: f64 = 0.0
+    for d in diffs { sum += d }
+    let mean = sum / n.to_f64()
+    let square: f64 = 0.0
+    for d in diffs { let off = d - mean; square += off * off }
+    let error = 1.96 * std.f64.sqrt(square / (n - 1).to_f64() / n.to_f64())
+    (mean, error)
+}
+
+/// Log-likelihood of unseen actions under Book v2 against Book v1, one hand one sample.
+fn unseen(hands: [svan.api.Record], from: u64) -> (u64, f64, f64, u64) {
+    let book = svan.engine.Book.new()
+    let diffs: Vec<f64> = []
+    let events: u64 = 0
+    for x in 0..hands.len {
+        if x >= from {
+            let (v2, v1, n) = book.score(hands[x])
+            if n > 0 { diffs.push(v2 - v1); events += n }
+        }
+        book.learn(hands[x])
+    }
+    let (mean, error) = paired(diffs.view_of())
+    (diffs.len(), mean, error, events)
+}
+
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
     let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
@@ -100,4 +129,8 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         }
         std.sys.Stdio.write_out("  mean distance ${(far * 100.0).to_f32()} points\n")?
     }
+    let (n, mean, error, events) = unseen(hands.view_of(), from)
+    let low = mean - error
+    let high = mean + error
+    std.sys.Stdio.write_out("  unseen log-likelihood: Book v2 is ahead of v1 by ${mean.to_f32()} ± ${error.to_f32()} nats a hand (95% CI ${low.to_f32()}..${high.to_f32()}), $n hands, $events decisions\n")?
 }

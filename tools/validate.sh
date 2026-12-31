@@ -6,6 +6,24 @@
 # else the computer does, so a slow one is only pointed out. Whether a change plays better is another
 # question: svan.sim.compare and svan.sim.rivals answer it.
 set -uo pipefail
+
+# Log every run, including failures, for the workspace review. Skipped when the
+# workspace log directory is not writable, so the script stays portable.
+RUN_LOG=${RUN_LOG:-${SVAN_WORK:-$HOME/work}/runs.tsv}
+START_MS=$(date +%s%3N)
+LOGGED=0
+ARGS="$*"
+log_run() {
+    local rc=$1
+    [ "$LOGGED" = 1 ] && return 0
+    [ -d "$(dirname "$RUN_LOG")" ] || return 0
+    LOGGED=1
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "validate" "$rc" \
+        "$(( $(date +%s%3N) - START_MS ))" "validate $ARGS" >>"$RUN_LOG"
+}
+trap 'log_run $?' EXIT
+
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood); export BLOOD_TOOLCHAIN
@@ -37,8 +55,14 @@ number() {
 
 echo "== build: Blood $BLOOD_TOOLCHAIN"
 run packages blood pkg fetch && run check blood check && ok "checks" || exit 1
-blood lint >"$log/lint.log" 2>&1
-number lint_warnings "$(grep -c ': warning lint' "$log/lint.log")" most
+lint_rc=0
+blood lint >"$log/lint.log" 2>&1 || lint_rc=$?
+if [ "$lint_rc" -gt 1 ] || grep -q '^error' "$log/lint.log"; then
+    fail "blood lint failed (exit $lint_rc)"
+    tail -n 20 "$log/lint.log" >&2
+    exit 1
+fi
+number lint_warnings "$(grep -c ': warning lint' "$log/lint.log" || true)" most
 for p in "svan.main svan" "svan.web.main svan-web" "svan.update.main svan-update" "svan.sim.replaycheck.main v-replay" \
          "svan.sim.checks.main v-checks" "svan.sim.compare.main v-compare" "svan.sim.pace.main v-pace" "svan.solve.speed.main v-solve" \
          "svan.sim.referee.main v-referee" "svan.sim.fulldisk.main v-full" "svan.sim.equitycheck.main v-equitycheck"; do

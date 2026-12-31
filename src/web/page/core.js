@@ -149,9 +149,10 @@ const Core = (() => {
 
   /* ---- the clockwork ---- */
   // Twice the screen's own dots are kept for those who ask for the best.
-  const fine = () => grade === "max" ? Math.min(quality === "max" ? 2 : 1.25, devicePixelRatio) : 1;
+  // HD: keep up to the screen's full device pixel ratio when quality is max.
+  const fine = () => grade === "max" ? Math.min(quality === "max" ? 3 : 2, devicePixelRatio) : 1;
   function fit() {
-    const box = canvas.getBoundingClientRect(), k = gl ? fine() : Math.min(2, devicePixelRatio), w = Math.round(box.width * k), h = Math.round(box.height * k);
+    const box = canvas.getBoundingClientRect(), k = gl ? fine() : Math.min(3, devicePixelRatio), w = Math.round(box.width * k), h = Math.round(box.height * k);
     if (!w || !h) return false;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     return true;

@@ -61,3 +61,29 @@ test "a true gain as large as the gate says it sees passes four times out of fiv
     }
     assert std.f64.abs(hit / 20000.0 - 0.8) < 0.02
 }
+
+test "parse_mode supports legacy and combined aivat/dup tokens" {
+    let empty = parse_mode("")
+    assert !empty.live && !empty.aivat && !empty.dup && !empty.rules
+    let m1 = parse_mode("live,aivat,dup")
+    assert m1.live && m1.aivat && m1.dup && !m1.rules && !m1.think
+    let m2 = parse_mode("rules,aivat")
+    assert m2.rules && m2.aivat && !m2.dup
+    let m3 = parse_mode("dup")
+    assert m3.dup && !m3.aivat
+}
+
+test "difference_aivat_on gives exact zero for identical builds" {
+    let b = svan.engine.Brain {
+        policy: svan.engine.Policy.new(1),
+        more: [],
+        own: .None,
+        combos: svan.engine.Combos.new(),
+    }
+    let t = svan.poker.Table.deal([2000, 2000, 2000], [0, 10, 20], 0, 20)
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let s = svan.sim.arena.Setup { t, hero: 0, record: 0, looks }
+    let effort = svan.engine.Effort { boards: 4, samples: 16, runs: 2 }
+    let d = difference_aivat_on(b, b, b, s, .Rules, effort, effort, 42, false, false, false, svan.engine.AtlasIndex.empty(), b"", true, true)
+    assert d == 0.0
+}

@@ -360,7 +360,7 @@ function drawGraph(b) {
   const rest = state.bots.filter(x => x !== b).map(raceOf).filter(l => l.some(p => p.hands)).map(l => l.filter(p => p.at >= start));
   const values = [...moments.flatMap(p => [p.first, p.score]), ...rest.flat().map(p => p.score)];
   const step = [500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000].find(s => Math.max(...values) / s <= 4) ?? 1e6;
-  const ceiling = Math.max(...values) * 1.05, x = t => (t - start) / (end - start) * W, y = v => H - v / ceiling * H;
+  const ceiling = Math.max(1, ...values) * 1.05, span = end - start || 1, x = t => (t - start) / span * W, y = v => H - v / ceiling * H;
   const trace = (points, key, kind) => `<path class="${kind}" d="${points.map((p, i) => `${i ? "L" : "M"}${x(p.at).toFixed(1)},${y(p[key]).toFixed(1)}`).join("")}"/>`;
   const levels = []; for (let v = step; v < ceiling; v += step) levels.push(v);
   const fresh = draw(el("graph"), `<figure><div class="area" tabindex="0" role="slider" aria-label="Moment in the season" aria-valuemin="0" aria-valuemax="${moments.length - 1}">
@@ -375,7 +375,7 @@ function pick(i) {
   picked = i;
   const cursor = box.querySelector(".cursor");
   cursor.hidden = i < 0;
-  cursor.style.left = `${100 * (p.at - moments[0].at) / (moments.at(-1).at - moments[0].at)}%`;
+  cursor.style.left = `${100 * (p.at - moments[0].at) / (moments.at(-1).at - moments[0].at || 1)}%`;
   const when = i < 0 ? "Now" : date(p.at), name = leader().bot;
   box.setAttribute("aria-valuenow", i < 0 ? moments.length - 1 : i);
   box.setAttribute("aria-valuetext", `${when}: first place ${num(p.first)}, ${name} ${num(p.score)}`);
@@ -1215,14 +1215,17 @@ function versions(rows) {
 }
 
 /* ---- health: owner only, counted by the keeper every two minutes ---- */
-let health = null, examined = 0, trend = [], entries = { doors: [], incidents: [], since: 0 };
+let health = null, examined = 0, trendExamined = 0, healthLoading = false, trend = [], entries = { doors: [], incidents: [], since: 0 };
 async function askHealth() {
+  if (healthLoading) return;
+  healthLoading = true;
   examined = Date.now();
   try {
     const reply = await fetch("/api/health", { cache: "no-store" });
     if (!reply.ok) throw new Error(await reply.text());
     health = await reply.json();
     if (page === "health") {
+      trendExamined = Date.now();
       const past = await fetch("/api/trend", { cache: "no-store" });
       if (past.ok) trend = (await past.json()).points;
     }
@@ -1230,6 +1233,7 @@ async function askHealth() {
     if (log.ok) entries = await log.json();
     redraw();
   } catch (e) { tell(e.message || "The website did not answer."); }
+  finally { healthLoading = false; }
 }
 const size = bytes => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${num(Math.round(bytes / 1e6))} MB`;
 const sumOf = (rows, i) => rows.reduce((all, r) => all + r[i], 0);
@@ -1263,7 +1267,7 @@ function drawHealth() {
     if (state.owner && Date.now() - examined > 5 * SECOND) askHealth();
     return;
   }
-  if (Date.now() - examined > MINUTE) askHealth();
+  if (Date.now() - examined > MINUTE || Date.now() - trendExamined > MINUTE) askHealth();
   const all = checks(health), bad = all.filter(c => c[0] === "bad").length, wait = all.filter(c => c[0] === "wait").length;
   draw(el("healthsub"), bad ? `<span class="down">${count(bad, "thing needs", "things need")} a look</span>` : wait ? `nothing serious, ${count(wait, "small thing")}` : "yes, everything");
   draw(el("healthnote"), "The last 24 hours, from the bots' own records. This page only shows, it changes nothing.");
@@ -1519,6 +1523,7 @@ function drawUpdates() {
     return `<li><span class="sort ${sort}">${upper(sort)}</span><span>${sort === "installed" ? versionText(e.text.replace("Installed ", "")) + brought(e.text.split(" ")[1] ?? "") : esc(e.text)}</span><small class="n">${date(e.at)}</small></li>`;
   }).join("") || "<li><span>Nothing yet.</span></li>");
   draw(el("auto"), `<div><h2 id="autoname">Update by itself</h2><p class="dim">${v.auto ? "New versions go in without asking. One that failed is not tried again." : "New versions wait for the owner."}</p></div>${state.owner ? `<button role="switch" aria-checked="${v.auto}" aria-labelledby="autoname" data-act="${v.auto ? "manual" : "auto"}" ${off}></button>` : `<b>${v.auto ? "On" : "Off"}</b>`}`);
+  if (state.owner) draw(el("checknow"), `<button class="go" data-act="check" ${off}>Check for updates now</button>`);
   draw(el("kept"), v.kept.map(line => `<li><span>${versionText(line)}</span>${state.owner ? `<button data-act="back" data-id="${esc(idOf(line))}" aria-label="Go back to ${esc(idOf(line))}" ${off}>Go back</button>` : "<i></i>"}</li>`).join("") || "<li><span>None yet. From the next update on, the version before is kept.</span></li>");
 }
 let tellTimer = 0;
@@ -1543,8 +1548,8 @@ document.addEventListener("click", async event => {
   try {
     const reply = await fetch("/update", { method: "POST", body: new URLSearchParams({ act, id }) });
     tell(reply.ok ? "" : await reply.text());
-    if (reply.ok && id) {
-      ordered = { at: Date.now(), log: state.version.log[0]?.at ?? 0 };
+    if (reply.ok) {
+      if (id) { ordered = { at: Date.now(), log: state.version.log[0]?.at ?? 0 }; }
       drawUpdates();
       setTimeout(drawUpdates, 91 * SECOND);
     }
@@ -1586,7 +1591,7 @@ document.addEventListener("fullscreenchange", () => { el("wholescreen").textCont
 
 /* ---- pages and news ---- */
 const PAGES = Array.from(document.querySelectorAll("article"), a => a.id);
-let setupData = null, setupProfile = "gentle";
+let setupData = null, setupProfile = "gentle", setupLoaded = false, setupLoading = false;
 function showSetupProfile(profile) {
   setupProfile = profile === "dedicated" ? "dedicated" : "gentle";
   for (const btn of document.querySelectorAll("#setup-profiles button")) btn.ariaPressed = String(btn.dataset.profile === setupProfile);
@@ -1619,15 +1624,20 @@ function fillSetup(d) {
 }
 async function drawSetup() {
   if (!state?.owner) {
+    setupLoaded = false;
     el("setup-specs").textContent = "Sign in as owner to view detected specs and tune settings.";
     el("setup-panel").hidden = true;
     return;
   }
+  if (setupLoaded || setupLoading) return;
+  setupLoading = true;
   try {
-    const r = await fetch("/api/setup");
+    const r = await fetch("/api/setup", { cache: "no-store" });
     if (!r.ok) { el("setup-specs").textContent = await r.text(); return; }
     fillSetup(await r.json());
+    setupLoaded = true;
   } catch { el("setup-specs").textContent = "Could not load setup info."; }
+  finally { setupLoading = false; }
 }
 el("setup-profiles").addEventListener("click", event => {
   const btn = event.target.closest("button[data-profile]");
@@ -1660,6 +1670,7 @@ el("setup-form").addEventListener("submit", async event => {
     el("setup-botname").value = "";
     el("setup-botkey").value = "";
     fillSetup(await r.json());
+    setupLoaded = true;
     status.textContent = "Saved to setup.env. Restart svan to apply.";
   } catch { status.textContent = "Could not reach the server."; }
 });
@@ -1687,6 +1698,7 @@ function openPage() {
   const [name, log, id] = location.hash.slice(1).split("/").map(x => { try { return decodeURIComponent(x); } catch { return ""; } });
   const mapped = name === "settings" ? "setup" : name;
   page = PAGES.includes(mapped) ? mapped : "home";
+  if (page === "setup") setupLoaded = false;
   if (page === "hands" && log && id) { if (state) replay(log, id); else linked = [log, id]; }
   document.title = page === "home" ? "Svan" : page === "setup" ? "Settings | Svan" : `${upper(page)} | Svan`;
   const turn = () => {

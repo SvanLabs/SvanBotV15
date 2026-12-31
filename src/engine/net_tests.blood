@@ -1,7 +1,7 @@
 namespace svan.engine
 
 /// Loss of one made-up decision, for the gradient check.
-fn loss(net: Policy, x: [f32; 64], t: [f32; 12]) -> f32 {
+fn loss(net: Policy, x: [f32; 64], t: [f32; 16]) -> f32 {
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
     let p = choose(net.run(x, mut h1, mut h2), t, true, true)
@@ -16,7 +16,7 @@ test "the policy's gradient matches measured slopes" {
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
     let p = choose(net.run(x, mut h1, mut h2), t, true, true)
-    let d: [f32; 128] = [0.0f32; 128]
+    let d: [f32; 192] = [0.0f32; 192]
     for a in 0..ACTIONS {
         for k in 0..TRAITS { d[cell(a, k)] = (p[a] - (if a == 3 { 1.0 } else { 0.0 })) * t[k] }
     }
@@ -35,8 +35,8 @@ test "the policy's gradient matches measured slopes" {
 }
 
 test "chances add up and respect the rules" {
-    let curve: [f32; 128] = [0.0f32; 128]
-    for i in 0..120u64 { curve[i] = (i * 37 % 11).to_f32() * 0.3 - 1.5 }
+    let curve: [f32; 192] = [0.0f32; 192]
+    for i in 0..160u64 { curve[i] = (i * 37 % 11).to_f32() * 0.3 - 1.5 }
     let t = traits(0, 0.9, 0.9, 51, 50)
     let p = choose(curve, t, false, true)
     assert p[0] == 0.0
@@ -70,7 +70,7 @@ test "reading a net in blocks gives the very same numbers as row by row" {
         for i in 0..P1 { axpy(mut two, 0, one[i], w, PW2 + i * P2, P2) }
         for k in 0..P2 { two[k] = std.f32.max(two[k], 0.0) }
         assert two == h2
-        let three: [f32; 128] = [0.0f32; 128]
+        let three: [f32; 192] = [0.0f32; 192]
         for k in 0..PO { three[k] = w[PB3 + k] }
         for i in 0..P2 { axpy(mut three, 0, two[i], w, PW3 + i * PO, PO) }
         // Only the first 120 lanes (ACTIONS * TRAITS) are live outputs; 120..128 are unused padding left at 0.
@@ -80,7 +80,7 @@ test "reading a net in blocks gives the very same numbers as row by row" {
 }
 
 /// The chances worked out one by one, as a check on `choose`.
-fn slowly(curve: [f32; 128], t: [f32; 12], can_fold: bool, can_raise: bool) -> [f64; 10] {
+fn slowly(curve: [f32; 192], t: [f32; 16], can_fold: bool, can_raise: bool) -> [f64; 10] {
     let p: [f64; 10] = [0.0f64; 10]
     let sum: f64 = 0.0
     for a in 0..ACTIONS {
@@ -97,7 +97,7 @@ fn slowly(curve: [f32; 128], t: [f32; 12], can_fold: bool, can_raise: bool) -> [
 test "all actions at once gives the same chances as one by one" {
     let r = svan.poker.Rng.new(8)
     for n in 0..400u64 {
-        let curve: [f32; 128] = [0.0f32; 128]
+        let curve: [f32; 192] = [0.0f32; 192]
         // The last eight belong to nothing: they must not matter.
         for i in 0..128u64 { curve[i] = if i < 120 { r.unit() * 6.0 - 3.0 } else { 50.0 } }
         let t = traits(r.below(4), r.unit(), r.unit(), r.below(52).to_u8(), r.below(52).to_u8())
@@ -112,4 +112,59 @@ test "a net comes back from its file unchanged" {
     let same = Policy.load(net.save())
     assert same.is_some()
     if same is .Some(s) { for i in 0..POLICY_WEIGHTS { assert net.w[i] == s.w[i] } }
+}
+
+test "current_nets_load_and_run_finite" {
+    provide { std.sys.Host } {
+        for name in ["models/policy.net", "models/policy-2.net", "models/policy-3.net", "models/policy-4.net", "models/policy-5.net", "models/policy-6.net", "models/own.net", "models/rival.net"] {
+            let text = std.sys.Fs.read_text(name) ?? ""
+            assert text.len() > 0
+            let net = Policy.load(text)
+            assert net.is_some()
+            if net is .Some(n) {
+                let x: [f32; 64] = [0.0f32; 64]
+                for i in 0..IN { x[i] = if i % 3 == 0 { 0.25 } else { 0.0 } }
+                let h1: [f32; 64] = [0.0f32; 64]
+                let h2: [f32; 48] = [0.0f32; 48]
+                let out = n.run(x, mut h1, mut h2)
+                for k in 0..(ACTIONS * TRAITS) { assert std.f32.is_finite(out[k]) }
+            }
+        }
+    }
+}
+
+test "Policy_run_matches_run_on_core" {
+    let net = Policy.new(7)
+    let x: [f32; 64] = [0.0f32; 64]
+    for i in 0..IN { x[i] = if i % 3 == 0 { 0.25 } else { 0.0 } }
+    let on: [u8; 64] = [0u8; 64]
+    let count = 0u64
+    for i in 0..IN {
+        on[count & 63] = i.to_u8()
+        count += if x[i] != 0.0 { 1u64 } else { 0u64 }
+    }
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let a = net.run(x, mut h1, mut h2)
+    let h1b: [f32; 64] = [0.0f32; 64]
+    let h2b: [f32; 48] = [0.0f32; 48]
+    let b = net.run_on(x, on, count, mut h1b, mut h2b)
+    for k in 0..(ACTIONS * TRAITS) { assert a[k] == b[k] }
+}
+
+test "old12_net_load_and_run_finite" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("src/engine/testdata/old12.net") ?? ""
+        assert text.len() > 0
+        let net = Policy.load(text)
+        assert net.is_some()
+        if net is .Some(n) {
+            let x: [f32; 64] = [0.0f32; 64]
+            for i in 0..IN { x[i] = if i % 3 == 0 { 0.25 } else { 0.0 } }
+            let h1: [f32; 64] = [0.0f32; 64]
+            let h2: [f32; 48] = [0.0f32; 48]
+            let out = n.run(x, mut h1, mut h2)
+            for k in 0..(ACTIONS * TRAITS) { assert std.f32.is_finite(out[k]) }
+        }
+    }
 }

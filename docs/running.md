@@ -47,7 +47,7 @@ with its own seed, is in [nets.md](nets.md).
 
 `tools/rebuild.sh` builds the commit you are on twice, in different folders and without a cache, and compares the
 programs; `tools/rebuild.sh FOLDER` also holds them against the version in that folder. You need the same version of Blood
-and of clang. What we depend on in Blood, and how it is watched, is in [blood-risks.md](blood-risks.md).
+and of clang.
 
 ## How many bots play
 

@@ -418,6 +418,23 @@ pub fn Table.hole_cards(mut t: Table, m: std.json.Value) {
     t.hand = .Some(h)
 }
 
+/// Seeds the table roster from the `seats` array of a table state or resync snapshot.
+pub fn Table.seed_roster(mut t: Table, m: std.json.Value) {
+    let seats = list_of(m, "seats")
+    if seats.is_empty() { return }
+    t.roster = []
+    for s in seats {
+        let name = t.who(s)
+        if str_of(s, "status") == "empty" || name.is_empty() { continue }
+        // Between hands the chips in front are still the player's.
+        if seat_of(s, "seat") is .Some(seat) {
+            let status = str_of(s, "status")
+            let idle = status == "sitting_out" || status == "away"
+            t.put(seat, name, (chips_of(s, "stack") ?? 0) + (chips_of(s, "bet") ?? 0), idle)
+        }
+    }
+}
+
 /// A table state, or the table part of a resync.
 pub fn Table.state(mut t: Table, m: std.json.Value, hand_id: str) {
     let seats = list_of(m, "seats")
@@ -431,17 +448,7 @@ pub fn Table.state(mut t: Table, m: std.json.Value, hand_id: str) {
     }
     let street = str_of(m, "street")
     let between = street == "idle" || street.is_empty()
-    t.roster = []
-    for s in seats {
-        let name = t.who(s)
-        if str_of(s, "status") == "empty" || name.is_empty() { continue }
-        // Between hands the chips in front are still the player's.
-        if seat_of(s, "seat") is .Some(seat) {
-            let status = str_of(s, "status")
-            let idle = status == "sitting_out" || status == "away"
-            t.put(seat, name, (chips_of(s, "stack") ?? 0) + (chips_of(s, "bet") ?? 0), idle)
-        }
-    }
+    t.seed_roster(m)
     if between || hand_id.is_empty() || hand_id == t.done { return }
     let same = if t.hand is .Some(h) { h.id == hand_id } else { false }
     if !same { t.adopt(hand_id) }

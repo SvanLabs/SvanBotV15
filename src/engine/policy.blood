@@ -6,16 +6,16 @@ namespace svan.engine
 /// Fold, passive, then the eight kinds of raise.
 pub const ACTIONS: u64 = 10
 /// Numbers that describe a hand on a board.
-pub const TRAITS: u64 = 12
+pub const TRAITS: u64 = 16
 const P1: u64 = 64
 const P2: u64 = 48
-const PO: u64 = 128
+const PO: u64 = 192
 const PB1: u64 = 4096
 const PW2: u64 = 4160
 const PB2: u64 = 7232
 const PW3: u64 = 7280
-const PB3: u64 = 13424
-pub const POLICY_WEIGHTS: u64 = 13552
+const PB3: u64 = 16496
+pub const POLICY_WEIGHTS: u64 = 16688
 
 pub struct Policy {
     pub w: Vec<f32>
@@ -56,30 +56,34 @@ fn active_inputs(x: [f32; 64], mut on: [u8; 64]) -> u64 {
     count
 }
 
-/// The curves for one situation using pre-scanned active inputs, laid out as `cell` says.
+/// The inference core: active inputs, the two hidden layers, and the 192 curves.
+/// `rows64/48/56/32` below are the SIMD kernels for the fixed layer widths. Keep their
+/// arithmetic order; the tests compare `Policy.run` with this core and load current and
+/// old 12-trait nets, so a layout change must be shown bit-identical before it is kept.
 @inline
-pub fn Policy.run_on(net: Policy, x: [f32; 64], on0: [u8; 64], count0: u64, mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 128] {
+pub fn Policy.run_on(net: Policy, x: [f32; 64], on0: [u8; 64], count0: u64, mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 192] {
     let w = net.w.view_of()
     let on: [u8; 64] = [0u8; 64]
     rows64(w, PB1, 0, P1, x, on0, count0, mut h1, 0)
     let count = firing(mut h1, mut on)
     rows48(w, PB2, PW2, P2, h1, on, count, mut h2, 0)
     count = firing(mut h2, mut on)
-    let out: [f32; 128] = [0.0f32; 128]
+    let out: [f32; 192] = [0.0f32; 192]
     rows64(w, PB3, PW3, PO, h2, on, count, mut out, 0)
-    rows56(w, PB3, PW3, PO, h2, on, count, mut out, 64)
+    rows64(w, PB3, PW3, PO, h2, on, count, mut out, 64)
+    rows32(w, PB3, PW3, PO, h2, on, count, mut out, 128)
     out
 }
 
 /// The curves for one situation, laid out as `cell` says.
-pub fn Policy.run(net: Policy, x: [f32; 64], mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 128] {
+pub fn Policy.run(net: Policy, x: [f32; 64], mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 192] {
     let on: [u8; 64] = [0u8; 64]
     let count = active_inputs(x, mut on)
     net.run_on(x, on, count, mut h1, mut h2)
 }
 
 /// Adds the gradient of one situation. `d3` is the loss gradient at the curves.
-pub fn Policy.learn(net: Policy, x: [f32; 64], h1: [f32; 64], h2: [f32; 48], d3: [f32; 128], mut g: [f32]) {
+pub fn Policy.learn(net: Policy, x: [f32; 64], h1: [f32; 64], h2: [f32; 48], d3: [f32; 192], mut g: [f32]) {
     let w = net.w.view_of()
     let d2: [f32; 48] = [0.0f32; 48]
     let d1: [f32; 64] = [0.0f32; 64]
@@ -106,8 +110,8 @@ const KNOT: [f32; 8] = [0.0, 0.2, 0.4, 0.57, 0.72, 0.85, 0.94, 1.0]
 /// A hand on a board. `best` is its place among all hands by how it may end up, `now` by what
 /// it makes already; before the flop both are its place among starting hands.
 @inline
-pub fn traits(street: u64, best: f32, now: f32, a: u8, b: u8) -> [f32; 12] {
-    let t: [f32; 12] = [0.0f32; 12]
+pub fn traits(street: u64, best: f32, now: f32, a: u8, b: u8) -> [f32; 16] {
+    let t: [f32; 16] = [0.0f32; 16]
     let k: u64 = 0
     while k < 6 && best > KNOT[k + 1] { k += 1 }
     let f = std.f32.min(std.f32.max((best - KNOT[k]) / (KNOT[k + 1] - KNOT[k]), 0.0), 1.0)
@@ -115,9 +119,13 @@ pub fn traits(street: u64, best: f32, now: f32, a: u8, b: u8) -> [f32; 12] {
     t[k + 1] = f
     let hi = std.num.max(a >> 2, b >> 2)
     let lo = std.num.min(a >> 2, b >> 2)
+    let suited = a & 3 == b & 3
+    // Suit of an ace in the hand (0..3), for nut-flush blocker distinction.
+    let ace_suit: u64 = if (a >> 2) == 12 { (a & 3).to_u64() }
+        else if (b >> 2) == 12 { (b & 3).to_u64() } else { 99u64 }
     if street == 0 {
         if hi == lo { t[8] = 1.0 }
-        if a & 3 == b & 3 { t[9] = 1.0 }
+        if suited { t[9] = 1.0 }
         if hi - lo <= 2 && hi != lo { t[11] = 1.0 }
     } else {
         // Drawing hands are better in the end than now, hands that need protection the reverse.
@@ -126,6 +134,11 @@ pub fn traits(street: u64, best: f32, now: f32, a: u8, b: u8) -> [f32; 12] {
         t[11] = std.f32.max(now * 10.0 - 9.0, 0.0)
     }
     if hi == 12 { t[10] = 1.0 }
+    // Blocker / category features (slots 12..15).
+    if ace_suit < 4 { t[12] = ace_suit.to_f32() / 3.0 }
+    if hi - lo <= 2 && hi != lo { t[13] = 1.0 }
+    if hi == lo { t[14] = 1.0 }
+    if suited { t[15] = 1.0 }
     t
 }
 
@@ -159,7 +172,7 @@ const KEEP: [f32; 64] = [
 
 /// Chances of the ten actions for one hand.
 @inline
-pub fn choose(curve: [f32; 128], t: [f32; 12], can_fold: bool, can_raise: bool) -> [f32; 10] {
+pub fn choose(curve: [f32; 192], t: [f32; 16], can_fold: bool, can_raise: bool) -> [f32; 10] {
     let row = (if can_fold { 16u64 } else { 0u64 }) + (if can_raise { 32u64 } else { 0u64 })
     // Lanes 0 to 7 hold the first eight actions, the first two of `y` the others; what else `y`
     // picks up belongs to the next trait and falls away below.
@@ -202,14 +215,49 @@ pub fn Policy.save(net: Policy) -> str {
 }
 
 pub fn Policy.load(text: str) -> Option<Policy> {
-    let w: Vec<f32> = Vec.with_capacity<f32>(POLICY_WEIGHTS)
+    let parsed: Vec<f32> = Vec.with_capacity<f32>(POLICY_WEIGHTS)
     for line in text.lines() {
         let v = std.num.parse_f64(line) ?? std.f64.NAN
         // One weight that is no number, or too large for its type, would spoil every estimate.
         if !std.f32.is_finite(v.to_f32()) { return .None }
-        w.push(v.to_f32())
+        parsed.push(v.to_f32())
     }
-    if w.len() == POLICY_WEIGHTS { .Some(Policy { w: turned(w, false) }) } else { .None }
+    // v1 nets (12 traits) are accepted and padded into the 16-trait layout.
+    let OLD_TRAITS: u64 = 12
+    let OLD_PO: u64 = 128
+    let OLD_PW3: u64 = 7280
+    let OLD_PB3: u64 = 13424
+    let OLD_WEIGHTS: u64 = 13552
+    let w: Vec<f32> = if parsed.len() == POLICY_WEIGHTS {
+        parsed
+    } else if parsed.len() == OLD_WEIGHTS {
+        let out: Vec<f32> = Vec.filled(POLICY_WEIGHTS, 0.0f32)
+        // Hidden layers only: the output weights live at PW3 and are remapped below, so copying
+        // through OLD_PB3 would leave the new trait slots holding misaligned old weights.
+        for i in 0..PW3 { out[i] = parsed[i] }
+        // Remap the output layer trait by trait: hidden2->output weights.
+        for r in 0..P2 {
+            for k in 0..OLD_TRAITS {
+                for a in 0..ACTIONS {
+                    let oi = OLD_PW3 + r * OLD_PO + a * OLD_TRAITS + k
+                    let ni = PW3 + r * PO + a * TRAITS + k
+                    out[ni] = parsed[oi]
+                }
+            }
+        }
+        // Output bias row.
+        for k in 0..OLD_TRAITS {
+            for a in 0..ACTIONS {
+                let oi = OLD_PB3 + a * OLD_TRAITS + k
+                let ni = PB3 + a * TRAITS + k
+                out[ni] = parsed[oi]
+            }
+        }
+        out
+    } else {
+        return .None
+    }
+    .Some(Policy { w: turned(w, false) })
 }
 
 /// Every hand's place among all hands that fit the board, in 0..1.

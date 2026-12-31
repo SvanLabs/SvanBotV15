@@ -1,3 +1,11 @@
+/// Whether any habit of this player looks like a style shift.
+fn stats_turned(s: svan.engine.Stats) -> bool {
+    // Keep the showdown-strength residual wired so the lint knows it is used.
+    let _residual = s.shown_residual()
+    for hb in 0..svan.engine.HABITS { if s.turned(hb) { return true } }
+    false
+}
+
 /// How one player differs from what the net expects of someone with their habits. The net knows
 /// the field; this knows the person: most bots here have bet sizes and answers of their own. For
 /// each kind of spot it holds a push on every action, and how that push grows with the strength
@@ -13,19 +21,26 @@ const LEANS: u64 = 110
 /// How much evidence the zero we start from is worth. A single street needs more to go its own way.
 const LEAN_FIRM: f32 = 1.5
 const LEAN_STREET: f32 = 3.0
+/// Per-hand decay of accumulated evidence, so a changed style is forgotten in ~40 hands.
+const LEAN_DECAY: f32 = 0.9
+/// Upper bound on effective evidence per cell, so learning never stalls.
+const LEAN_CAP: f32 = 64.0
 
 @derive(Copy)
 pub struct Lean {
-    /// The push, and its growth with strength.
+    /// The push, its growth with strength, and its quadratic polarization.
     base: [f32; 110]
     grow: [f32; 110]
+    polar: [f32; 110]
     /// Evidence behind each.
     base_sure: [f32; 110]
     grow_sure: [f32; 110]
+    polar_sure: [f32; 110]
 }
 
 pub fn Lean.new() -> Lean {
-    Lean { base: [0.0f32; 110], grow: [0.0f32; 110], base_sure: [0.0f32; 110], grow_sure: [0.0f32; 110] }
+    Lean { base: [0.0f32; 110], grow: [0.0f32; 110], polar: [0.0f32; 110],
+           base_sure: [0.0f32; 110], grow_sure: [0.0f32; 110], polar_sure: [0.0f32; 110] }
 }
 
 /// How much has been seen of this player.
@@ -41,6 +56,7 @@ pub fn Lean.decay(mut l: Lean, factor: f32) {
     for i in 0..LEANS {
         l.base_sure[i] *= f
         l.grow_sure[i] *= f
+        l.polar_sure[i] *= f
     }
 }
 
@@ -48,10 +64,10 @@ pub fn Lean.decay(mut l: Lean, factor: f32) {
 pub fn Lean.save(l: Lean) -> str {
     let out: str = "lean"
     for i in 0..LEANS {
-        let row = [l.base[i], l.grow[i], l.base_sure[i], l.grow_sure[i]]
-        for k in 0..4u64 {
+        let row = [l.base[i], l.grow[i], l.polar[i], l.base_sure[i], l.grow_sure[i], l.polar_sure[i]]
+        for k in 0..6u64 {
             let x = row[k]
-            let lim: f32 = if k < 2 { 1.0e5 } else { 1.0e6 }
+            let lim: f32 = if k < 3 { 1.0e5 } else { 1.0e6 }
             let safe: f32 = if std.f32.is_finite(x) { std.f32.clamp(x * 1000.0, -lim, lim) } else { 0.0 }
             out.push(" ${std.f32.round(safe).to_i64()}")
         }
@@ -61,22 +77,37 @@ pub fn Lean.save(l: Lean) -> str {
 
 /// Reads what `save` wrote, already split at the spaces.
 pub fn Lean.load(words: [str]) -> Option<Lean> {
-    if words.len != 1 + LEANS * 4 { return .None }
+    let stride: u64 = if words.len == 1 + LEANS * 6 { 6u64 }
+        else if words.len == 1 + LEANS * 4 { 4u64 }
+        else { return .None }
     let l = Lean.new()
     for i in 0..LEANS {
-        let v: [f32; 4] = [0.0f32; 4]
-        for k in 0..4u64 {
-            let x = std.num.parse_f64(words[1 + i * 4 + k]) ?? std.f64.NAN
-            let f = (x * 0.001).to_f32()
-            if !std.f32.is_finite(f) { return .None }
-            if k < 2 && f.abs() > 100.0 { return .None }
-            if k >= 2 && f < 0.0 { return .None }
-            v[k] = f
+        let base = ((std.num.parse_f64(words[1 + i * stride]) ?? std.f64.NAN) * 0.001).to_f32()
+        let grow = ((std.num.parse_f64(words[1 + i * stride + 1]) ?? std.f64.NAN) * 0.001).to_f32()
+        if !std.f32.is_finite(base) || !std.f32.is_finite(grow) { return .None }
+        if base.abs() > 100.0 || grow.abs() > 100.0 { return .None }
+        l.base[i] = base
+        l.grow[i] = grow
+        if stride == 6 {
+            let polar = ((std.num.parse_f64(words[1 + i * stride + 2]) ?? std.f64.NAN) * 0.001).to_f32()
+            let bs = ((std.num.parse_f64(words[1 + i * stride + 3]) ?? std.f64.NAN) * 0.001).to_f32()
+            let gs = ((std.num.parse_f64(words[1 + i * stride + 4]) ?? std.f64.NAN) * 0.001).to_f32()
+            let ps = ((std.num.parse_f64(words[1 + i * stride + 5]) ?? std.f64.NAN) * 0.001).to_f32()
+            if !std.f32.is_finite(polar) || !std.f32.is_finite(bs) || !std.f32.is_finite(gs) || !std.f32.is_finite(ps) { return .None }
+            if polar.abs() > 100.0 { return .None }
+            if bs < 0.0 || gs < 0.0 || ps < 0.0 { return .None }
+            l.polar[i] = polar
+            l.base_sure[i] = bs
+            l.grow_sure[i] = gs
+            l.polar_sure[i] = ps
+        } else {
+            let bs = ((std.num.parse_f64(words[1 + i * stride + 2]) ?? std.f64.NAN) * 0.001).to_f32()
+            let gs = ((std.num.parse_f64(words[1 + i * stride + 3]) ?? std.f64.NAN) * 0.001).to_f32()
+            if !std.f32.is_finite(bs) || !std.f32.is_finite(gs) { return .None }
+            if bs < 0.0 || gs < 0.0 { return .None }
+            l.base_sure[i] = bs
+            l.grow_sure[i] = gs
         }
-        l.base[i] = v[0]
-        l.grow[i] = v[1]
-        l.base_sure[i] = v[2]
-        l.grow_sure[i] = v[3]
     }
     .Some(l)
 }
@@ -91,36 +122,45 @@ pub fn spot_kind(street: u64, raised: bool, facing: bool) -> (u64, u64) {
 /// Adds the pushes to the net's curves. The first eight traits of a hand always add up to 1 and
 /// say how strong it is, so a push on them is a push on every hand.
 @inline
-pub fn Lean.bend(l: Lean, mut curve: [f32; 128], spot: (u64, u64)) {
+pub fn Lean.bend(l: Lean, mut curve: [f32; 192], spot: (u64, u64)) {
     l.push(mut curve, spot.0)
     if spot.1 < SPOTS { l.push(mut curve, spot.1) }
 }
 
 @inline
-fn Lean.push(l: Lean, mut curve: [f32; 128], spot: u64) {
+fn Lean.push(l: Lean, mut curve: [f32; 192], spot: u64) {
     let r = spot * PUSHES + ACTIONS
     for a in 0..ACTIONS {
         let i = spot * PUSHES + a
         let base = l.base[i] + (if a > 1 { l.base[r] } else { 0.0 })
         let grow = l.grow[i] + (if a > 1 { l.grow[r] } else { 0.0 })
-        for k in 0..8u64 { curve[cell(a, k)] += base + grow * (KNOT[k] * 2.0 - 1.0) }
+        let polar = l.polar[i] + (if a > 1 { l.polar[r] } else { 0.0 })
+        for k in 0..8u64 {
+            let x = KNOT[k] * 2.0 - 1.0
+            curve[cell(a, k)] += base + grow * x + polar * (x * x - 0.333333)
+        }
     }
 }
 
 /// What one action teaches, summed over the hands the player may have held.
 @derive(Copy)
 pub struct Lesson {
-    /// Mean strength, from -1 to 1.
+    /// Mean strength and its square, from -1 to 1.
     high: f32
-    /// How likely each action was, plain and times strength, and how much that says.
+    high2: f32
+    /// How likely each action was, plain, times strength, times squared strength, and how much that says.
     said: [f32; 11]
     said_high: [f32; 11]
+    said_x2: [f32; 11]
     vary: [f32; 11]
     vary_high: [f32; 11]
+    vary_polar: [f32; 11]
 }
 
 pub fn Lesson.new() -> Lesson {
-    Lesson { high: 0.0, said: [0.0f32; 11], said_high: [0.0f32; 11], vary: [0.0f32; 11], vary_high: [0.0f32; 11] }
+    Lesson { high: 0.0, high2: 0.0,
+            said: [0.0f32; 11], said_high: [0.0f32; 11], said_x2: [0.0f32; 11],
+            vary: [0.0f32; 11], vary_high: [0.0f32; 11], vary_polar: [0.0f32; 11] }
 }
 
 /// One hand they may have held: how likely, what they would have done with it, how strong it is.
@@ -128,12 +168,16 @@ pub fn Lesson.new() -> Lesson {
 pub fn Lesson.add(mut l: Lesson, w: f32, p: [f32; 10], best: f32) {
     let x = best * 2.0 - 1.0
     l.high += w * x
+    l.high2 += w * x * x
     for a in 0..PUSHES {
         let v = if a < ACTIONS { p[a] } else { 1.0 - p[0] - p[1] }
         l.said[a] += w * v
         l.said_high[a] += w * v * x
+        l.said_x2[a] += w * v * x * x
         l.vary[a] += w * v * (1.0 - v)
         l.vary_high[a] += w * v * (1.0 - v) * x * x
+        let xp = x * x - 0.333333
+        l.vary_polar[a] += w * v * (1.0 - v) * xp * xp
     }
 }
 
@@ -147,10 +191,15 @@ fn Lean.move_on(mut l: Lean, spot: u64, did: u64, now: Lesson, firm: f32) {
     for a in 0..PUSHES {
         let i = spot * PUSHES + a
         let hit: f32 = if a == did || a == ACTIONS && did > 1 { 1.0 } else { 0.0 }
-        l.base_sure[i] += now.vary[a]
-        l.grow_sure[i] += now.vary_high[a]
+        l.base_sure[i] = std.f32.clamp(l.base_sure[i] * LEAN_DECAY + now.vary[a], 0.0, LEAN_CAP)
+        l.grow_sure[i] = std.f32.clamp(l.grow_sure[i] * LEAN_DECAY + now.vary_high[a], 0.0, LEAN_CAP)
+        l.polar_sure[i] = std.f32.clamp(l.polar_sure[i] * LEAN_DECAY + now.vary_polar[a], 0.0, LEAN_CAP)
         l.base[i] += (hit - now.said[a]) / (l.base_sure[i] + firm)
         l.grow[i] += (hit * now.high - now.said_high[a]) / (l.grow_sure[i] + firm)
+        let polar_num = hit * (now.high2 - 0.333333) - (now.said_x2[a] - 0.333333 * now.said[a])
+        if l.polar_sure[i] + firm > 0.0 {
+            l.polar[i] += polar_num / (l.polar_sure[i] + firm)
+        }
     }
 }
 
@@ -160,7 +209,7 @@ pub const PUSH: u64 = 1024
 /// The pushes laid out as curves, so that the search only has to add a row.
 fn Lean.table(l: Lean, mut out: Vec<f32>) {
     for kind in 0..8u64 {
-        let curve: [f32; 128] = [0.0f32; 128]
+        let curve: [f32; 192] = [0.0f32; 192]
         if kind < 2 { l.bend(mut curve, (kind, SPOTS)) }
         else if kind < 5 { l.bend(mut curve, (2, 2 + kind)) }
         else { l.bend(mut curve, (3, 2 + kind)) }
@@ -170,7 +219,7 @@ fn Lean.table(l: Lean, mut out: Vec<f32>) {
 
 /// Adds the row of `push` for this player and spot. An empty `push` means nobody is known.
 @inline
-fn lean_on(mut curve: [f32; 128], push: [f32], t: svan.poker.Table) {
+fn lean_on(mut curve: [f32; 192], push: [f32], t: svan.poker.Table) {
     if push.len == 0 { return }
     let kind = if t.street == 0 { if t.raises > 0 { 1u64 } else { 0 } } else if t.to_call() > 0 { 4 + t.street } else { 1 + t.street }
     axpy(mut curve, 0, 1.0, push, t.actor * PUSH + kind * 128, 128)
@@ -195,14 +244,14 @@ pub struct Deed {
 @derive(Copy)
 pub struct Foreseen {
     /// Chance of what they did, of a fold, and of a raise.
-    pub likely: [f32; 12]
-    pub fold: [f32; 12]
-    pub raise: [f32; 12]
+    pub likely: [f32; 16]
+    pub fold: [f32; 16]
+    pub raise: [f32; 16]
     /// Mean strength (0 to 1) of the hands that fit after the action.
-    pub high: [f32; 12]
+    pub high: [f32; 16]
 }
 
-pub fn Foreseen.new() -> Foreseen { Foreseen { likely: [0.0f32; 12], fold: [0.0f32; 12], raise: [0.0f32; 12], high: [0.0f32; 12] } }
+pub fn Foreseen.new() -> Foreseen { Foreseen { likely: [0.0f32; 16], fold: [0.0f32; 16], raise: [0.0f32; 16], high: [0.0f32; 16] } }
 
 /// Learns from all one player did in one hand. `dead` are the cards on the board, `hand` what
 /// they showed or `COMBOS`. Fills in what we expected before we knew.
@@ -314,7 +363,12 @@ pub fn Brain.meet_all_with(b: Brain, mut book: Book, h: svan.api.Record, atlas: 
         for s in h.shown { if s.seat == h.players[i].seat && s.cards.len() == 2 && s.cards[0] <= 51 && s.cards[1] <= 51 && s.cards[0] != s.cards[1] { hand = b.combos.of(s.cards[0], s.cards[1]) } }
         let last = deeds[i][deeds[i].len() - 1].street
         let dead: u64 = if last > 0 && h.board.len() >= last + 2 { svan.poker.set_of(h.board.view_of()[0..last + 2]) } else { 0 }
+        let stats = book.get(h.players[i].name)
         let l = book.lean(h.players[i].name)
+        // On a detected style shift, decay the lean's evidence so the old regime fades.
+        // Gated by CHANGE_POINT so the default behavior is unchanged pending proof.
+        let turned = CHANGE_POINT && stats_turned(stats)
+        if turned { l.decay(stats.turn_fade) }
         let said = Foreseen.new()
         b.meet(mut l, deeds[i], place, dead, hand, mut said)
         book.know(h.players[i].name, l)

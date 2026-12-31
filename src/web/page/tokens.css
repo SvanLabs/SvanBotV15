@@ -33,10 +33,11 @@
   /* type */
   --display: Saira, "Segoe UI", sans-serif; --body: Plain, "Segoe UI", sans-serif; --data: Data, ui-monospace, monospace;
   /* movement: quick for an answer, calm for a change of place, slow for arriving */
-  --quick: .12s; --calm: .28s; --slow: .7s; --ease: cubic-bezier(.22, .8, .25, 1);
+  --quick: .12s; --calm: .28s; --slow: .7s; --pulse: 2s; --ease: cubic-bezier(.22, .8, .25, 1);
   --spring: linear(0, .33 8%, .72 17%, .98 27%, 1.06 36%, 1.045 48%, 1.005 63%, .995 76%, 1);
   --tiny: 4px; --breath: 2s;
   /* the scene on Home and the poker table: night in every theme */
+  --glow-night: oklch(.22 .025 245 / .55);
   --scene-night: oklch(.125 .017 255); --scene-ink: oklch(.17 .03 250); --scene-plate: oklch(.16 .022 256); --scene-raised: oklch(.26 .03 253); --scene-rail: oklch(.33 .035 250); --scene-shadow: oklch(.2 .027 255); --scene-cloth: oklch(.21 .035 248); --scene-pool: oklch(.36 .07 230); --scene-line: oklch(.6 .065 230); --scene-bright: oklch(.8 .055 226); --scene-moon: oklch(.965 .008 230); --scene-soft: oklch(.87 .025 234); --scene-neon: oklch(.84 .125 212); --scene-win: oklch(.82 .15 163); --scene-winlow: oklch(.42 .085 164); --scene-loss: oklch(.76 .13 14); --scene-mind: oklch(.72 .145 295); --scene-black: oklch(0 0 0); --scene-white: oklch(1 0 0);
   /* playing cards, chips, our bots, the svan */
   --face: oklch(.985 .004 230); --face-low: oklch(.915 .012 235); --spades: oklch(.24 .02 255); --hearts: oklch(.53 .2 22); --diamonds: oklch(.5 .15 255); --clubs: oklch(.47 .11 160);
@@ -58,10 +59,11 @@
   --up: #86c99e; --down: #e4978f; --alarm: #b33e47; --alarm-back: #2b1817;
   --s1: #c98500; --s2: #3987e5; --s3: #d55181;
   --well: #0d100a; --veil: #0d100ac8;
-  --low: 0 1px 2px #00000042, 0 4px 12px #00000024;
+  --low: 0 1px 0 var(--glint) inset, 0 4px 12px #00000024;
   --glow: 0 0 0 1px var(--beam);
   --scene-night: #10130c; --scene-ink: #1b2015; --scene-plate: #161b11; --scene-raised: #242b1c; --scene-rail: #313826;
   --scene-shadow: #14170f; --scene-cloth: #1c2416; --scene-pool: #364428; --scene-line: #7b8561; --scene-bright: #ddb65f; --scene-neon: #ddb65f;
+  --glow-olive: #242b1c88;
 }
 :root[data-theme="day"] {
   color-scheme: light;
@@ -74,9 +76,10 @@
   --violet: oklch(.5 .18 295); --violet-soft: oklch(.5 .18 295 / .1); --amber: oklch(.55 .115 70);
   --up: oklch(.47 .11 160); --down: oklch(.51 .17 18); --alarm: oklch(.53 .19 20); --alarm-back: oklch(.95 .025 18);
   --s1: oklch(.52 .11 232); --s2: oklch(.52 .18 295); --s3: oklch(.6 .125 70);
-  --low: 0 1px 2px oklch(.35 .04 250 / .08), 0 4px 16px -8px oklch(.35 .04 250 / .14);
+  --low: 0 1px 0 var(--glint) inset, 0 2px 6px oklch(.35 .04 250 / .06), 0 8px 20px -10px oklch(.35 .04 250 / .14);
   --shade: oklch(.35 .04 250 / .14); --shade-deep: oklch(.35 .04 250 / .3); --well: oklch(.905 .014 236); --veil: oklch(.35 .04 250 / .45);
   --glow: 0 0 0 1px var(--beam), 0 6px 20px -8px oklch(.49 .108 232 / .5);
+  --glow-day: oklch(.98 .01 232 / .9);
 }
 :root[data-theme="contrast"] {
   --night: oklch(0 0 0); --bar: oklch(0 0 0); --box: oklch(.08 0 0); --lift: oklch(.16 0 0); --high: oklch(.24 0 0);

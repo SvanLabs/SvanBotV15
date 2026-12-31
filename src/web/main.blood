@@ -7,7 +7,7 @@
 namespace svan.web
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let text = "svan-web 15.0.0 - SvanBot V15 dashboard website\n\nUsage: svan-web [--check | --version | --help]\n\nFlags:\n  --check     Verify page assets load without opening a port\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_DATA      Personal data folder (default: data)\n  SVAN_PAGE      Page asset folder (default: src/web/page)\n  SVAN_KEYS      Keys file for setup bot-name listing (default: secrets/keys)\n  SVAN_WEB_PORT  Listen port (default: 8015)\n  SVAN_WEB_OPEN  Set to listen on all interfaces instead of loopback\n  SVAN_WEB_SECURE_COOKIE  Set to 1 to mark the owner session cookie Secure (HTTPS reverse proxy)\n  SVAN_NEXT      Folder with offered updates\n  SVAN_DESK      Updater state folder\n  SVAN_API       Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_SAVED     Nightly backup note path\n  SVAN_FIT       Daily forecast note path\n  SVAN_LAB       Lab report JSON path\n"
+    let text = "svan-web 15.0.1 - SvanBot V15 dashboard website\n\nUsage: svan-web [--check | --version | --help]\n\nFlags:\n  --check     Verify page assets load without opening a port\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_DATA      Personal data folder (default: data)\n  SVAN_PAGE      Page asset folder (default: src/web/page)\n  SVAN_KEYS      Keys file for setup bot-name listing (default: secrets/keys)\n  SVAN_WEB_PORT  Listen port (default: 8015)\n  SVAN_WEB_OPEN  Set to listen on all interfaces instead of loopback\n  SVAN_WEB_SECURE_COOKIE  Set to 1 to mark the owner session cookie Secure (HTTPS reverse proxy)\n  SVAN_NEXT      Folder with offered updates\n  SVAN_DESK      Updater state folder\n  SVAN_API       Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_SAVED     Nightly backup note path\n  SVAN_FIT       Daily forecast note path\n  SVAN_LAB       Lab report JSON path\n"
     std.sys.Stdio.write_out(text) ?? ()
 }
 
@@ -18,7 +18,7 @@ pub fn main() -> u8 {
         if args.contains("--version") {
             let id = svan.update.id_of(svan.update.first_line("version")) ?? ""
             let suffix = if id.is_empty() { "" } else { " ($id)" }
-            std.sys.Stdio.write_out("svan-web 15.0.0$suffix\n") ?? ()
+            std.sys.Stdio.write_out("svan-web 15.0.1$suffix\n") ?? ()
             return 0
         }
         // For the updater: the page is whole. Reads its files, opens no port.
