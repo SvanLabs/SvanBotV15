@@ -7,17 +7,21 @@
 /// hand against one of them in turn (see `Brain.apart`), so ours can't lean on one net's mistakes.
 /// After the passes: `mix=0.25` fills that share of the tables with rule players instead, mostly
 /// maniacs. The search still takes them for the field, as it does live. `keep` builds the net in.
+/// `large=<weight>` (default 1) and `x8=<threshold>` (default 1, >=3x pot) add extra weight to
+/// lessons where our turn is a shove or a raise of at least that multiple of the pot; default 1 is unchanged.
 namespace svan.sim.improve
 
 /// One of our turns: what the net sees, and what each action was worth.
 @derive(Copy)
 struct Lesson {
     x: [f32; 64]
-    t: [f32; 12]
+    t: [f32; 16]
     /// Worth of each action against the best one, as a share of the pot. At most 0.
     worth: [f32; 10]
     can_fold: bool
     can_raise: bool
+    /// 1.0 for the default loss; >1.0 oversamples a large-raise line when configured.
+    weight: f32
 }
 
 /// The rule players' kinds (see `svan.sim.arena.by_rule`), as often as they are drawn.
@@ -38,7 +42,7 @@ pub fn share(word: str) -> Option<f32> {
 }
 
 /// Plays one table and writes down every turn of ours.
-fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effort, mix: f32, seed: u64) -> Vec<Lesson> {
+fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effort, mix: f32, large_weight: f32, large_x8: f32, seed: u64) -> Vec<Lesson> {
     let out: Vec<Lesson> = []
     let rng = svan.poker.Rng.new(seed)
     let deck: [u8; 52] = [0u8; 52]
@@ -78,10 +82,12 @@ fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effo
         }
         let t = b.think(k, hands[i], effort, rng.next())
         if t.samples == 0 { break }
+        let x = svan.engine.inputs(k.g, k.view, svan.engine.company(k.g.t, k.looks, i))
         let l = Lesson {
-            x: svan.engine.inputs(k.g, k.view, svan.engine.company(k.g.t, k.looks, i)),
+            x,
             t: svan.engine.traits(k.g.t.street, k.best[hands[i]], k.now[hands[i]], b.combos.a[hands[i]], b.combos.b[hands[i]]),
             worth: [0.0f32; 10], can_fold: t.facing, can_raise: t.count > 2,
+            weight: if svan.sim.train.large_raise_x(x, large_x8) { large_weight } else { 1.0 },
         }
         let pot = std.f32.max(k.g.t.pot.to_f32(), 1.0)
         l.worth[1] = t.chips[1]
@@ -112,14 +118,18 @@ fn study(net: svan.engine.Policy, l: Lesson, mut g: Vec<f32>) -> f32 {
         mean += p[a] * l.worth[a]
         calm += p[a] * std.f32.ln(p[a] + 1.0e-6)
     }
-    let d: [f32; 128] = [0.0f32; 128]
+    let d: [f32; 192] = [0.0f32; 192]
+    let w = l.weight
     for a in 0..svan.engine.ACTIONS {
         // Down the loss: chips given up, and a little for being too sure too early.
         let e = p[a] * (CALM * (std.f32.ln(p[a] + 1.0e-6) - calm) - (l.worth[a] - mean))
-        for k in 0..svan.engine.TRAITS { d[svan.engine.cell(a, k)] = e * l.t[k] }
+        for k in 0..svan.engine.TRAITS {
+            let base = e * l.t[k]
+            d[svan.engine.cell(a, k)] = if w == 1.0 { base } else { base * w }
+        }
     }
     net.learn(l.x, h1, h2, d, mut g)
-    -mean
+    if w == 1.0 { -mean } else { -mean * w }
 }
 
 const CALM: f32 = 0.004
@@ -139,9 +149,13 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let passes = std.num.parse_u64(args[4]) ?? 8
     let mix: f32 = 0.0
     let keep_it = false
+    let large_weight = 1.0f32
+    let large_x8 = 1.0f32
     for i in 5..args.len() {
         if args[i] == "keep" { keep_it = true }
         else if share(args[i]) is .Some(v) { mix = v }
+        else if args[i].starts_with("large=") { large_weight = (std.num.parse_f64(args[i][6..]) ?? 1.0).to_f32() }
+        else if args[i].starts_with("x8=") { large_x8 = (std.num.parse_f64(args[i][3..]) ?? 1.0).to_f32() }
         else { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
     }
     let all = svan.sim.arena.setups(hands[0..svan.sim.train.unseen_from(hands.len())], hands.len() / 7)
@@ -162,7 +176,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     for round in 0..rounds {
         let jobs: Vec<u64> = []
         for _ in 0..count { jobs.push(rng.next()) }
-        let got = std.tasks.par_map_dynamic(jobs, 8, { seed => table(b, all[seed % all.len()], effort, mix, seed) })
+        let got = std.tasks.par_map_dynamic(jobs, 8, { seed => table(b, all[seed % all.len()], effort, mix, large_weight, large_x8, seed) })
         // The last three rounds count: older ones were weighed with a worse net.
         let old = lessons.len()
         let fresh: Vec<Lesson> = []

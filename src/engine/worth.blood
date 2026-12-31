@@ -12,8 +12,8 @@ const THEIRS: u64 = 10
 @derive(Copy)
 pub struct Ended {
     pub x: [f32; 64]
-    pub mine: [f32; 12]
-    pub theirs: [f32; 12]
+    pub mine: [f32; 16]
+    pub theirs: [f32; 16]
     /// Our chips from there on, in pots.
     pub got: f32
     /// Chips still behind, in pots.
@@ -41,7 +41,7 @@ fn ending(s: Scene, g: Game, looks: [[f32; 19]; 6], out: u64) -> [f32; 64] {
 }
 
 /// Our traits and those of the opponent who is ahead of the others.
-fn Scene.facing(s: Scene, b: Brain, g: Game, hands: [u64; 6], out: u64) -> ([f32; 12], [f32; 12]) {
+fn Scene.facing(s: Scene, b: Brain, g: Game, hands: [u64; 6], out: u64) -> ([f32; 16], [f32; 16]) {
     let street = g.t.street
     let best: f32 = -1.0
     let who: u64 = 0
@@ -58,7 +58,7 @@ fn Scene.facing(s: Scene, b: Brain, g: Game, hands: [u64; 6], out: u64) -> ([f32
 
 /// What the table says of two hands, in pots.
 @inline
-pub fn table_says(table: [f32; 128], mine: [f32; 12], theirs: [f32; 12]) -> f32 {
+pub fn table_says(table: [f32; 192], mine: [f32; 16], theirs: [f32; 16]) -> f32 {
     let sum: f32 = 0.0
     for i in 0..TRAITS {
         if mine[i] == 0.0 { continue }
@@ -76,7 +76,7 @@ pub fn Policy.study_end(net: Policy, e: Ended, mut g: Vec<f32>) -> f32 {
     let table = net.run(e.x, mut h1, mut h2)
     let off = table_says(table, e.mine, e.theirs) - e.got
     let weight = 1.0 / (1.0 + e.deep * e.deep * 0.25)
-    let d: [f32; 128] = [0.0f32; 128]
+    let d: [f32; 192] = [0.0f32; 192]
     for i in 0..TRAITS { for j in 0..THEIRS { d[i * THEIRS + j] = 2.0 * weight * off * e.mine[i] * e.theirs[j] } }
     net.learn(e.x, h1, h2, d, mut g)
     weight * off * off
@@ -181,7 +181,7 @@ fn Tree.play_ends(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19
         if act == 0 && i == s.hero { return ((t.forks[at].g.t.stack[i] - s.start.t.stack[i]).to_f32(), end) }
         if t.forks[at].next[act] == NOWHERE {
             let g = t.forks[at].g
-            if act == 0 { g.fold() } else if act == 1 { g.call() } else { g.raise_to(size_to(g.t, act - 2)) }
+            if act == 0 { g.fold() } else if act == 1 { g.call() } else { g.raise_to(size_to_ev(g.t, act - 2, b.ev_size_adjust)) }
             if t.full() { return (s.finish(b, looks, g, rng, hands, NOBODY, out), end) }
             t.forks[at].next[act] = t.note(s, b, own, looks, g, out)
         }
@@ -224,7 +224,7 @@ pub fn Brain.endings_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u
 }
 
 /// What the net says of the streets that ended in one tree. It runs once for each.
-struct Ends { tables: Vec<[f32; 128]>, found: Map<u64, u64> }
+struct Ends { tables: Vec<[f32; 192]>, found: Map<u64, u64> }
 
 fn Ends.new() -> Ends { Ends { tables: [], found: Map.new<u64, u64>() } }
 

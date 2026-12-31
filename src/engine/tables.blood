@@ -27,7 +27,7 @@ const HABIT: [f32; 18] = [
 ]
 
 /// What the table of `others` brings us a hand when we have `ours` chips.
-pub fn Engine.table_worth(e: Engine, others: [svan.api.Player], ours: i64) -> f32 {
+pub fn Engine.table_worth(e: Engine, others: [svan.api.Player], ours: i64, hero_seat: u64 = 0) -> f32 {
     if others.len == 0 { return 0.0 }
     let sum: f32 = 0.0
     for p in others {
@@ -39,6 +39,10 @@ pub fn Engine.table_worth(e: Engine, others: [svan.api.Player], ours: i64) -> f3
         let look = s.look()
         let sure = s.hands / (s.hands + HALF_KNOWN)
         for h in 0..HABITS { sum += HABIT[h] * (look[h] - MET[h]) * sure }
+        // Seat-relative value (TKT-0172): being in position (acting after) a deep stack is worth more.
+        if hero_seat > 0 && p.seat.to_u64() < hero_seat && stack >= 5000.0 {
+            sum += 40.0 * std.f32.min(stack / 5000.0, 2.0)
+        }
     }
     BY_COUNT[std.num.clamp(others.len, 2, 5) - 2] + sum / 5.0
 }

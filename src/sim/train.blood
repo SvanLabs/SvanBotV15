@@ -38,6 +38,14 @@ const EXAM: u64 = 5030
 /// there are more. Adding older seasons then leaves the exam as it was.
 pub fn unseen_from(hands: u64) -> u64 { hands - std.num.min(hands - hands * 6 / 7, EXAM) }
 
+/// A shove, or a raise of at least `x8` times the pot that went into it.
+/// The net's x[8] is half log2(1 + call/(pot - call)), so 1.0 means >= 3x; x[11] is all-in.
+/// A non-positive threshold is treated as the default 1.0 (>= 3x).
+pub fn large_raise_x(x: [f32;64], x8: f32) -> bool {
+    let x8 = if x8 > 0.0 { x8 } else { 1.0 }
+    x[11] == 1.0 || x[8] >= x8
+}
+
 /// Our own bots, who don't belong to the field: V14 as the old records name it, and the names we
 /// play under. A new bot's name goes here, or the nets learn from and are examined on our own play.
 pub fn ours(name: str) -> bool {

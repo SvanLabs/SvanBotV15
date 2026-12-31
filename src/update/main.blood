@@ -9,7 +9,7 @@ const EVERY_S: i64 = 2
 const TEST_NS: u64 = 60_000_000_000
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let text = "svan-update 15.0.0 - SvanBot V15 updater\n\nUsage: svan-update [--check | --first | --version | --help]\n\nFlags:\n  --check     Self-check and exit 0\n  --first     Install the first version when nothing runs yet\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_HOME    Install root (default: .)\n  SVAN_DATA    Personal data folder (default: data)\n  SVAN_NEXT    Folder with offered update (default: /srv/svan/next)\n  SVAN_DESK    Updater state folder (default: /var/lib/svan-update)\n  SVAN_SIGNER  Optional Ed25519 signer key path (default: /etc/svan/signer)\n  SVAN_SITE    Dashboard URL (default: http://127.0.0.1:8015/)\n  SVAN_UNITS   systemd scope flag (default: --system)\n"
+    let text = "svan-update 15.0.1 - SvanBot V15 updater\n\nUsage: svan-update [--check | --first | --version | --help]\n\nFlags:\n  --check     Self-check and exit 0\n  --first     Install the first version when nothing runs yet\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_HOME    Install root (default: .)\n  SVAN_DATA    Personal data folder (default: data)\n  SVAN_NEXT    Folder with offered update (default: /srv/svan/next)\n  SVAN_DESK    Updater state folder (default: /var/lib/svan-update)\n  SVAN_SIGNER  Optional Ed25519 signer key path (default: /etc/svan/signer)\n  SVAN_SITE    Dashboard URL (default: http://127.0.0.1:8015/)\n  SVAN_UNITS   systemd scope flag (default: --system)\n"
     std.sys.Stdio.write_out(text) ?? ()
 }
 
@@ -20,7 +20,7 @@ pub fn main() -> u8 {
         if args.contains("--version") {
             let id = id_of(first_line("version")) ?? ""
             let suffix = if id.is_empty() { "" } else { " ($id)" }
-            std.sys.Stdio.write_out("svan-update 15.0.0$suffix\n") ?? ()
+            std.sys.Stdio.write_out("svan-update 15.0.1$suffix\n") ?? ()
             return 0
         }
         if args.contains("--check") { return 0 }

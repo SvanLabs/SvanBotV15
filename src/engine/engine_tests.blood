@@ -81,7 +81,7 @@ test "of two books on one player the one with more hands counts" {
 
 test "players are remembered through save and load" {
     let e = Engine.new()
-    e.book.put("odd name", Stats { hit: [1.5f32; 18], had: [3.0f32; 18], hands: 7.0 })
+    e.book.put("odd name", Stats { hit: [1.5f32; 26], had: [3.0f32; 26], hands: 7.0 })
     let f = Engine.new()
     f.load(e.save())
     assert f.known().1 == 1
@@ -168,7 +168,7 @@ test "invalid boards (too long, duplicate, overlapping hole, out-of-range card) 
 test "a name with a tab or a line break is left out, and no other player is made up from it" {
     let e = Engine.new()
     for name in ["ok", "a\nb", "c\td", "e\rf"] {
-        e.book.put(name, Stats { hit: [1.0f32; 18], had: [1.0f32; 18], hands: 3.0 })
+        e.book.put(name, Stats { hit: [1.0f32; 26], had: [1.0f32; 26], hands: 3.0 })
     }
     let f = Engine.new()
     f.load(e.save())
@@ -286,12 +286,16 @@ test "Book.learn does not leak winners or unacted board cards into pre-action ha
     b1.learn(h1)
     b2.learn(h2)
     assert b1.save() == b2.save()
-    // Showdown cards never change observed action counts.
+    // Showdown cards never change observed action counts, only the v2 showdown strength residual.
     let h3 = h1.clone()
     h3.shown = []
     let b3 = Book.new()
     b3.learn(h3)
-    assert b1.save() == b3.save()
+    for p in h1.players {
+        for k in 0..HABITS { assert b1.get(p.name).hit[k] == b3.get(p.name).hit[k] && b1.get(p.name).had[k] == b3.get(p.name).had[k] }
+    }
+    assert b1.get("b").had[SHOW_STRENGTH] == 1.0 && b3.get("b").had[SHOW_STRENGTH] == 0.0
+    assert b1.get("b").rate(SHOW_STRENGTH) != b3.get("b").rate(SHOW_STRENGTH)
 }
 
 test "no raise is weighed that nobody could answer" {

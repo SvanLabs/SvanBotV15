@@ -71,3 +71,12 @@ test "gap rates stay in range and margin is non-negative" (seed: u64) {
         assert margin >= 0.0
     }
 }
+
+test "paired differences report a mean and 95 percent margin" {
+    let empty = paired([])
+    assert empty.0 == 0.0 && empty.1 == 0.0
+    let steady = paired([1.0, 1.0, 1.0])
+    assert steady.0 == 1.0 && steady.1 == 0.0
+    let shaky = paired([1.0, 3.0])
+    assert shaky.0 == 2.0 && shaky.1 > 0.0
+}

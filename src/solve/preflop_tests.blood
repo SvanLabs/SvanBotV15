@@ -1,0 +1,56 @@
+namespace svan.solve
+
+test "all_hands_vec produces 1326 unique hands" {
+    let h = all_hands_vec()
+    assert h.len() == 1326
+    // Check no duplicates: each hand has a < b.
+    let i: u64 = 0
+    while i < h.len() {
+        assert h[i].a < h[i].b
+        i += 1
+    }
+}
+
+test "uniform_weights_vec sums to 1" {
+    let w = uniform_weights_vec(1326)
+    assert w.len() == 1326
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < w.len() { total += w[i]; i += 1 }
+    assert total > 0.99 && total < 1.01
+    let i: u64 = 0
+    while i < w.len() { assert w[i] > 0.0; i += 1 }
+}
+
+test "preflop_strengths ranks pairs highest" {
+    let h = all_hands_vec()
+    let s = preflop_strengths(h, 1326)
+    assert s.len() == 1326
+    // AA (last hand) should be stronger than 32o (first hand)
+    assert s[1325] > s[0]
+}
+
+test "blueprint_lookup returns default for unknown hand" {
+    let entries = Vec.with_capacity<BlueprintEntry>(0)
+    let (f, c, r) = blueprint_lookup(entries, 5, 999)
+    assert f == 0.90 && c == 0.05 && r == 0.05
+}
+
+test "anchored_strategy blends blueprint and exploitative" {
+    let (f, c, r) = anchored_strategy(0.8, 0.1, 0.1, 0.2, 0.3, 0.5, 1.0)
+    assert f == 0.8 && c == 0.1 && r == 0.1
+    let (f2, c2, r2) = anchored_strategy(0.8, 0.1, 0.1, 0.2, 0.3, 0.5, 0.0)
+    assert f2 == 0.2 && c2 == 0.3 && r2 == 0.5
+    let (f3, c3, r3) = anchored_strategy(0.8, 0.1, 0.1, 0.2, 0.3, 0.5, 0.5)
+    assert f3 == 0.5 && c3 == 0.2 && r3 == 0.3
+    let (f4, c4, r4) = anchored_strategy(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5)
+    let t4 = f4 + c4 + r4
+    assert t4 > 0.99 && t4 < 1.01
+}
+
+test "anchored_strategy clamps confidence to [0,1]" {
+    let (f1, c1, r1) = anchored_strategy(0.8, 0.1, 0.1, 0.2, 0.3, 0.5, -0.5)
+    assert f1 == 0.2 && c1 == 0.3 && r1 == 0.5
+    let (f2, c2, r2) = anchored_strategy(0.8, 0.1, 0.1, 0.2, 0.3, 0.5, 2.0)
+    assert f2 == 0.8 && c2 == 0.1 && r2 == 0.1
+}

@@ -1192,10 +1192,16 @@ test "already_seated seq=0 resync skips already-saved hands and persists finishe
     let ev3 = r#"{"type":"hand_start","hand_id":"h3","table_seq":7,"dealer_seat":4,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h3","table_seq":8,"seat":0,"name":"alice","action":"call","amount":20,"stack_before":2020,"stack_after":2000,"pot":50},{"type":"player_action","hand_id":"h3","table_seq":9,"seat":2,"name":"me","action":"fold","stack_before":1990,"stack_after":1980,"pot":50},{"type":"hand_result","hand_id":"h3","table_seq":10,"winners":[{"seat":4,"amount":50}],"final_stacks":{"0":2000,"2":1980,"4":3020}}"#
     let msg = "{\"type\":\"resync_response\",\"table_id\":\"t1\",\"to_table_seq\":10,\"replayed_events\":[$ev1,$ev2,$ev3],\"snapshot\":{\"hand_id\":\"\",\"street\":\"idle\",\"dealer_seat\":0,\"big_blind\":20,\"pot\":0,\"seats\":[{\"seat\":0,\"name\":\"alice\",\"stack\":2000,\"status\":\"active\"},{\"seat\":2,\"name\":\"me\",\"stack\":1980,\"status\":\"active\"},{\"seat\":4,\"name\":\"carol\",\"stack\":3020,\"status\":\"active\"}],\"hero\":{\"seat\":2}}}"
     let ids: Vec<str> = []
+    let h3_players: Vec<u8> = []
     for o in s.handle(msg, 1_200) {
-        if o is .Done(id, _, _, _) { ids.push(id.clone()) }
+        if o is .Done(id, rec, _, _) {
+            ids.push(id.clone())
+            if id == "h3" {
+                for p in rec.players { h3_players.push(p.seat) }
+            }
+        }
     }
-    assert ids == ["h3"] && s.hands == 1 && s.table.hand.is_none() && s.seat.seq == 10
+    assert ids == ["h3"] && h3_players == [0u8, 2u8, 4u8] && s.hands == 1 && s.table.hand.is_none() && s.seat.seq == 10
     // Persisted through running() -> resume() and view() -> recall().
     let kept = s.running(1_000_000)
     let resumed = Session.new(5000, "v")
@@ -1205,4 +1211,27 @@ test "already_seated seq=0 resync skips already-saved hands and persists finishe
     let recalled = Session.new(5000, "w")
     recalled.recall(pic)
     assert recalled.finished.contains("h3")
+}
+
+test "cold-start already_seated resync keeps single-action walk hand with both blind seats" {
+    let s = Session.new(5000, "u")
+    let _ = s.connected(1_000)
+    let _ = s.handle(r#"{"type":"error","code":"already_seated","table_id":"t1"}"#, 1_100)
+    let msg = r#"{"type":"resync_response","table_id":"t1","to_table_seq":3,"replayed_events":[{"type":"hand_start","hand_id":"hwalk","table_seq":1,"dealer_seat":2,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"hwalk","table_seq":2,"seat":0,"name":"alice","action":"fold","stack_before":1990,"stack_after":1990,"pot":30},{"type":"hand_result","hand_id":"hwalk","table_seq":3,"winners":[{"seat":2,"amount":30}],"final_stacks":{"0":1990,"2":2010}}],"snapshot":{"hand_id":"","street":"idle","dealer_seat":2,"big_blind":20,"pot":0,"seats":[{"seat":0,"name":"alice","stack":1990,"status":"active"},{"seat":2,"name":"me","stack":2010,"status":"active"}],"hero":{"seat":2}}}"#
+    let found = false
+    for o in s.handle(msg, 1_200) {
+        if o is .Done(id, rec, _, _) {
+            assert id == "hwalk" && rec.players.len() == 2
+            assert rec.players[0].seat == 0 && rec.players[0].post == 10
+            assert rec.players[1].seat == 2 && rec.players[1].post == 20
+            found = true
+        }
+    }
+    assert found
+}
+
+test "Session.resume ignores corrupted negative i64.MIN timestamp without overflow" {
+    let s = Session.new(5000, "u")
+    s.resume(r#"{"at":-9223372036854775808,"id":"t1","seq":5,"table":{}}"#, 1_000_000, 2_000)
+    assert s.seat.table.is_empty() && s.table.hand.is_none()
 }

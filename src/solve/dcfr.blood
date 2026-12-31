@@ -1,0 +1,285 @@
+/// External-sampling Discounted CFR+ (DCFR) for n-player preflop.
+///
+/// Samples one hand per player per iteration, walks the betting tree,
+/// and updates counterfactual regrets only for the sampled hands.
+/// DCFR discounts regrets each iteration to weight recent iterations more.
+namespace svan.solve
+
+/// A sampled hand for one player in the current iteration.
+@derive(Copy)
+pub struct SampledHand {
+    pub hand: Hand
+    pub reach: f64
+}
+
+/// A sampled state: one hand per player.
+pub struct Sample {
+    pub hands: Vec<Hand>
+    pub reach: Vec<f64>
+    pub n: u64
+}
+
+/// External-sampling DCFR solver state.
+pub struct DcfrRun {
+    /// Flat regret array indexed by dcfr_offset().
+    pub regret: Vec<f64>
+    /// Flat strategy-sum array indexed by dcfr_offset().
+    pub sum: Vec<f64>
+    /// Iteration counter (set by caller before each iteration).
+    pub t: u64
+    pub n_players: u64
+    pub hands_per: Vec<u64>
+    pub slots_per: Vec<u64>
+    /// Total decision slots across all nodes (from builder).
+    pub total_slots: u64
+    /// Discount factor for regrets (0 < df <= 1).
+    pub discount: f64
+}
+
+/// Offset into the flat regret/sum arrays for player p, decision slot s, hand h, action a.
+@inline
+priv fn dcfr_offset(run: DcfrRun, p: u64, s: u64, h: u64, a: u64) -> u64 {
+    let b: u64 = 0
+    for pp in 0..p { b += run.hands_per[pp] * run.total_slots * 11 }
+    return b + s * run.hands_per[p] * 11 + h * 11 + a
+}
+
+priv fn new_dcfr(n_players: u64, move hands_per: Vec<u64>, move slots_per: Vec<u64>, total_slots: u64, discount: f64) -> DcfrRun {
+    let total: u64 = 0
+    for p in 0..n_players { total += hands_per[p] * total_slots * 11 }
+    let regret: Vec<f64> = Vec.with_capacity<f64>(total)
+    let sum: Vec<f64> = Vec.with_capacity<f64>(total)
+    let i: u64 = 0
+    while i < total {
+        regret.push(0.0)
+        sum.push(0.0)
+        i += 1
+    }
+    DcfrRun {
+        regret: regret,
+        sum: sum,
+        t: 0,
+        n_players: n_players,
+        hands_per: hands_per,
+        slots_per: slots_per,
+        total_slots: total_slots,
+        discount: discount,
+    }
+}
+
+/// Sample one hand per player from their ranges, weighted by chance weights.
+priv fn sample_hands(mut rng: svan.poker.Rng, sides: Vec<Vec<Hand>>, weights: Vec<Vec<f64>>, n_players: u64, hands_per: Vec<u64>) -> Sample {
+    let hands: Vec<Hand> = Vec.with_capacity<Hand>(n_players)
+    let reach: Vec<f64> = Vec.with_capacity<f64>(n_players)
+    let p: u64 = 0
+    while p < n_players {
+        let n = hands_per[p]
+        if n == 0 {
+            hands.push(Hand { a: 0, b: NONE })
+            reach.push(0.0)
+            p += 1
+            continue
+        }
+        let w: Vec<f64> = weights[p]
+        let total: f64 = 0.0
+        let i: u64 = 0
+        while i < n { total += w[i]; i += 1 }
+        let r = if total > 0.0 { rng.unit().to_f64() * total } else { 0.0 }
+        let acc: f64 = 0.0
+        let idx: u64 = 0
+        let j: u64 = 0
+        while j < n {
+            acc += w[j]
+            if r <= acc { idx = j; break }
+            idx = j
+            j += 1
+        }
+        hands.push(sides[p][idx])
+        reach.push(if total > 0.0 { w[idx] / total } else if n > 0 { 1.0 / n.to_f64() } else { 0.0 })
+        p += 1
+    }
+    Sample { hands: hands, reach: reach, n: n_players }
+}
+
+/// Run one DCFR iteration. Caller sets `run.t` before calling.
+priv fn dcfr_iteration(tree: Tree, sides: Vec<Vec<Hand>>, weights: Vec<Vec<f64>>, n_players: u64, hands_per: Vec<u64>, mut run: DcfrRun, mut rng: svan.poker.Rng) {
+    let sample = sample_hands(mut rng, sides, weights, n_players, hands_per)
+    let inv_t = 1.0 / run.t.to_f64()
+    let p: u64 = 0
+    while p < n_players {
+        dcfr_walk_for(tree, p, sample, sides, hands_per, mut run, mut rng, inv_t, 1.0, 1.0, tree.root)
+        p += 1
+    }
+}
+
+/// Walk the tree computing counterfactual values and regrets for player p.
+priv fn dcfr_walk_for(tree: Tree, p: u64, sample: Sample, sides: Vec<Vec<Hand>>, hands_per: Vec<u64>, mut run: DcfrRun, mut rng: svan.poker.Rng, inv_t: f64, reach_p: f64, reach_others: f64, node: u64) -> f64 {
+    let nd = tree.nodes[node]
+    if nd.kind != PLAY {
+        return 0.0
+    }
+
+    let k = nd.count
+    if k == 0 { return 0.0 }
+
+    let kids: [u64] = tree.kids.view_of()[nd.first..nd.first + k]
+
+    let p_hand_idx = find_hand_index(sides[p], hands_per[p], sample.hands[p])
+    if p_hand_idx >= hands_per[p] { return 0.0 }
+
+    let is_p_turn = nd.actor == p
+
+    let action_vals: [f64; 11] = [0.0f64; 11]
+    let action_probs: [f64; 11] = [0.0f64; 11]
+
+    if is_p_turn {
+        let regret_total: f64 = 0.0
+        let base = dcfr_offset(run, p, nd.slot, p_hand_idx, 0)
+        let a: u64 = 0
+        while a < k {
+            let off = base + a
+            let r = run.regret[off]
+            let discounted = r * run.discount
+            run.regret[off] = discounted
+            if discounted > 0.0 { regret_total += discounted }
+            a += 1
+        }
+        if regret_total > 0.0 {
+            let a: u64 = 0
+            while a < k {
+                let off = base + a
+                let r = run.regret[off]
+                action_probs[a] = if r > 0.0 { r / regret_total } else { 0.0 }
+                a += 1
+            }
+        } else {
+            let inv_k = 1.0 / k.to_f64()
+            let a: u64 = 0
+            while a < k { action_probs[a] = inv_k; a += 1 }
+        }
+
+        let a: u64 = 0
+        while a < k {
+            let child_reach_p = reach_p * action_probs[a]
+            action_vals[a] = dcfr_walk_for(tree, p, sample, sides, hands_per, mut run, mut rng, inv_t, child_reach_p, reach_others, kids[a])
+            a += 1
+        }
+
+        let v: f64 = 0.0
+        let a: u64 = 0
+        while a < k { v += action_probs[a] * action_vals[a]; a += 1 }
+
+        let base = dcfr_offset(run, p, nd.slot, p_hand_idx, 0)
+        let a: u64 = 0
+        while a < k {
+            let off = base + a
+            let reg = reach_others * (action_vals[a] - v)
+            run.regret[off] = run.regret[off] + reg
+            a += 1
+        }
+
+        let a: u64 = 0
+        while a < k {
+            let off = base + a
+            run.sum[off] += reach_p * reach_others * action_probs[a] * inv_t
+            a += 1
+        }
+
+        return v
+    } else {
+        let other = nd.actor
+        let o_hand_idx = find_hand_index(sides[other], hands_per[other], sample.hands[other])
+        if o_hand_idx >= hands_per[other] { return 0.0 }
+
+        let o_base = dcfr_offset(run, other, nd.slot, o_hand_idx, 0)
+        let o_regret_total: f64 = 0.0
+        let o_strat: [f64; 11] = [0.0f64; 11]
+        let a: u64 = 0
+        while a < k {
+            let off = o_base + a
+            let r = run.regret[off]
+            let discounted = r * run.discount
+            run.regret[off] = discounted
+            if discounted > 0.0 { o_regret_total += discounted }
+            a += 1
+        }
+        if o_regret_total > 0.0 {
+            let a: u64 = 0
+            while a < k {
+                let off = o_base + a
+                let r = run.regret[off]
+                o_strat[a] = if r > 0.0 { r / o_regret_total } else { 0.0 }
+                a += 1
+            }
+        } else {
+            let inv_k = 1.0 / k.to_f64()
+            let a: u64 = 0
+            while a < k { o_strat[a] = inv_k; a += 1 }
+        }
+
+        let r = rng.unit().to_f64()
+        let acc: f64 = 0.0
+        let chosen: u64 = 0
+        let a: u64 = 0
+        while a < k {
+            acc += o_strat[a]
+            if r <= acc { chosen = a; break }
+            chosen = a
+            a += 1
+        }
+
+        let child_reach_others = reach_others * o_strat[chosen]
+        return dcfr_walk_for(tree, p, sample, sides, hands_per, mut run, mut rng, inv_t, reach_p, child_reach_others, kids[chosen])
+    }
+}
+
+priv fn find_hand_index(hands: Vec<Hand>, n: u64, h: Hand) -> u64 {
+    let i: u64 = 0
+    while i < n {
+        if hands[i].a == h.a && hands[i].b == h.b { return i }
+        i += 1
+    }
+    return n
+}
+
+priv fn dcfr_average(run: DcfrRun, p: u64, s: u64, h: u64, k: u64) -> [f64; 11] {
+    let out: [f64; 11] = [0.0f64; 11]
+    let total: f64 = 0.0
+    let base = dcfr_offset(run, p, s, h, 0)
+    let a: u64 = 0
+    while a < k { total += run.sum[base + a]; a += 1 }
+    if total > 0.0 {
+        let a: u64 = 0
+        while a < k { out[a] = run.sum[base + a] / total; a += 1 }
+    } else {
+        let inv_k = 1.0 / k.to_f64()
+        let a: u64 = 0
+        while a < k { out[a] = inv_k; a += 1 }
+    }
+    out
+}
+
+priv fn dcfr_exploitability_bound(run: DcfrRun, n_players: u64, hands_per: Vec<u64>, slots_per: Vec<u64>, total_slots: u64) -> f64 {
+    let max_regret: f64 = 0.0
+    let p: u64 = 0
+    while p < n_players {
+        let s: u64 = 0
+        while s < total_slots {
+            let h: u64 = 0
+            while h < hands_per[p] {
+                let base = dcfr_offset(run, p, s, h, 0)
+                let a: u64 = 0
+                while a < 11 {
+                    let r = run.regret[base + a]
+                    if r > max_regret { max_regret = r }
+                    a += 1
+                }
+                h += 1
+            }
+            s += 1
+        }
+        p += 1
+    }
+    let t = run.t.to_f64()
+    if t > 0.0 { max_regret / t.sqrt() } else { 0.0 }
+}

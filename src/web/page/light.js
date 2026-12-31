@@ -25,10 +25,10 @@ const Light = (() => {
   float clouds(vec2 p) { return noise(p) * .55 + noise(p * 2.1 + 7.) * .3 + noise(p * 4.3 + 19.) * .15; }
   // The night above the horizon at height h, 0 at the water.
   vec3 night(vec2 p, float h) {
-    vec3 c = mix(vec3(.030, .055, .085), vec3(.012, .018, .032), smoothstep(0., .8, h));
-    float curtain = clouds(vec2(p.x * 2.2 + time * .012, h * 1.4 - time * .008));
-    float band = smoothstep(.42, .85, curtain) * smoothstep(.02, .3, h) * smoothstep(1., .35, h);
-    c += band * mix(vec3(.02, .15, .19), vec3(.10, .06, .22), noise(vec2(p.x * 1.6 - time * .01, 3.)));
+    vec3 c = mix(vec3(.028, .054, .088), vec3(.010, .016, .030), smoothstep(0., .88, h));
+    float curtain = clouds(vec2(p.x * 2.1 + time * .011, h * 1.35 - time * .007));
+    float band = smoothstep(.40, .86, curtain) * smoothstep(.04, .32, h) * smoothstep(1., .32, h);
+    c += band * mix(vec3(.022, .16, .21), vec3(.105, .062, .24), noise(vec2(p.x * 1.5 - time * .009, 3.)));
     return c;
   }
   void main() {
@@ -36,9 +36,12 @@ const Light = (() => {
     vec2 p = vec2((at.x - .5 - aside * .5) * wide, at.y);
     // One soft night, lighter around the core. No horizon: nothing may cut across the words.
     vec2 middle = vec2(p.x, at.y - level - .30);
-    vec3 c = night(p, at.y) + exp(-dot(middle, middle) * 4.) * vec3(.012, .045, .065);
+    float d2 = dot(middle, middle);
+    vec3 c = night(p, at.y) + exp(-d2 * 3.2) * vec3(.014, .052, .076) + exp(-d2 * 14.) * vec3(.010, .032, .048);
     float ring = abs(length(vec2(p.x, (at.y - level - .30) * 1.3)) - pulse * 1.2);
-    c += tone * smoothstep(.05, 0., ring) * (1. - pulse) * .16 * step(.001, pulse);
+    c += tone * smoothstep(.055, 0., ring) * (1. - pulse) * .18 * step(.001, pulse);
+    // Subtle corner vignette keeps text crisp and grounds the frame.
+    c *= 1. - smoothstep(.45, 1.35, length((at - .5) * vec2(1.15, 1.0))) * .22;
     // A little grain, or the dark steps in bands.
     c += (random(at * size + fract(time)) - .5) * .008;
     colour = vec4(c, 1.);
@@ -63,8 +66,8 @@ const Light = (() => {
   in vec4 ink; out vec4 colour;
   void main() {
     float d = length(gl_PointCoord - .5) * 2.;
-    float core = smoothstep(.42, .1, d), halo = pow(max(0., 1. - d), 2.4) * .55;
-    colour = vec4(ink.rgb * (core * .5 + halo) + vec3(core * .5) * ink.a, 1.) * ink.a;
+    float core = smoothstep(.44, .06, d), halo = pow(max(0., 1. - d), 2.2) * .62;
+    colour = vec4(ink.rgb * (core * .55 + halo) + vec3(core * .52) * ink.a, 1.) * ink.a;
   }`,
     },
     wire: {

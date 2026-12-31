@@ -93,7 +93,7 @@ priv fn line_of(lines: Vec<str>, id: str) -> str {
 pub fn Updates.order(u: Updates, act: str, id: str) -> bool needs { std.sys.Fs } {
     if u.next.is_empty() { return false }
     let v = u.look()
-    let known = act == "auto" || act == "manual"
+    let known = act == "auto" || act == "manual" || act == "check"
         || act == "install" && !v.ready.is_empty() && (svan.update.id_of(v.ready) ?? "") == id
     if act == "back" { for line in v.kept { if (svan.update.id_of(line) ?? "") == id { known = true } } }
     if !known || v.phase != "idle" || u.waiting_order().is_some() { return false }

@@ -263,10 +263,12 @@ fn typical(text: str) -> str {
         let parts = line.split("\t")
         if parts.len() != 2 { continue }
         let nums = parts[1].split(" ")
-        if nums.len() != 1 + svan.engine.HABITS * 2 { continue }
+        let wide = nums.len() == 1 + svan.engine.STATS * 2
+        if !wide && nums.len() != 1 + svan.engine.HABITS * 2 { continue }
         let hands = number(nums[0])
         if hands < 200.0 { continue }
-        for h in 0..svan.engine.HABITS {
+        let slots: u64 = if wide { svan.engine.STATS } else { svan.engine.HABITS }
+        for h in 0..slots {
             sum.hit[h] += number(nums[1 + h * 2])
             sum.had[h] += number(nums[2 + h * 2])
         }
@@ -281,7 +283,7 @@ fn number(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
 /// A book where `typ0`..`typ5` are each the average player.
 fn seated(sum: svan.engine.Stats, n: f32) -> str {
     let one = sum
-    for h in 0..svan.engine.HABITS {
+    for h in 0..svan.engine.STATS {
         one.hit[h] = sum.hit[h] / n
         one.had[h] = sum.had[h] / n
     }
@@ -316,6 +318,6 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let to = if args.len() > 2 { std.num.parse_u64(args[2]) ?? all.len() } else { all.len() }
     for i in from..std.num.min(to, all.len()) {
         report(all[i].0, all[i].1, book, "typ")?
-        report(all[i].0, all[i].1, "svan book 1\n", "new")?
+        report(all[i].0, all[i].1, "svan book 2\n", "new")?
     }
 }

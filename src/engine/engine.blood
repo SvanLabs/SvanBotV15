@@ -133,7 +133,7 @@ fn Engine.follow_with(e: Engine, spot: svan.api.Spot, atlas: AtlasIndex, raw: [u
         k.know(leans)
     }
     for x in 0..spot.acts.len() + 1 {
-        let street = if x < spot.acts.len() { spot.acts[x].street.to_u64() } else if spot.board.len() == 0 { 0 } else { spot.board.len() - 2 }
+        let street = if x < spot.acts.len() { spot.acts[x].street.to_u64() } else if spot.board.len() < 3 { 0 } else { spot.board.len() - 2 }
         if street > 3 || (street > 0 && spot.board.len() < street + 2) { return .None }
         while k.g.t.street < street {
             if k.g.t.actor != k.g.t.n || k.g.t.won_early() { return .None }

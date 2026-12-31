@@ -4,10 +4,10 @@ fn ended(seed: u64) -> Ended {
     let r = svan.poker.Rng.new(seed)
     let x: [f32; 64] = [0.0f32; 64]
     for i in 0..64u64 { x[i] = r.unit() - 0.5 }
-    let mine: [f32; 12] = [0.0f32; 12]
+    let mine: [f32; 16] = [0.0f32; 16]
     mine[0] = 1.0
     mine[5] = 0.6
-    let theirs: [f32; 12] = [0.0f32; 12]
+    let theirs: [f32; 16] = [0.0f32; 16]
     theirs[0] = 1.0
     theirs[7] = 0.3
     Ended { x, mine, theirs, got: 1.5, deep: 2.0 }
@@ -77,7 +77,7 @@ test "the search that stops at a street's end answers, the same for the same see
 
 test "Thought.sure never treats NaN spread as certain" {
     let t = Thought {
-        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11],
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11],
         count: 3, samples: 1200, best: 2, win: 0.5, facing: true,
     }
     t.chips[1] = 10.0

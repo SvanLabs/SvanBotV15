@@ -74,8 +74,13 @@ pub fn history_line(r: svan.api.Record, from: Source) -> str {
     line
 }
 
-/// Appends a hand to the log at `path`.
+/// Appends a hand to the log at `path`. A hand whose id is already in the log is not written again:
+/// a lagging or restarted process must not leave the same hand twice.
 pub fn history_append(path: str, r: svan.api.Record, from: Source) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !from.id.is_empty() {
+        let saved = saved_hand_ids(path, FINISHED)
+        if saved.contains(from.id.clone()) { return }
+    }
     append_with(path, history_line(r, from), true)?
 }
 
@@ -151,13 +156,6 @@ pub fn saved_hand_ids(path: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
         let id = std.json.Cursor.new(line).str_or("id", "") ?? ""
         if !id.is_empty() && !out.contains(id) { out.push(id) }
     }
-    // Also accept a complete trailing JSON line without a newline when it isn't split at `start`.
-    if !skip_first && from < b.len {
-        let line = std.text.from_utf8_slice(b[from..b.len]) ?? ""
-        if !line.is_empty() {
-            let id = std.json.Cursor.new(line).str_or("id", "") ?? ""
-            if !id.is_empty() && !out.contains(id) { out.push(id) }
-        }
-    }
+    // A line that ends without a newline is cut off and cannot be trusted, so it is not counted.
     keep_last(move out, limit)
 }

@@ -5,25 +5,29 @@ Which nets the bots use, what they learned from and how they did. `tools/build_n
 needs its row changed in the same pull request. `svan.sim.teach` writes the facts beside each net it
 teaches, in `<net>.from`.
 
-The six nets for opponents have learned from hands up to 2026-12-27 09:44 UTC. `tools/teach_nets.py` reads that time: it
+The six nets for opponents have learned from hands up to 2026-12-30 06:00 UTC. `tools/teach_nets.py` reads that time: it
 teaches them the hands since then, examines them on the newest and leaves a verdict here. Its `take` puts them into `models/`.
+`tools/retrain.sh` accepts `LARGE_RAISE_WEIGHT`/`LARGE_RAISE_X8` (defaults 1) to oversample `own.net` lessons that are
+shoves or raises of at least that multiple of the pot; `tools/teach_nets.py` passes the same options to `svan.sim.teach`.
+Defaults leave the training math unchanged; a value above 1 is an experiment, not a default.
 
 | File | SHA-256 begins | Job | In use since | Learned from | Passes | Seed |
 |---|---|---|---|---|---|---|
-| `policy.net` | `38816700d372` | Opponents, 1 of 6 | 2026-12-28 (#86) | Hands A | 28 | 51 |
-| `policy-2.net` | `2e9235f60cea` | Opponents, 2 of 6 | 2026-12-28 (#86) | Hands A | 28 | 52 |
-| `policy-3.net` | `0984f8823ca3` | Opponents, 3 of 6 | 2026-12-28 (#86) | Hands A | 28 | 53 |
-| `policy-4.net` | `297c3c85765d` | Opponents, 4 of 6 | 2026-12-28 (#86) | Hands A | 28 | 54 |
-| `policy-5.net` | `a7aac22f94a2` | Opponents, 5 of 6 | 2026-12-28 (#86) | Hands A | 28 | 55 |
-| `policy-6.net` | `fb087e59f3da` | Opponents, 6 of 6 | 2026-12-28 (#86) | Hands A | 28 | 56 |
-| `own.net` | `d0065013f87a` | Our later moves in an imagined hand | 2026-12-27 (#45) | Tables it played | 7 rounds | not noted |
+| `policy.net` | `71f6995869d0` | Opponents, 1 of 6 | 2026-12-31 (#266) | Hands B | 16 | 51 |
+| `policy-2.net` | `ee6af7543220` | Opponents, 2 of 6 | 2026-12-31 (#266) | Hands B | 16 | 52 |
+| `policy-3.net` | `ce789db259ad` | Opponents, 3 of 6 | 2026-12-31 (#266) | Hands B | 16 | 53 |
+| `policy-4.net` | `c6058e9316a5` | Opponents, 4 of 6 | 2026-12-31 (#266) | Hands B | 16 | 54 |
+| `policy-5.net` | `2d5abacaa66f` | Opponents, 5 of 6 | 2026-12-31 (#266) | Hands B | 16 | 55 |
+| `policy-6.net` | `0ecf300341bd` | Opponents, 6 of 6 | 2026-12-31 (#266) | Hands B | 16 | 56 |
+| `own.net` | `0aad8de050ef` | Our later moves in an imagined hand | 2026-12-31 (TKT-0170) | Tables it played (aggressor-aware company) | 4 rounds | not noted |
 | `rival.net` | `ffc8fc02175e` | Players in the simulator. Never in the bots | 2026-12-27 | Half of an early file | not noted | not noted |
 
-All have the same shape: 64 numbers in, layers of 64 and 48, 128 numbers out, 13,552 weights. The file is
-one weight a line, so its size says nothing about memory: a net takes 53 KB there.
+All have the same shape: 64 numbers in, layers of 64 and 48, 192 numbers out (16 traits), 16,688 weights. The file is
+one weight a line, so its size says nothing about memory: a net takes 65 KB there. Older 12-trait nets are still read and padded.
 
 - **Hands A**: 67,369 hands, seasons 18 and 19 added to the first file (SHA-256 begins `131cbf5d0cb1`). Learned from
   62,339; the 5,030 newest were kept for the exam.
+- **Hands B**: 87,124 whole hands, seasons 18 to 20 through 2026-12-30 06:00 UTC (15,383 + 16,947 + 54,794), taught with `GUESSES=128`, log-pot loss weighting `1 + 0.05*log2(1+pot/bb)` and recency weighting (gain 0.3, half-life 20,000 hands). Learned from 82,094; the 5,030 newest (2026-12-29 13:01 to 2026-12-30 06:00 UTC) were kept for the exam.
 - **`own.net`** went on from the net before it: 7 rounds of 3,000 tables, 12 passes each, a quarter of the
   tables with rule players, mostly maniacs. Its opponent was the one net in use then. Stacks and habits came
   from 41,639 hands (`cd2884b4b91e`).
@@ -36,6 +40,10 @@ one weight a line, so its size says nothing about memory: a net takes 53 KB ther
 | Net | Measured | Result |
 |---|---|---|
 | Six for opponents | Foreseeing play, 5,030 unseen hands, each player known, against the one net before | +0.190 ± 0.018 nats a hand |
+| Six for opponents (v2) | Foreseeing play on 5,030 unseen Season 20 hands, against the six nets before, by habits | +0.573 ± 0.035 nats a hand |
+| | The same, knowing the person | +0.335 ± 0.026 nats a hand |
+| | `svan.sim.fit`, 5,030 unseen Season 20 hands: mean frequency distance | 1.263 points (< 1.5 target; no OFF rows on postflop fold/c-bet) |
+| | Gauntlet (absolute, seeds 12345 and 67890, 7,500 hands each) | PASS: overall +876 and +763 bb/100; every field positive, no field CI below 0 |
 | | The same on 15,253 hands of season 17, which they never saw | +0.197 ± 0.012 |
 | | Simulator, 36,000 tables | +6.9 chips a table (-5.0 to 18.7), not proven |
 | | With each player's own habits (#86), full thinking, bb/100: folders, maniacs, mixed, balanced | +852 ± 260, +658 ± 223, +626 ± 214, +98 ± 54 |

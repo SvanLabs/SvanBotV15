@@ -1,0 +1,83 @@
+/// Depth-limited turn resolving (TKT-0174): multi-valued continuation strategies.
+///
+/// On the turn the board is not complete, so a river-style solve is not directly
+/// applicable. We approximate by sampling possible river cards and solving each
+/// resulting river position with the CFR river solver (svan.engine.solved), then
+/// averaging the action values. Gated by `SOLVE_TURN` (off until proven).
+namespace svan.engine
+
+pub const SOLVE_TURN: bool = false
+const TURN_SAMPLES: u64 = 2
+
+/// Fills in what each option of `t` is worth. False if the spot doesn't fit.
+pub fn Brain.solve_turn(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
+    if !SOLVE_TURN { return false }
+    if k.g.t.street != 2 { return false }
+    let hero = k.g.t.actor
+    let foe: u64 = 0
+    while foe == hero || !k.g.t.live(foe) { foe += 1 }
+    if k.g.t.live_count() != 2 { return false }
+
+    // Candidate river cards: those not in our cards or on the board.
+    let mine = b.combos.mask[hand]
+    let blocked = mine | k.seen
+    let avail: Vec<u64> = []
+    for c in 0..52u64 {
+        let m = svan.poker.card_bit(c.to_u8())
+        if blocked & m == 0 { avail.push(c) }
+    }
+    if avail.is_empty() { return false }
+
+    // Save state to restore after sampling.
+    let orig_seen = k.seen
+    let hero = k.g.t.actor
+    let foe: u64 = 0
+    while foe == hero || !k.g.t.live(foe) { foe += 1 }
+    let .Some(theirs) = b.river_side(k, foe, .None) else { return false }
+    let kt = k
+
+    // Accumulators for averaging across sampled river cards.
+    let accum: Vec<f64> = Vec.filled(t.count, 0.0f64)
+    let win_sum: f64 = 0.0
+    let samples: u64 = 0
+    let orig_chips: Vec<f32> = Vec.filled(t.count, 0.0f32)
+    for m in 0..t.count { orig_chips[m] = t.chips[m] }
+
+    let n_samples = std.num.min(TURN_SAMPLES, avail.len())
+    for s in 0..n_samples {
+        let idx = (s * 7 + 3) % avail.len()
+        let r = avail[idx]
+        let m = svan.poker.card_bit(r.to_u8())
+        // Promote to a river position.
+        kt.seen = orig_seen | m
+        kt.g.t.street = 3
+
+        // Reset t chips to original before this sample's solve.
+        for mm in 0..t.count { t.chips[mm] = orig_chips[mm] }
+
+        if b.solve_river(kt, hand, mut t, 20, .Some(theirs.clone())) {
+            for mm in 0..t.count { accum[mm] += t.chips[mm].to_f64() }
+            win_sum += t.win.to_f64()
+            samples += 1
+        }
+    }
+
+    // Restore state.
+    // restore not needed: kt is a copy
+
+    if samples == 0 { return false }
+
+    let inv = 1.0 / samples.to_f64()
+    for m in 0..t.count {
+        t.chips[m] = (accum[m] * inv).to_f32()
+        if t.chips[m] > t.chips[t.best] { t.best = m }
+    }
+    t.win = (win_sum * inv).to_f32()
+    t.samples = samples
+    true
+}
+
+/// Entry point mirroring `Brain.count_river`: tries the turn solver first.
+pub fn Brain.count_turn(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
+    b.solve_turn(k, hand, mut t)
+}

@@ -132,6 +132,8 @@ pub struct Status {
     /// When the last version passed, and when the one that runs was put in. 0: not known.
     pub updated: i64 = 0,
     pub running_since: i64 = 0,
+    /// True while an explicit `back` rollback is waiting or running, so `no-updates`/`no-trials` cannot deadlock it.
+    pub rollback: bool = false,
 }
 
 /// Fills the counters of an older file from its log.
@@ -272,6 +274,12 @@ priv fn Updater.rest(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio
     let offer = id_of(first_line("${u.at.next}/version")) ?? ""
     let no_updates = std.sys.Fs.exists("${u.at.data}/no-updates") ?? false
     if u.order() is .Some(o) {
+        if o.act == "check" {
+            // Force an immediate look on the next step.
+            u.s.looked = 0
+            u.note(now, "note", "Update check requested by the owner.")
+            return u.save()?
+        }
         if o.act == "auto" || o.act == "manual" {
             u.s.auto = o.act == "auto"
             return u.save()?
@@ -313,6 +321,7 @@ priv fn Updater.prepare(mut u: Updater, id: str, back: bool, now: i64) needs { s
     }
     u.s.from = live
     u.s.to = id.clone()
+    u.s.rollback = back
     // With nobody connected right now, as just after a start, one at least is waited for.
     u.s.before = if u.spares_bots() { 0 } else { std.num.max(u.table(now).0, 1) }
     u.s.seen_at = now
@@ -330,7 +339,7 @@ priv fn Updater.spares_bots(u: Updater) -> bool needs { std.sys.Fs } { same_bots
 priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
     let no_trials = std.sys.Fs.exists("${u.at.data}/no-trials") ?? false
     let no_updates = std.sys.Fs.exists("${u.at.data}/no-updates") ?? false
-    if no_trials || no_updates {
+    if !u.s.rollback && (no_trials || no_updates) {
         if u.pause_logged == 0 || now - u.pause_logged >= NOTED {
             let reason = if no_updates { "no-updates" } else { "no-trials" }
             std.sys.Stdio.eprintln("trial paused: ${u.at.data}/$reason present")
@@ -462,6 +471,7 @@ priv fn Updater.verdict(mut u: Updater, good: bool, why: str, now: i64) needs { 
     }
     prune(u.at.home, running(u.at.home), u.s.from)?
     u.s.kept = kept(u.at.home)
+    u.s.rollback = false
     u.enter("idle", now)
     u.save()?
 }

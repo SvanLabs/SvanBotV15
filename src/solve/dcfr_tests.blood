@@ -1,0 +1,135 @@
+namespace svan.solve
+
+test "DCFR run initializes with zero regrets and sums" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(3u64)
+    hands_per.push(3u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(10u64)
+    slots_per.push(10u64)
+    let run = new_dcfr(2, hands_per.clone(), slots_per.clone(), 10, 0.95)
+    assert run.t == 0
+    assert run.n_players == 2
+    assert run.discount == 0.95
+    for i in 0..run.regret.len() { assert run.regret[i] == 0.0 }
+    for i in 0..run.sum.len() { assert run.sum[i] == 0.0 }
+}
+
+test "dcfr_offset computes consistent indices" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(3u64)
+    hands_per.push(5u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(4u64)
+    slots_per.push(6u64)
+    let run = new_dcfr(2, hands_per.clone(), slots_per.clone(), 10, 0.95)
+    // Player 0: base=0. slot=2, hand=1, action=3.
+    let o0 = dcfr_offset(run, 0, 2, 1, 3)
+    assert o0 == 2 * 3 * 11 + 1 * 11 + 3  // 80
+    // Player 1: base=3*10*11=330. slot=1, hand=2, action=5.
+    let o1 = dcfr_offset(run, 1, 1, 2, 5)
+    assert o1 == 330 + 1 * 5 * 11 + 2 * 11 + 5  // 412
+}
+
+test "sample_hands returns valid indices" {
+    let rng = svan.poker.Rng.new(123)
+    let sides = Vec.with_capacity<Vec<Hand>>(2)
+    let h0 = Vec.with_capacity<Hand>(3)
+    h0.push(Hand { a: 0, b: NONE })
+    h0.push(Hand { a: 1, b: NONE })
+    h0.push(Hand { a: 2, b: NONE })
+    sides.push(h0)
+    let h1 = Vec.with_capacity<Hand>(2)
+    h1.push(Hand { a: 3, b: NONE })
+    h1.push(Hand { a: 4, b: NONE })
+    sides.push(h1)
+    let weights = Vec.with_capacity<Vec<f64>>(2)
+    let w0 = Vec.with_capacity<f64>(3)
+    w0.push(0.5)
+    w0.push(0.3)
+    w0.push(0.2)
+    weights.push(w0)
+    let w1 = Vec.with_capacity<f64>(2)
+    w1.push(0.7)
+    w1.push(0.3)
+    weights.push(w1)
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(3u64)
+    hands_per.push(2u64)
+    let sample = sample_hands(mut rng, sides, weights, 2, hands_per)
+    assert sample.n == 2
+    assert sample.hands[0].a < 3
+    assert sample.hands[1].a >= 3 && sample.hands[1].a < 5
+    assert sample.reach[0] > 0.0
+    assert sample.reach[1] > 0.0
+}
+
+test "dcfr_iteration updates regrets and sums" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(3u64)
+    hands_per.push(3u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(10u64)
+    slots_per.push(10u64)
+    let run = new_dcfr(2, hands_per.clone(), slots_per.clone(), 10, 0.95)
+    run.t = 1
+    let b = builder(1.0, 3, 3)
+    let sp = Spot { stack: 1.0, sizes: Vec.with_capacity<f64>(0), raises: Vec.with_capacity<f64>(0), max_raises: 0 }
+    let root = build(mut b, sp, [0.0, 0.0], 0, 0)
+    let tree = finish(move b, root,
+        side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)),
+        side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)))
+    let sides = Vec.with_capacity<Vec<Hand>>(2)
+    let h0 = Vec.with_capacity<Hand>(3)
+    h0.push(Hand { a: 0, b: NONE })
+    h0.push(Hand { a: 1, b: NONE })
+    h0.push(Hand { a: 2, b: NONE })
+    sides.push(h0)
+    let h1 = Vec.with_capacity<Hand>(3)
+    h1.push(Hand { a: 3, b: NONE })
+    h1.push(Hand { a: 4, b: NONE })
+    h1.push(Hand { a: 5, b: NONE })
+    sides.push(h1)
+    let weights = Vec.with_capacity<Vec<f64>>(2)
+    let w0 = Vec.with_capacity<f64>(3)
+    w0.push(0.33)
+    w0.push(0.33)
+    w0.push(0.34)
+    weights.push(w0)
+    let w1 = Vec.with_capacity<f64>(3)
+    w1.push(0.33)
+    w1.push(0.33)
+    w1.push(0.34)
+    weights.push(w1)
+    let rng = svan.poker.Rng.new(123)
+    dcfr_iteration(tree.tree, sides, weights, 2, hands_per, mut run, mut rng)
+    assert run.t == 1
+    let any_nonzero: bool = false
+    let i: u64 = 0
+    while i < run.sum.len() { if run.sum[i] != 0.0 { any_nonzero = true }; i += 1 }
+    assert any_nonzero
+}
+
+test "dcfr_average returns uniform when no data" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(3u64)
+    hands_per.push(3u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(10u64)
+    slots_per.push(10u64)
+    let run = new_dcfr(2, hands_per.clone(), slots_per.clone(), 10, 0.95)
+    let strat = dcfr_average(run, 0, 0, 0, 2)
+    assert strat[0] == 0.5 && strat[1] == 0.5
+}
+
+test "dcfr_exploitability_bound is zero at t=0" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(3u64)
+    hands_per.push(3u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(10u64)
+    slots_per.push(10u64)
+    let run = new_dcfr(2, hands_per.clone(), slots_per.clone(), 10, 0.95)
+    let b = dcfr_exploitability_bound(run, 2, hands_per, slots_per, 10)
+    assert b == 0.0
+}

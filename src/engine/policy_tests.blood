@@ -16,9 +16,41 @@ test "cell layout" {
     assert cell(0, 0) == 0
 }
 
+test "v1 remap keeps the new trait slots zero" {
+    // A 12-trait net padded into the 16-trait layout: the old twelve traits keep their
+    // weights, the four new ones start at zero. Copying the old output block too would
+    // leave the new slots holding misaligned old weights.
+    let v1: Vec<f32> = Vec.filled(13552, 1.0f32)
+    let text = ""
+    for v in v1 { text.push("$v\n") }
+    let .Some(net) = Policy.load(text) else { fail std.NotFound {} }
+    for r in 0..P2 + 1 {
+        for a in 0..ACTIONS {
+            for k in 0..TRAITS {
+                let got = net.w[PW3 + r * PO + cell(a, k)]
+                if k < 12 { assert got == 1.0 } else { assert got == 0.0 }
+            }
+        }
+    }
+}
+
+test "blocker traits distinct for ace suits" {
+    // As-Kx (ace of spades) vs Ad-Kx (ace of diamonds): ace-suit blocker differs.
+    let a = svan.poker.parse_cards("AsKd") ?? []
+    let b = svan.poker.parse_cards("AdKd") ?? []
+    let ta = traits(1, 0.5, 0.5, a[0], a[1])
+    let tb = traits(1, 0.5, 0.5, b[0], b[1])
+    assert ta != tb
+}
+
+test "paired-board blocker trait" {
+    let t = traits(1, 0.5, 0.5, 0, 0) // pocket pair (same rank)
+    assert t[14] == 1.0
+}
+
 test "choose sums to 1" {
-    let curve: [f32; 128] = [0.0f32; 128]
-    let t: [f32; 12] = [1.0f32, 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let curve: [f32; 192] = [0.0f32; 192]
+    let t: [f32; 16] = [1.0f32, 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
     let c = choose(curve, t, true, true)
     let s: f32 = 0.0
     for v in c { s += v }

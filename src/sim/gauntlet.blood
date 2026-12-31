@@ -1,0 +1,616 @@
+/// Fast 5-field 6-max Gauntlet benchmark using exact unit-weight two-layer AIVAT control
+/// variates (`svan.sim.arena`): Real, Rules, Balanced GTO-lite, Hunters (Maniac, Trapper,
+/// Folder, Caller, Punisher), and Champ (baseline B's own net).
+/// `blood run --release svan.sim.gauntlet.main -- data/hands.jsonl models/a models/b models/rival.net [seed] [scale] [live]`
+namespace svan.sim.gauntlet
+
+pub const BB: i32 = 20
+pub const STACK_100BB: i32 = 2000
+pub const STACK_250BB: i32 = 5000
+
+const BASE_REAL: u64 = 2000
+const BASE_RULES: u64 = 1500
+const BASE_BALANCED: u64 = 1500
+const BASE_HUNTERS: u64 = 1500
+const BASE_CHAMP: u64 = 1000
+
+/// Pure-Blood opponent archetypes for synthetic 6-max Gauntlet fields.
+@derive(Copy, Eq, Show)
+pub enum Archetype {
+    Balanced
+    Maniac
+    Trapper
+    Folder
+    Caller
+    Punisher
+}
+
+/// Which synthetic opponent mix fills seats 1..5.
+@derive(Copy, Eq, Show)
+pub enum FieldMode {
+    Balanced
+    Hunters
+    Champ
+}
+
+/// Summary statistics for one Gauntlet field (in bb/100).
+@derive(Copy, Show)
+pub struct FieldResult {
+    pub tables: u64
+    pub bb100: f64
+    pub se: f64
+    pub low: f64
+    pub high: f64
+    pub mde: f64
+    pub outcome: svan.sim.compare.Outcome
+    pub wall_ms: u64
+}
+
+/// Equal-weight overall Gauntlet verdict across all fields (in bb/100).
+@derive(Copy, Show)
+pub struct Summary {
+    pub total_tables: u64
+    pub bb100: f64
+    pub se: f64
+    pub low: f64
+    pub high: f64
+    pub mde: f64
+    pub passed: bool
+}
+
+/// Adds probability mass `w` to action `a`, redirecting illegal fold/raise to passive (1).
+fn add_act(mut p: [f32; 10], a: u64, w: f32, can_fold: bool, can_raise: bool) {
+    if w <= 0.0 { return }
+    let idx = if a == 0 && !can_fold { 1 } else if a >= 2 && !can_raise { 1 } else if a < 10 { a } else { 1 }
+    p[idx] += w
+}
+
+/// Normalizes `p` to sum to `1.0`, falling back to check/call (1) if empty.
+fn normalize(p: [f32; 10]) -> [f32; 10] {
+    let out = p
+    let sum: f32 = 0.0
+    for i in 0..10u64 {
+        if out[i] < 0.0 { out[i] = 0.0 }
+        sum += out[i]
+    }
+    if sum <= 1.0e-7 {
+        let fb: [f32; 10] = [0.0f32; 10]
+        fb[1] = 1.0
+        return fb
+    }
+    let inv = 1.0 / sum
+    for i in 0..10u64 { out[i] *= inv }
+    out
+}
+
+/// Clockwise distance from button: 0 BTN, 1 SB, 2 BB, 3 UTG, 4 HJ, 5 CO in 6-max.
+fn pos_from_button(t: svan.poker.Table) -> u64 {
+    (t.actor + t.n - t.button) % t.n
+}
+
+/// First-in preflop opening width by 6-max seat (distance from button).
+fn open_width(pos: u64) -> f32 {
+    if pos == 0 { 0.44 }
+    else if pos == 1 { 0.42 }
+    else if pos == 2 { 0.55 }
+    else if pos == 3 { 0.17 }
+    else if pos == 4 { 0.22 }
+    else { 0.29 }
+}
+
+/// Balanced GTO-lite preflop distribution.
+fn balanced_preflop(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let t = k.g.t
+    let u = k.now[hand]
+    let hi = std.num.max(combos.a[hand] >> 2, combos.b[hand] >> 2)
+    let suited = (combos.a[hand] & 3) == (combos.b[hand] & 3)
+    let pos = pos_from_button(t)
+    let can_fold = t.to_call() > 0
+    let can_raise = t.can_raise()
+    let blocker = hi == 12 || suited
+    if t.raises == 0 {
+        let w = open_width(pos)
+        if t.limpers > 0 {
+            if u >= 0.76 { add_act(mut p, 6, 1.0, can_fold, can_raise) }
+            else if u >= 0.46 || (pos == 2 && !can_fold) { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+            else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+            return normalize(p)
+        }
+        if u >= 1.0 - w {
+            add_act(mut p, if pos == 1 { 6 } else { 5 }, 0.90, can_fold, can_raise)
+            add_act(mut p, 1, 0.10, can_fold, can_raise)
+        } else if pos == 1 && u >= 0.48 {
+            add_act(mut p, 1, 0.50, can_fold, can_raise)
+            add_act(mut p, 0, 0.50, can_fold, can_raise)
+        } else {
+            add_act(mut p, 0, 1.0, can_fold, can_raise)
+        }
+        return normalize(p)
+    }
+    if t.raises == 1 {
+        let polar_bluff = u >= 0.78 && u < 0.82 && blocker
+        let defend = if pos == 2 { 0.45 } else if pos == 0 { 0.65 } else { 0.72 }
+        if u >= 0.94 { add_act(mut p, 6, 1.0, can_fold, can_raise) }
+        else if polar_bluff {
+            add_act(mut p, 6, 0.55, can_fold, can_raise)
+            add_act(mut p, 1, 0.45, can_fold, can_raise)
+        } else if u >= defend { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+        else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+        return normalize(p)
+    }
+    if u >= 0.975 { add_act(mut p, 7, 1.0, can_fold, can_raise) }
+    else if u >= 0.84 && hi == 12 {
+        add_act(mut p, 7, 0.20, can_fold, can_raise)
+        add_act(mut p, 1, 0.80, can_fold, can_raise)
+    } else if u >= 0.86 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+    normalize(p)
+}
+
+/// Balanced GTO-lite postflop distribution (MDF defense, polarized value + exact bluff ratio).
+fn balanced_postflop(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let t = k.g.t
+    let u = k.now[hand]
+    let draw = std.f32.max(k.best[hand] - u, 0.0)
+    let hi = std.num.max(combos.a[hand] >> 2, combos.b[hand] >> 2)
+    let call = t.to_call().to_f32()
+    let pot = std.f32.max(t.pot.to_f32(), 1.0)
+    let can_fold = call > 0.0
+    let can_raise = t.can_raise()
+    let size_idx: u64 = if t.street == 3 { 6 } else if t.street == 2 { 5 } else { 4 }
+    let bet_frac: f32 = if size_idx == 6 { 0.95 } else if size_idx == 5 { 0.67 } else { 0.50 }
+    if !can_fold {
+        let value_cut: f32 = if t.street == 3 { 0.80 } else { 0.74 }
+        let bluff_ratio = bet_frac / (1.0 + bet_frac)
+        if u >= value_cut {
+            add_act(mut p, size_idx, 0.80, can_fold, can_raise)
+            add_act(mut p, 1, 0.20, can_fold, can_raise)
+        } else if draw >= 0.10 || (hi == 12 && u < 0.40) {
+            add_act(mut p, size_idx, bluff_ratio, can_fold, can_raise)
+            add_act(mut p, 1, 1.0 - bluff_ratio, can_fold, can_raise)
+        } else {
+            add_act(mut p, 1, 1.0, can_fold, can_raise)
+        }
+        return normalize(p)
+    }
+    let mdf = std.f32.min(std.f32.max(pot / (pot + call), 0.15), 0.92)
+    let again = t.raises.to_f32() * 0.04
+    let defend_cut = std.f32.min(1.0 - mdf + again, 0.96)
+    if u >= 0.92 && t.raises < 3 {
+        add_act(mut p, size_idx, 0.75, can_fold, can_raise)
+        add_act(mut p, 1, 0.25, can_fold, can_raise)
+    } else if draw >= 0.12 && t.street < 3 && t.raises < 2 {
+        add_act(mut p, size_idx, 0.35, can_fold, can_raise)
+        add_act(mut p, 1, 0.65, can_fold, can_raise)
+    } else if u >= defend_cut {
+        add_act(mut p, 1, 1.0, can_fold, can_raise)
+    } else {
+        add_act(mut p, 0, 1.0, can_fold, can_raise)
+    }
+    normalize(p)
+}
+
+/// Balanced positional 6-max GTO-lite policy returning an exact legal distribution summing to 1.0.
+pub fn balanced_probs(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) -> [f32; 10] {
+    if k.g.t.street == 0 { balanced_preflop(k, hand, combos) }
+    else { balanced_postflop(k, hand, combos) }
+}
+
+fn maniac_probs(k: svan.engine.Track, hand: u64) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let t = k.g.t
+    let u = k.now[hand]
+    let can_fold = t.to_call() > 0
+    let can_raise = t.can_raise()
+    if t.street == 0 {
+        let cut: f32 = if t.raises == 0 { 0.40 } else if t.raises == 1 { 0.75 } else { 0.85 }
+        if u >= cut {
+            add_act(mut p, 9, 0.06, can_fold, can_raise)
+            add_act(mut p, 7, 0.44, can_fold, can_raise)
+            add_act(mut p, 6, 0.50, can_fold, can_raise)
+        } else if u >= 0.28 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+        else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+        return normalize(p)
+    }
+    if u >= 0.55 && t.raises < 3 {
+        add_act(mut p, 9, 0.06, can_fold, can_raise)
+        add_act(mut p, 7, 0.44, can_fold, can_raise)
+        add_act(mut p, 6, 0.50, can_fold, can_raise)
+    } else if !can_fold {
+        add_act(mut p, 6, 0.35, can_fold, can_raise)
+        add_act(mut p, 1, 0.65, can_fold, can_raise)
+    } else if u >= 0.30 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+    normalize(p)
+}
+
+fn trapper_probs(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) -> [f32; 10] {
+    let t = k.g.t
+    let u = k.now[hand]
+    let can_fold = t.to_call() > 0
+    let can_raise = t.can_raise()
+    if (t.street == 1 || t.street == 2) && u >= 0.90 {
+        let p: [f32; 10] = [0.0f32; 10]
+        add_act(mut p, 1, 1.0, can_fold, can_raise)
+        return normalize(p)
+    }
+    if t.street == 3 && u >= 0.85 {
+        let p: [f32; 10] = [0.0f32; 10]
+        add_act(mut p, 7, 1.0, can_fold, can_raise)
+        return normalize(p)
+    }
+    balanced_probs(k, hand, combos)
+}
+
+fn folder_probs(k: svan.engine.Track, hand: u64) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let t = k.g.t
+    let u = k.now[hand]
+    let call = t.to_call()
+    let bb = std.num.max(t.big_blind, 1)
+    let can_fold = call > 0
+    let can_raise = t.can_raise()
+    if t.street == 0 && !can_fold {
+        add_act(mut p, 1, 1.0, can_fold, can_raise)
+        return normalize(p)
+    }
+    if t.street == 0 && call <= bb {
+        if u >= 0.18 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+        else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+        return normalize(p)
+    }
+    if !can_fold {
+        if u >= 0.95 {
+            add_act(mut p, 4, 0.30, can_fold, can_raise)
+            add_act(mut p, 1, 0.70, can_fold, can_raise)
+        } else { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+        return normalize(p)
+    }
+    // Folds 60% vs small bets, 75% vs medium, 90% vs >120bb/>250bb pressure.
+    let big_pot = t.high > 120 * bb || call > 120 * bb
+    let fold_cut: f32 = if big_pot { 0.90 } else if call > bb * 6 { 0.75 } else { 0.60 }
+    if u >= fold_cut { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+    normalize(p)
+}
+
+fn caller_probs(k: svan.engine.Track, hand: u64) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let t = k.g.t
+    let u = k.now[hand]
+    let can_fold = t.to_call() > 0
+    let can_raise = t.can_raise()
+    if u >= 0.95 && t.raises < 2 {
+        add_act(mut p, 5, 0.85, can_fold, can_raise)
+        add_act(mut p, 1, 0.15, can_fold, can_raise)
+        return normalize(p)
+    }
+    let stay: f32 = if t.street == 0 { 0.35 } else if t.to_call() > t.pot { 0.40 } else { 0.25 }
+    if !can_fold || u >= stay { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+    normalize(p)
+}
+
+fn punisher_probs(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) -> [f32; 10] {
+    let p: [f32; 10] = [0.0f32; 10]
+    let t = k.g.t
+    let u = k.now[hand]
+    let can_fold = t.to_call() > 0
+    let can_raise = t.can_raise()
+    if t.street == 0 && t.raises == 0 && t.limpers > 0 && u >= 0.50 {
+        add_act(mut p, 7, 1.0, can_fold, can_raise)
+        return normalize(p)
+    }
+    if t.street == 0 && t.raises == 1 && u >= 0.86 {
+        add_act(mut p, 7, 1.0, can_fold, can_raise)
+        return normalize(p)
+    }
+    balanced_probs(k, hand, combos)
+}
+
+/// Action probability distribution for any pure-Blood Gauntlet archetype.
+pub fn hunter_probs(arch: Archetype, k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) -> [f32; 10] {
+    match arch {
+        .Balanced => balanced_probs(k, hand, combos)
+        .Maniac => maniac_probs(k, hand)
+        .Trapper => trapper_probs(k, hand, combos)
+        .Folder => folder_probs(k, hand)
+        .Caller => caller_probs(k, hand)
+        .Punisher => punisher_probs(k, hand, combos)
+    }
+}
+
+/// Action distribution for baseline B's `own.net` (falls back to `policy.net` if `own` is `None`).
+fn champ_probs(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, seat: u64) -> [f32; 10] {
+    if b.own is .Some(own) {
+        let h1: [f32; 64] = [0.0f32; 64]
+        let h2: [f32; 48] = [0.0f32; 48]
+        let look = svan.engine.company(k.g.t, k.looks, seat)
+        let curve = own.run(svan.engine.inputs(k.g, k.view, look), mut h1, mut h2)
+        let tr = svan.engine.traits(k.g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
+        return svan.engine.choose(curve, tr, k.g.t.to_call() > 0, k.g.t.can_raise())
+    }
+    svan.sim.arena.stand_in_probs(b, k, hand, k.push.view_of())
+}
+
+const HUNTERS: [Archetype; 5] = [
+    Archetype.Maniac,
+    Archetype.Trapper,
+    Archetype.Folder,
+    Archetype.Caller,
+    Archetype.Punisher,
+]
+
+fn seat_archetype(mode: FieldMode, seat: u64, seed: u64) -> Archetype {
+    if mode is .Hunters {
+        return HUNTERS[((seat - 1) + (seed / 6)) % 5]
+    }
+    Archetype.Balanced
+}
+
+fn synthetic_table(seed: u64) -> svan.poker.Table {
+    let stack = if seed % 2 == 0 { STACK_100BB } else { STACK_250BB }
+    let button = seed % 6
+    let stacks: [i32; 6] = [stack; 6]
+    let posts: [i32; 6] = [0i32; 6]
+    posts[(button + 1) % 6] = BB / 2
+    posts[(button + 2) % 6] = BB
+    svan.poker.Table.deal(stacks[0..6], posts[0..6], button, BB)
+}
+
+/// Exact chance CV delta across a street transition `st -> st + 1` (never peeks ahead).
+fn chance_delta(t: svan.poker.Table, hero: u64, masks: [u64; 6], deck: [u8; 52], used_all: u64, evals: [[u32; 6]]) -> f64 {
+    let st = t.street
+    if st == 0 {
+        let board3 = svan.poker.set_of(deck[0..3])
+        let (_, flop_ev) = svan.sim.arena.exact_turn_pair_ev(t, hero, masks, board3, 255, used_all)
+        return flop_ev - svan.sim.arena.payout_from_evals(t, hero, evals)
+    }
+    if st == 1 {
+        let board3 = svan.poker.set_of(deck[0..3])
+        let (turn_ev, flop_ev) = svan.sim.arena.exact_turn_pair_ev(t, hero, masks, board3, deck[3], used_all)
+        return turn_ev - flop_ev
+    }
+    let board4 = svan.poker.set_of(deck[0..4])
+    let board5 = svan.poker.set_of(deck[0..5])
+    svan.sim.arena.payout_at(t, hero, masks, board5) - svan.sim.arena.exact_river_ev(t, hero, masks, board4, used_all)
+}
+
+fn early_all_in_ev(t: svan.poker.Table, hero: u64, masks: [u64; 6], seen: u64, used_all: u64, mut rng: svan.poker.Rng) -> f64 {
+    let st = t.street
+    if st == 2 {
+        return t.stack[hero].to_f64() + svan.sim.arena.exact_river_ev(t, hero, masks, seen, used_all)
+    }
+    if st == 1 {
+        let (_, flop_ev) = svan.sim.arena.exact_turn_pair_ev(t, hero, masks, seen, 255, used_all)
+        return t.stack[hero].to_f64() + flop_ev
+    }
+    let sum: f64 = 0.0
+    for _ in 0..200u64 {
+        let board = seen
+        while board.popcount() < 5 {
+            let m = svan.poker.card_bit(rng.below(52).to_u8())
+            if used_all & m == 0 && board & m == 0 { board |= m }
+        }
+        sum += svan.sim.arena.payout_at(t, hero, masks, board)
+    }
+    t.stack[hero].to_f64() + sum / 200.0
+}
+
+/// Plays one 6-max synthetic table (alternating 100bb/250bb, button `seed % 6`, hero seat 0)
+/// with exact unit-weight two-layer AIVAT control variates. Returns hero net chips.
+pub fn play_arch_aivat_with(hero_b: svan.engine.Brain, base_b: svan.engine.Brain, mode: FieldMode, effort: svan.engine.Effort, seed: u64, idx: svan.engine.AtlasIndex, raw: [u8]) -> f32 {
+    let t0 = synthetic_table(seed)
+    let rng = svan.poker.Rng.new(seed)
+    let deck: [u8; 52] = [0u8; 52]
+    for i in 0..52u64 { deck[i] = i.to_u8() }
+    for i in 0..17u64 {
+        let j = i + rng.below(52 - i)
+        let c = deck[i]
+        deck[i] = deck[j]
+        deck[j] = c
+    }
+    let hands: [u64; 6] = [0u64; 6]
+    let masks: [u64; 6] = [0u64; 6]
+    let used_all: u64 = 0
+    for i in 0..6u64 {
+        hands[i] = hero_b.combos.of(deck[5 + i * 2], deck[6 + i * 2])
+        masks[i] = hero_b.combos.mask[hands[i]]
+        used_all |= masks[i]
+    }
+    let dice: [svan.poker.Rng; 6] = [rng; 6]
+    for i in 0..6u64 { dice[i] = svan.poker.Rng.new(rng.next()) }
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = svan.engine.Track.new(hero_b, t0, looks, rng.next())
+    let start = t0.stack[0] + t0.street_in[0]
+    let mc_rng = svan.poker.Rng.new(seed ^ 0x517c_c1b7_2722_0a95 ^ 0xA17A_7002)
+    let evals = svan.sim.arena.build_street_evals(k.g.t, masks, 0, used_all, mut mc_rng)
+    let adj: f64 = 0.0
+    loop {
+        if k.g.t.won_early() { break }
+        let i = k.g.t.actor
+        if i == k.g.t.n {
+            let st = k.g.t.street
+            if st == 3 { break }
+            if k.g.t.active_count() <= 1 {
+                let ev_all = early_all_in_ev(k.g.t, 0, masks, k.seen, used_all, mut rng)
+                return (ev_all - start.to_f64() - adj).to_f32()
+            }
+            if k.g.t.live(0) { adj += chance_delta(k.g.t, 0, masks, deck, used_all, evals) }
+            k.street_with(hero_b, deck[0..st + 3], 24, idx, raw)
+            if k.g.t.live(0) {
+                evals = svan.sim.arena.build_street_evals(k.g.t, masks, k.seen, used_all, mut mc_rng)
+            }
+            continue
+        }
+        let did: (u64, i32) = (0, 0)
+        if i == 0 {
+            let th = hero_b.think_atlas(k, hands[0], effort, dice[0].next(), idx, raw)
+            did = if th.best < 2 { (th.best, 0) } else { (2, th.to[th.best]) }
+        } else {
+            let p = if mode is .Champ {
+                champ_probs(base_b, k, hands[i], i)
+            } else {
+                hunter_probs(seat_archetype(mode, i, seed), k, hands[i], hero_b.combos)
+            }
+            let act = svan.engine.draw(p, dice[i].unit())
+            if k.g.t.live(0) { adj += svan.sim.arena.action_cv(k.g.t, 0, start, p, act, evals) }
+            did = if act > 1 { (2, svan.engine.size_to(k.g.t, act - 2)) } else { (act, 0) }
+        }
+        k.act(hero_b, did.0, did.1)
+    }
+    let board = svan.poker.set_of(deck[0..5])
+    let payout = svan.sim.arena.payout_at(k.g.t, 0, masks, board)
+    (k.g.t.stack[0].to_f64() + payout - start.to_f64() - adj).to_f32()
+}
+
+/// Converts paired chip differences (scaled to bb/100) into a `FieldResult`.
+pub fn judge_field(diffs_bb100: [f32], wall_ms: u64) -> FieldResult {
+    let v = svan.sim.compare.judge(diffs_bb100)
+    FieldResult {
+        tables: v.tables,
+        bb100: v.mean,
+        se: v.error,
+        low: v.low,
+        high: v.high,
+        mde: svan.sim.compare.sees(v),
+        outcome: v.outcome,
+        wall_ms,
+    }
+}
+
+/// Equal-weight summary across all fields. Passes iff overall `low > 0` and no field has `high < 0`.
+pub fn summarize(fields: [FieldResult]) -> Summary {
+    if fields.is_empty() {
+        return Summary { total_tables: 0, bb100: 0.0, se: 0.0, low: 0.0, high: 0.0, mde: 0.0, passed: false }
+    }
+    let n = fields.len().to_f64()
+    let total_tables: u64 = 0
+    let sum_mean: f64 = 0.0
+    let sum_var: f64 = 0.0
+    let no_loss = true
+    for f in fields {
+        total_tables += f.tables
+        sum_mean += f.bb100
+        sum_var += f.se * f.se
+        if f.high < 0.0 { no_loss = false }
+    }
+    let bb100 = sum_mean / n
+    let se = std.f64.sqrt(sum_var) / n
+    let low = bb100 - 1.96 * se
+    let high = bb100 + 1.96 * se
+    let mde = 2.80 * se
+    Summary { total_tables, bb100, se, low, high, mde, passed: low > 0.0 && no_loss }
+}
+
+fn scaled_count(base: u64, scale: u64) -> u64 {
+    std.num.max(base * scale / 100, svan.sim.compare.MIN_TABLES)
+}
+
+fn format_bb100(x: f64) -> str {
+    let scaled = (x * 100.0).to_i64()
+    let neg = scaled < 0
+    let mag = if neg { -scaled } else { scaled }
+    let whole = mag / 100
+    let frac = mag % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "${if neg { "-" } else { "" }}$whole.$pad$frac"
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let out: str = ""
+    if s.len() < width {
+        for _ in 0..(width - s.len()) { out.push(" ") }
+    }
+    out.push(s)
+    out
+}
+
+fn print_row(name: str, r: FieldResult) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${pad_left(name, 10)} | ${pad_left("${r.tables}", 6)} | ${pad_left(format_bb100(r.bb100), 8)} | ${pad_left(format_bb100(r.se), 6)} | [${pad_left(format_bb100(r.low), 8)}, ${pad_left(format_bb100(r.high), 8)}] | ${pad_left(format_bb100(r.mde), 6)} | ${r.outcome} | ${r.wall_ms} ms\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+fn run_arena_field(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, all: [svan.sim.arena.Setup], crowd: svan.sim.arena.Crowd, effort: svan.engine.Effort, count: u64, seed_base: u64, a_atlas: bool, b_atlas: bool, f_atlas: bool, idx: svan.engine.AtlasIndex, raw: [u8]) -> FieldResult needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = []
+    for i in 0..count { jobs.push(seed_base + i) }
+    let t0 = std.perf.now_ns()
+    let diffs = std.tasks.par_map_dynamic(jobs, 8, { s =>
+        let setup = all[s * 7919 % all.len()]
+        let bb = std.f64.max(setup.t.big_blind.to_f64(), 1.0)
+        let d = svan.sim.compare.difference_aivat_on(a, b, field, setup, crowd, effort, effort, s, a_atlas, b_atlas, f_atlas, idx, raw, true, false)
+        (d.to_f64() * 100.0 / bb).to_f32()
+    })
+    judge_field(diffs, (std.perf.now_ns() - t0) / 1000000)
+}
+
+fn run_synth_field(a: svan.engine.Brain, b: svan.engine.Brain, mode: FieldMode, effort: svan.engine.Effort, count: u64, seed_base: u64, a_atlas: bool, b_atlas: bool, idx: svan.engine.AtlasIndex, raw: [u8]) -> FieldResult needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = []
+    for i in 0..count { jobs.push(seed_base + i) }
+    let t0 = std.perf.now_ns()
+    let diffs = std.tasks.par_map_dynamic(jobs, 8, { s =>
+        let a_idx = if a_atlas { idx } else { svan.engine.AtlasIndex.empty() }
+        let a_raw = if a_atlas { raw } else { b"" }
+        let b_idx = if b_atlas { idx } else { svan.engine.AtlasIndex.empty() }
+        let b_raw = if b_atlas { raw } else { b"" }
+        let wa = play_arch_aivat_with(a, b, mode, effort, s, a_idx, a_raw)
+        let wb = play_arch_aivat_with(b, b, mode, effort, s, b_idx, b_raw)
+        ((wa - wb).to_f64() * 100.0 / BB.to_f64()).to_f32()
+    })
+    judge_field(diffs, (std.perf.now_ns() - t0) / 1000000)
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.write_out("usage: gauntlet <hands.jsonl> <build_a> <build_b> <rival.net> [seed] [scale] [live]\n")?
+        return
+    }
+    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let a = svan.sim.compare.build(args[1])?
+    let b = svan.sim.compare.build(args[2])?
+    if a.own.is_none() || b.own.is_none() {
+        std.sys.Stdio.write_out("Both folders need an own.net beside policy.net: nothing was measured.\n")?
+        return
+    }
+    let field = svan.sim.arena.load_brain(args[3].split(",")[0])?
+    let a_atlas = svan.sim.compare.wants_atlas(args[1])
+    let b_atlas = svan.sim.compare.wants_atlas(args[2])
+    let f_atlas = args[3].ends_with(",atlas")
+    let (idx, map) = (if a_atlas || b_atlas || f_atlas { svan.engine.Atlas.keep(a.combos, "target/atlas.bin")? } else { svan.engine.Atlas.empty() }).into_parts()
+    defer { std.ReadMap.close(move map) ?? () }
+    let raw = map.view_of()
+    let seed = if args.len() > 4 { std.num.parse_u64(args[4]) ?? 1 } else { 1 }
+    let scale = if args.len() > 5 { std.num.parse_u64(args[5]) ?? 100 } else { 100 }
+    let live = args.len() > 6 && args[6] == "live"
+    let effort = if live { svan.engine.Effort { boards: 48, samples: 1200, runs: 8 } } else { svan.engine.Effort { boards: 24, samples: 192, runs: 4 } }
+    let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))
+    if all.is_empty() {
+        std.sys.Stdio.write_out("No playable tables found.\n")?
+        return
+    }
+    let t_all = std.perf.now_ns()
+    let r_real = run_arena_field(a, b, field, all, .Real, effort, scaled_count(BASE_REAL, scale), seed * 100000 + 10000, a_atlas, b_atlas, f_atlas, idx, raw)
+    let r_rules = run_arena_field(a, b, field, all, .Rules, effort, scaled_count(BASE_RULES, scale), seed * 100000 + 20000, a_atlas, b_atlas, f_atlas, idx, raw)
+    let r_bal = run_synth_field(a, b, .Balanced, effort, scaled_count(BASE_BALANCED, scale), seed * 100000 + 30000, a_atlas, b_atlas, idx, raw)
+    let r_hunt = run_synth_field(a, b, .Hunters, effort, scaled_count(BASE_HUNTERS, scale), seed * 100000 + 40000, a_atlas, b_atlas, idx, raw)
+    let r_champ = run_synth_field(a, b, .Champ, effort, scaled_count(BASE_CHAMP, scale), seed * 100000 + 50000, a_atlas, b_atlas, idx, raw)
+    let results: [FieldResult; 5] = [r_real, r_rules, r_bal, r_hunt, r_champ]
+    let sum = summarize(results[0..5])
+    let total_ms = (std.perf.now_ns() - t_all) / 1000000
+    std.sys.Stdio.write_out("     field | tables |   bb/100 |     se |              95% CI |    mde | outcome | time\n")?
+    print_row("real", r_real)?
+    print_row("rules", r_rules)?
+    print_row("balanced", r_bal)?
+    print_row("hunters", r_hunt)?
+    print_row("champ", r_champ)?
+    let ov = "   OVERALL | ${pad_left("${sum.total_tables}", 6)} | ${pad_left(format_bb100(sum.bb100), 8)} | ${pad_left(format_bb100(sum.se), 6)} | [${pad_left(format_bb100(sum.low), 8)}, ${pad_left(format_bb100(sum.high), 8)}] | ${pad_left(format_bb100(sum.mde), 6)} | ${if sum.passed { "PASS" } else { "FAIL" }} | $total_ms ms\n"
+    std.sys.Stdio.write_out(ov)?
+    std.sys.Stdio.write_out("GAUNTLET: ${if sum.passed { "PASS" } else { "FAIL" }}\n")?
+}

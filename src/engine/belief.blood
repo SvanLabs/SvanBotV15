@@ -126,6 +126,7 @@ pub fn Combos.promise(c: Combos, board: u64, runs: u64, mut r: svan.poker.Rng) -
         let o = c.made(full)
         let i = o.dead
         let all = (COMBOS - o.dead).to_f32()
+        if all <= 0.0 { continue }
         while i < COMBOS {
             let j = i
             while j < COMBOS && o.score[j] == o.score[i] { j += 1 }

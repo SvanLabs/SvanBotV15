@@ -188,6 +188,7 @@ priv fn line_time_bytes(line: [u8]) -> i64 {
                     let val: i64 = 0
                     let any = false
                     while j < line.len && line[j] >= 48 && line[j] <= 57 {
+                        if val > (std.i64.MAX - 9) / 10 { return 0 }
                         val = val * 10 + (line[j] - 48).to_i64()
                         if val > 9_223_372_036_854 { return 0 }
                         any = true

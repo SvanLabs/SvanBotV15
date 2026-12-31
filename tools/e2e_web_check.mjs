@@ -482,6 +482,16 @@ try {
     assert(!setupRaw.includes(FAKE_KEY_ALPHA) && !setupRaw.includes(FAKE_KEY_BETA), "bot key leaked in /api/setup");
     assert(setupRaw.includes("SvanAlpha") && setupRaw.includes("SvanBeta"), "expected bot names in /api/setup");
 
+    // Verify unsaved form edits survive repeated redraws (SSE ticks) without refetching /api/setup.
+    await js(`(() => {
+      document.getElementById("setup-workers").value = "7";
+      redraw(); drawSetup();
+      return true;
+    })()`);
+    await wait(250);
+    const keptEdit = await js(`document.getElementById("setup-workers").value`);
+    assert(keptEdit === "7", `expected unsaved setup-workers edit '7' to survive redraw, got '${keptEdit}'`);
+
     await js(`(() => {
       document.querySelector('#setup-profiles button[data-profile="dedicated"]').click();
       document.getElementById("setup-workers").value = "4";

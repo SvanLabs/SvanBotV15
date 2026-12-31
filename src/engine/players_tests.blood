@@ -49,14 +49,52 @@ test "the book survives a save and a load" {
     let s = Stats.new()
     s.hands = 7.0
     for _ in 0..4 { s.count(BET_FLOP, 1.0) }
+    for _ in 0..3 { s.count(OPEN_EP, 1.0) }
+    for _ in 0..2 { s.count(CBET, 1.0) }
+    for _ in 0..5 { s.count(SHOW_STRENGTH, 0.7) }
+    s.count(CHECK_RAISE, 1.0)
+    s.count(OVERBET, 1.0)
+    s.count(RERAISE_LP, 1.0)
+    s.hands = 7.0
     b.put("bob", s)
     b.know("bob", Lean.new())
     let text = b.save()
+    assert text.starts_with("svan book 2\n")
     let back = Book.load(text)
     assert back.len() == 1
-    assert back.get("bob").hands == 7.0
-    assert back.get("bob").hit[BET_FLOP] == s.hit[BET_FLOP]
+    let got = back.get("bob")
+    assert got.hands == 7.0
+    for h in 0..STATS {
+        assert got.hit[h] == s.hit[h]
+        assert got.had[h] == s.had[h]
+    }
     assert back.save() == text
+}
+
+test "context habits fall back to the habit they refine" {
+    let s = Stats.new()
+    assert std.f32.abs(s.rate(OPEN_EP) - s.rate(OPEN)) < 1.0e-6
+    assert std.f32.abs(s.rate(CBET) - s.rate(BET_FLOP)) < 1.0e-6
+    assert std.f32.abs(s.rate(SHOW_STRENGTH) - 0.5) < 1.0e-6
+    for _ in 0..10 { s.count(OPEN_EP, 1.0) }
+    assert s.rate(OPEN_EP) > s.rate(OPEN)
+    assert std.f32.abs(s.rate(OPEN_LP) - s.rate(OPEN)) < 1.0e-6
+    for _ in 0..20 { s.count(SHOW_STRENGTH, 1.0) }
+    assert s.shown_residual() > 0.1
+}
+
+test "a version 1 book loads cleanly and keeps its counts" {
+    let line = "svan book 1\nold\t7 1 2"
+    for _ in 1..HABITS { line.push(" 1 2") }
+    line.push("\n")
+    assert Book.sound(line)
+    let old = Book.load(line)
+    assert old.len() == 1
+    let s = old.get("old")
+    assert s.hands == 7.0 && s.hit[ENTER] == 1.0 && s.had[ENTER] == 2.0
+    assert s.had[OPEN_EP] == 0.0 && s.hit[SHOW_STRENGTH] == 0.0
+    assert std.f32.abs(s.rate(OPEN_EP) - s.rate(OPEN)) < 1.0e-6
+    assert old.save().starts_with("svan book 2\n")
 }
 
 test "a bad book gives an empty book" {
@@ -89,7 +127,7 @@ test "a damaged book is told from a whole one, and never yields a wrong number" 
     assert Book.sound(Book.new().save())
     assert !Book.sound("")
     assert !Book.sound("\n\n\n")
-    assert !Book.sound(text.replace("svan book 1", "svan book 2"))
+    assert !Book.sound(text.replace("svan book 2", "svan book 3"))
     assert !Book.sound(text[0..text.len() - 1])
     for wrong in ["nan", "inf", "-1", "1e38", "x"] {
         assert Book.load(text.replace("alice\t7", "alice\t$wrong")).len() == 0
@@ -153,6 +191,8 @@ test "Book.decay halves counts, hands, recent counters, and lean evidence" {
     s.had[ENTER] = 16.0
     s.hit_new[ENTER] = 4.0
     s.had_new[ENTER] = 6.0
+    s.hit[CBET] = 3.0
+    s.had[CBET] = 8.0
     b.put("alice", s)
     let l = Lean.new()
     l.base_sure[0] = 10.0
@@ -162,6 +202,7 @@ test "Book.decay halves counts, hands, recent counters, and lean evidence" {
     let got = b.get("alice")
     assert got.hands == 10.0 && got.hit[ENTER] == 4.0 && got.had[ENTER] == 8.0
     assert got.hit_new[ENTER] == 2.0 && got.had_new[ENTER] == 3.0
+    assert got.hit[CBET] == 1.5 && got.had[CBET] == 4.0
     assert b.lean("alice").evidence() == 5.0
     assert b.lean("alice").grow_sure[0] == 2.0
     // Clamps negative/huge factors safely.

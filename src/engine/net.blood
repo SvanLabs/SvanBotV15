@@ -128,11 +128,34 @@ fn rows56(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], cou
     std.simd.f32x8.store_slice(s6, mut out, at + 48)
 }
 
+/// out[at..at + 32] = bias + the sum of the rows of `w` picked by `on`, each times its `x`.
+@inline(always)
+fn rows32(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], count: u64, mut out: [f32], at: u64) {
+    let from = w[bias + at..bias + at + 32]
+    let s0 = std.simd.f32x8.load_slice(from, 0)
+    let s1 = std.simd.f32x8.load_slice(from, 8)
+    let s2 = std.simd.f32x8.load_slice(from, 16)
+    let s3 = std.simd.f32x8.load_slice(from, 24)
+    for c in 0..count {
+        let i = on[c].to_u64()
+        let v = std.simd.f32x8.splat(x[i])
+        let r = w[rows + i * wide + at..rows + i * wide + at + 32]
+        s0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 0), s0)
+        s1 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 8), s1)
+        s2 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 16), s2)
+        s3 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 24), s3)
+    }
+    std.simd.f32x8.store_slice(s0, mut out, at + 0)
+    std.simd.f32x8.store_slice(s1, mut out, at + 8)
+    std.simd.f32x8.store_slice(s2, mut out, at + 16)
+    std.simd.f32x8.store_slice(s3, mut out, at + 24)
+}
+
 /// out[0..120] += c[0..120] using 15 AVX2 vector adds.
 @inline(always)
-fn add120(mut out: [f32], c: [f32]) {
+fn add192(mut out: [f32], c: [f32]) {
     let k: u64 = 0
-    while k < 120 {
+    while k < 192 {
         let sum = std.simd.f32x8.add(std.simd.f32x8.load_slice(out, k), std.simd.f32x8.load_slice(c, k))
         std.simd.f32x8.store_slice(sum, mut out, k)
         k += 8
@@ -141,10 +164,10 @@ fn add120(mut out: [f32], c: [f32]) {
 
 /// out[0..120] *= s using 15 AVX2 vector multiplies.
 @inline(always)
-fn scale120(mut out: [f32], s: f32) {
+fn scale192(mut out: [f32], s: f32) {
     let v = std.simd.f32x8.splat(s)
     let k: u64 = 0
-    while k < 120 {
+    while k < 192 {
         let prod = std.simd.f32x8.mul(std.simd.f32x8.load_slice(out, k), v)
         std.simd.f32x8.store_slice(prod, mut out, k)
         k += 8

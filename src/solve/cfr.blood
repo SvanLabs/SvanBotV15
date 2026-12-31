@@ -211,6 +211,31 @@ pub fn build(mut b: Builder, sp: Spot, put: [f64; 2], actor: u64, raised: u64) -
     play(mut b, actor, kids, put)
 }
 
+/// A decision in the middle of a round whose raises are given, as what the actor then has in this
+/// round (`tos`, rising, above what the other has in). The rest of the tree is built as usual. Its
+/// children are a fold when there is a bet to face, then the call or check, then the raises.
+pub fn build_to(mut b: Builder, sp: Spot, put: [f64; 2], actor: u64, raised: u64, tos: [f64]) -> u64 {
+    let other = 1 - actor
+    let kids: Vec<u64> = []
+    let facing = put[other] > put[actor]
+    if facing {
+        kids.push(leaf(mut b, FOLD, actor, put))
+        let called = put
+        called[actor] = put[other]
+        kids.push(leaf(mut b, SHOW, 0, called))
+    } else if actor == 0 {
+        kids.push(build(mut b, sp, put, other, raised))
+    } else {
+        kids.push(leaf(mut b, SHOW, 0, put))
+    }
+    for to in tos {
+        let r = put
+        r[actor] = to
+        kids.push(build(mut b, sp, r, other, if facing { raised + 1 } else { raised }))
+    }
+    play(mut b, actor, kids, put)
+}
+
 /// Finish a builder into a game. `root` is what `build` returned.
 pub fn finish(move b: Builder, root: u64, move a: Side, move bb: Side) -> Game {
     a.twin = twins(a, bb)
@@ -679,6 +704,32 @@ priv fn value(g: Game, mut run: Run) -> f64 {
     let total = 0.0
     for i in 0..na { total += aw[i] * out_s[i] }
     total / z
+}
+
+/// What each action at the root is worth to hand `i` of the player who acts there: they play their
+/// best after it, against the other side's average strategy and the hands that can meet `i`.
+/// Counts from the start of the round, like `Node.put`. Empty when no hand can meet it.
+pub fn options(g: Game, mut run: Run, i: u64) -> Vec<f64> {
+    average(g, mut run)
+    let nd = g.tree.nodes[g.tree.root]
+    run.mode = BEST
+    run.who = nd.actor
+    let me = g.side(nd.actor)
+    let foe = g.side(1 - nd.actor)
+    let base = if me.hands.len() > foe.hands.len() { me.hands.len() } else { foe.hands.len() }
+    let scratch = new_scratch(base)
+    let z = 0.0
+    for j in 0..foe.hands.len() { if !clash(me.hands[i], foe.hands[j]) { z += foe.weight[j] } }
+    let out: Vec<f64> = []
+    if !(z > 0.0) { return out }
+    for a in 0..nd.count {
+        let child = g.tree.kids[nd.first + a]
+        let buf: Vec<f64> = Vec.filled(me.hands.len(), 0.0)
+        walk_into(g, child, me.weight.view_of(), foe.weight.view_of(), mut run, mut scratch, 0, mut buf)
+        let v = buf[i]
+        out.push(v / z)
+    }
+    out
 }
 
 /// Best-response exploitability using a caller-owned reusable `scratch`.

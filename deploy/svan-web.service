@@ -9,7 +9,7 @@ StartLimitIntervalSec=0
 User=bots
 Environment=SVAN_PAGE=page SVAN_NEXT=/srv/svan/next SVAN_DESK=/var/lib/svan-update
 TimeoutStopSec=10
-ExecStart=/bin/sh -c 'cd ~/svanbot-v15/current && SVAN_DATA=$HOME/svanbot-v15/data exec ./svan-web'
+ExecStart=/bin/sh -c 'cd ~/svanbot-v15/current && SVAN_KEYS=$HOME/svanbot-v15/secrets/keys SVAN_DATA=$HOME/svanbot-v15/data exec ./svan-web'
 Restart=always
 RestartSec=2
 UMask=0077

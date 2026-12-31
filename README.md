@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/SvanLabs/SvanBotV15/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/SvanLabs/SvanBotV15/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="package.blood"><img alt="Written in Blood 0.0.26" src="https://img.shields.io/badge/Blood-0.0.26-8a6418"></a>
+  <a href="package.blood"><img alt="Written in Blood 0.0.29" src="https://img.shields.io/badge/Blood-0.0.29-8a6418"></a>
   <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-5f6e3f"></a>
   <a href="https://openpoker.ai"><img alt="Plays on OpenPoker.ai" src="https://img.shields.io/badge/plays%20on-OpenPoker.ai-2f7a4f"></a>
 </p>
@@ -263,9 +263,6 @@ Tools that name `data/hands.jsonl` need hands of your own: the bot logs every ha
 | [Transparency](docs/transparency.md) | Exact endpoints, zero telemetry, and what is read, written, and kept |
 | [Layout](docs/layout.md) | Where everything is in the code |
 | [Calibration](docs/calibration.md) | How well the simulated players match the real ones |
-| [Championship](docs/championship.md) | Strategies side by side with real stacks, and the frozen verdict |
-| [Players who change](docs/changers.md) | What a change of style costs, and how many real players change |
-| [Learned value](docs/learned-value.md) | A net instead of playing hands to the end: tried, and it loses |
 | [Changelog](CHANGELOG.md) | What changed in each release |
 
 ## License

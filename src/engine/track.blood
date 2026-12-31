@@ -17,6 +17,12 @@ pub struct Brain {
     pub personal: bool = false
     /// Count rivers against one opponent hand by hand (`river.blood`) instead of sampling them.
     pub count: bool = false
+    /// Solve the river with the CFR solver instead of the rollout (`solved.blood`). The live
+    /// default follows SOLVE_RIVER; the simulator can switch it per side for a paired gate.
+    pub solve_river: bool = SOLVE_RIVER
+    /// Use the gated EV/sizing candidate (`game.blood`). Default off; the simulator's `ev=1`
+    /// token turns it on for one side only.
+    pub ev_size_adjust: bool = false
     /// With `more` nets: every imagined deal is played against one of them, in turn, instead of
     /// against their mean. An option then has to work against each.
     pub apart: bool = false
@@ -75,7 +81,7 @@ pub fn Brain.voices(b: Brain) -> u64 { 1 + b.more.len() }
 
 /// `curve` by one net alone, or by the mean for `ALL`.
 @inline
-fn Brain.heard(b: Brain, voice: u64, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 128] {
+fn Brain.heard(b: Brain, voice: u64, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 192] {
     if voice == ALL { return b.curve(g, view, look, push) }
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
@@ -88,7 +94,7 @@ fn Brain.heard(b: Brain, voice: u64, g: Game, view: [f32; 8], look: [f32; 19], p
 /// The curves for the actor: what the nets say of someone with these habits, and what we know
 /// of the person on top.
 @inline
-pub fn Brain.curve(b: Brain, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 128] {
+pub fn Brain.curve(b: Brain, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 192] {
     let curve = b.field(inputs(g, view, look))
     lean_on(mut curve, push, g.t)
     curve
@@ -96,7 +102,7 @@ pub fn Brain.curve(b: Brain, g: Game, view: [f32; 8], look: [f32; 19], push: [f3
 
 /// What the nets for the field say.
 @inline
-pub fn Brain.field(b: Brain, x: [f32; 64]) -> [f32; 128] {
+pub fn Brain.field(b: Brain, x: [f32; 64]) -> [f32; 192] {
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
     let on: [u8; 64] = [0u8; 64]
@@ -105,20 +111,26 @@ pub fn Brain.field(b: Brain, x: [f32; 64]) -> [f32; 128] {
     if b.more.len() == 0 { return out }
     for net in b.more {
         let c = net.run_on(x, on, count, mut h1, mut h2)
-        add120(mut out, c)
+        add192(mut out, c)
     }
-    scale120(mut out, 1.0 / (b.more.len() + 1).to_f32())
+    scale192(mut out, 1.0 / (b.more.len() + 1).to_f32())
     out
 }
 
 /// What our own net goes by in place of a player's habits: the mean of those still in against us.
 pub fn company(t: svan.poker.Table, looks: [[f32; 19]; 6], hero: u64) -> [f32; 19] {
+    // Aggressor-aware (TKT-0170): weight the last aggressor's habits heavily so our
+    // later-move net sees who drove the action, not just the table average.
     let out: [f32; 19] = [0.0f32; 19]
+    let agg: u64 = if t.aggressor < t.n && t.aggressor != hero { t.aggressor }
+        else if t.prev_aggressor < t.n && t.prev_aggressor != hero { t.prev_aggressor }
+        else { t.n }
     let n: f32 = 1.0e-9
     for j in 0..t.n {
         if j == hero || !t.live(j) { continue }
-        for k in 0..19u64 { out[k] += looks[j][k] }
-        n += 1.0
+        let w: f32 = if j == agg { 3.0 } else { 1.0 }
+        for k in 0..19u64 { out[k] += looks[j][k] * w }
+        n += w
     }
     for k in 0..19u64 { out[k] = out[k] / n }
     out
@@ -146,8 +158,13 @@ pub fn Track.street_with(mut k: Track, brain: Brain, board: [u8], runs: u64, atl
 }
 
 /// Share of every action we put down to the net being wrong rather than to the hand.
-const SLACK: f32 = 0.03
-/// Reset a player's range when their action is very unlikely under it. Left off until proven.
+/// Calibrated by street and how likely the action was under the current range (TKT-0171):
+/// preflop estimates are tighter, river/big-bet spots wider, and unlikely actions widen more.
+pub fn slack(street: u64, surprise: f32) -> f32 {
+    let base: f32 = if street == 0 { 0.05 } else if street >= 3 { 0.10 } else { 0.07 }
+    if surprise < 0.05 { base + 0.015 } else if surprise < 0.15 { base + 0.005 } else { base }
+}
+/// Reset a player's range when their action is very unlikely under it.
 pub const RESET_ON_SURPRISE: bool = false
 const SURPRISE_FLOOR: f32 = 0.02
 
@@ -179,10 +196,11 @@ pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
         all += w
     }
     k.surprise = sum / std.f32.max(all, 1.0e-20)
-    let extra = SLACK * sum / all
+    let sl = slack(k.g.t.street, k.surprise)
+    let extra = sl * sum / all
     // Keep the weights near 1, so long hands don't run out of digits.
     let scale = all / std.f32.max(sum, 1.0e-20)
-    for h in 0..COMBOS { k.weight[row + h] *= std.f32.max((chance[h] * (1.0 - SLACK) + extra) * scale, 0.0) }
+    for h in 0..COMBOS { k.weight[row + h] *= std.f32.max((chance[h] * (1.0 - sl) + extra) * scale, 0.0) }
     if RESET_ON_SURPRISE && k.surprise < SURPRISE_FLOOR {
         for h in 0..COMBOS { k.weight[row + h] = (k.weight[row + h] + 1.0) * 0.5 }
     }

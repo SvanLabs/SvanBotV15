@@ -26,3 +26,25 @@ test "read skips malformed shown entries with fewer than two cards" {
     let part = read(c, places, [hand], [Job { record: 0, looks: [[0.0f32; 19]; 6] }])
     assert part.lines.len() == 2 && part.lines[0].hand == 9999
 }
+
+test "line_factor is the old factor at default and only changes large lines" {
+    let expected = (1.0 + 0.05 * std.f32.log2(101.0)) * 1.2
+    let base = line_factor(100.0, 1.2, false, 1.0)
+    assert std.f32.abs(base - expected) < 0.000001
+    assert line_factor(100.0, 1.2, false, 2.0) == base
+    let big = line_factor(100.0, 1.2, true, 2.0)
+    assert big > base
+    assert std.f32.abs(big - base * 2.0) < 0.000001
+}
+
+test "recency weights newer hands more without dropping old ones" {
+    let newest = recency(0)
+    let one = recency(1)
+    let half = recency(20000)
+    let old = recency(100000)
+    assert newest > one && one > half && half > old
+    assert std.f32.abs(newest - 1.3) < 0.001
+    assert std.f32.abs(half - 1.15) < 0.001
+    assert std.f32.abs(old - 1.009375) < 0.001
+    assert old > 1.0
+}

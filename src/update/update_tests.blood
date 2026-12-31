@@ -500,16 +500,26 @@ test "data/no-updates blocks auto and manual installs while allowing rollback" {
         let home = dir.path()
         provide { Pretend(home.clone()) } {
             ready(home)?
+            // Install bbbb cleanly so aaaa is kept as a rollback target.
             offer("$home/next", "bbbb Second", "plays")?
+            ask(home, "install", "bbbb")?
+            let s = run_for(home, 900_000, 120, "seated")?
+            assert s.phase == "idle" && running(home) == "bbbb"
+            // Block forward installs with data/no-updates.
+            offer("$home/next", "cccc Third", "plays")?
             put("$home/data/no-updates", "")?
             // Auto-install is skipped while no-updates is present.
             ask(home, "auto", "")?
-            let s = run_for(home, 1_000_000, 10, "seated")?
-            assert s.phase == "idle" && running(home) == "aaaa"
+            let s = run_for(home, 1_100_000, 10, "seated")?
+            assert s.phase == "idle" && running(home) == "bbbb"
             // Manual install is refused with a clear note.
-            ask(home, "install", "bbbb")?
-            let s = run_for(home, 1_010_000, 4, "seated")?
-            assert s.phase == "idle" && running(home) == "aaaa" && s.log[0].text.contains("no-updates")
+            ask(home, "install", "cccc")?
+            let s = run_for(home, 1_110_000, 4, "seated")?
+            assert s.phase == "idle" && running(home) == "bbbb" && s.log[0].text.contains("no-updates")
+            // Explicit rollback to aaaa still succeeds while no-updates is present.
+            ask(home, "back", "aaaa")?
+            let s = run_for(home, 1_120_000, 200, "seated")?
+            assert s.phase == "idle" && running(home) == "aaaa" && !s.rollback
         }
     }
 }

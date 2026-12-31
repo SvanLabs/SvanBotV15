@@ -1,0 +1,127 @@
+/// The river against one opponent, solved: both sides' ranges come from the track, and CFR+ finds
+/// how both would play the rest of the round if each knew the other's range. We then take the best
+/// answer of our real hand to the opponent's side of that. Unlike `river.blood` this doesn't trust
+/// the net to know how they answer, only which hands they hold.
+namespace svan.engine
+
+/// Live river solving is on: the CFR river solver runs first and falls back to rollout when it does not fit.
+pub const SOLVE_RIVER: bool = true
+const SOLVE_ROUNDS: u64 = 200
+/// Bets and raises later in the round, as parts of the pot. Our own next move has the exact sizes
+/// of the options instead.
+const LATER_BETS: [f64; 2] = [0.5, 1.0]
+const LATER_RAISES: [f64; 1] = [1.0]
+/// Raises allowed after our move, on top of those already made.
+const MORE_RAISES: u64 = 2
+
+/// One player's hands with their weights. Only the board is left out: neither player knows the
+/// other's cards, so a range must not know them either. The solver itself keeps hands that share
+/// a card from meeting. Our real hand always stays in, with next to no weight if need be.
+fn Brain.river_side(b: Brain, k: Track, who: u64, keep: Option<u64>) -> Option<svan.solve.Side> {
+    let hands: Vec<svan.solve.Hand> = []
+    let weight: Vec<f64> = []
+    let rank: Vec<u32> = []
+    let all = 0.0
+    for h in 0..COMBOS { if b.combos.mask[h] & k.seen == 0 { all += k.weight[who * COMBOS + h].to_f64() } }
+    if !(all > 0.0) { return .None }
+    for h in 0..COMBOS {
+        if b.combos.mask[h] & k.seen != 0 { continue }
+        let w = k.weight[who * COMBOS + h].to_f64()
+        if keep is .Some(own) { if own == h { w = std.f64.max(w, all * 1.0e-9) } }
+        if !(w > 0.0) { continue }
+        hands.push(svan.solve.Hand { a: b.combos.a[h], b: b.combos.b[h] })
+        weight.push(w)
+        rank.push(svan.poker.evaluate(k.seen | b.combos.mask[h]))
+    }
+    .Some(svan.solve.side(move hands, move weight, move rank))
+}
+
+/// Fills in what each option of `t` is worth. False if the spot doesn't fit: the usual search
+/// takes over then.
+fn Brain.solve_river(b: Brain, k: Track, hand: u64, mut t: Thought, rounds: u64, theirs_opt: Option<svan.solve.Side>) -> bool {
+    if !b.solve_river { return false }
+    let table = k.g.t
+    let hero = table.actor
+    let foe: u64 = 0
+    while foe == hero || !table.live(foe) { foe += 1 }
+    // Unequal shares from before this street would need side pots.
+    if table.total_in[hero] - table.street_in[hero] != table.total_in[foe] - table.street_in[foe] { return false }
+    // Chips beyond the smaller stack can't be won or lost.
+    let most = std.num.min(table.street_in[hero] + table.stack[hero], table.street_in[foe] + table.stack[foe])
+    let in_hero = std.num.min(table.street_in[hero], most)
+    let in_foe = std.num.min(table.street_in[foe], most)
+    if (in_foe > in_hero) != t.facing || in_foe < in_hero { return false }
+    // Side 0 acts first. Behind a check we are second; facing a bet the order no longer matters.
+    let me: u64 = if (table.acted >> foe.to_u32()) & 1 == 0 { 0 } else { 1 }
+    let put: [f64; 2] = [0.0f64; 2]
+    put[me] = in_hero.to_f64()
+    put[1 - me] = in_foe.to_f64()
+    let half = (table.pot - table.street_in[hero] - table.street_in[foe]).to_f64() / 2.0
+
+    // Options beyond the smaller stack are all the same all-in: `at` is the child for each.
+    let first: u64 = if t.facing { 2 } else { 1 }
+    let at: [u64; 11] = [0u64; 11]
+    at[1] = first - 1
+    let tos: Vec<f64> = []
+    for m in 2..t.count {
+        let to = std.num.min(t.to[m], most).to_f64()
+        if to <= put[1 - me] { return false }
+        let found = false
+        for q in 0..tos.len() {
+            if tos[q] == to {
+                at[m] = first + q
+                found = true
+            }
+        }
+        if found { continue }
+        at[m] = first + tos.len()
+        tos.push(to)
+    }
+
+    let .Some(mine) = b.river_side(k, hero, .Some(hand)) else { return false }
+    let theirs = if theirs_opt is .Some(s) { s.clone() } else {
+        let .Some(x) = b.river_side(k, foe, .None) else { return false }
+        x
+    }
+    let own: Option<u64> = .None
+    for i in 0..mine.hands.len() {
+        if mine.hands[i].a == b.combos.a[hand] && mine.hands[i].b == b.combos.b[hand] { own = .Some(i) }
+    }
+    let .Some(i) = own else { return false }
+    let real = mine.hands[i]
+    let rank = mine.rank[i]
+    let all = 0.0
+    let won = 0.0
+    for j in 0..theirs.hands.len() {
+        if svan.solve.clash(real, theirs.hands[j]) { continue }
+        all += theirs.weight[j]
+        won += theirs.weight[j] * (if rank > theirs.rank[j] { 1.0 } else if rank == theirs.rank[j] { 0.5 } else { 0.0 })
+    }
+    if !(all > 0.0) { return false }
+    let count = theirs.hands.len()
+
+    let raised: u64 = if table.raises > 1 { (table.raises - 1).to_u64() } else { 0 }
+    let bets: Vec<f64> = []
+    for x in LATER_BETS { bets.push(x) }
+    let raises: Vec<f64> = []
+    for x in LATER_RAISES { raises.push(x) }
+    let sp = svan.solve.Spot { stack: most.to_f64(), sizes: move bets, raises: move raises, max_raises: raised + MORE_RAISES }
+    let n0 = if me == 0 { mine.hands.len() } else { count }
+    let n1 = if me == 0 { count } else { mine.hands.len() }
+    let tree = svan.solve.builder(half, n0, n1)
+    let root = svan.solve.build_to(mut tree, sp, put, me, raised, tos)
+    let g = if me == 0 { svan.solve.finish(move tree, root, move mine, move theirs) } else { svan.solve.finish(move tree, root, move theirs, move mine) }
+    let iters = if rounds == 0 { SOLVE_ROUNDS } else { rounds }
+    let run = svan.solve.solve(g, iters)
+    let worth = svan.solve.options(g, mut run, i)
+    if worth.len() != first + tos.len() { return false }
+    // The solver counts from the start of the street, half the pot ours. We count from now.
+    let since = half + put[me]
+    for m in 1..t.count {
+        t.chips[m] = (worth[at[m]] + since).to_f32()
+        if t.chips[m] > t.chips[t.best] { t.best = m }
+    }
+    t.win = (won / all).to_f32()
+    t.samples = count
+    true
+}

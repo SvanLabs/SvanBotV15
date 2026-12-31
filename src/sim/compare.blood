@@ -84,6 +84,58 @@ pub fn difference_on(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.eng
     won_a - won_b
 }
 
+/// Parsed comparison mode flags (comma-separated, e.g. `live,aivat,dup`).
+@derive(Copy, Eq, Show)
+pub struct Mode {
+    pub live: bool = false
+    pub think: bool = false
+    pub rules: bool = false
+    pub river: bool = false
+    pub people: bool = false
+    pub strangers: bool = false
+    pub crowd: bool = false
+    pub aivat: bool = false
+    pub dup: bool = false
+}
+
+pub fn parse_mode(arg: str) -> Mode {
+    let m = Mode {}
+    for tok in arg.split(",") {
+        if tok == "live" { m.live = true }
+        else if tok == "think" { m.think = true }
+        else if tok == "rules" { m.rules = true }
+        else if tok == "river" { m.river = true }
+        else if tok == "people" { m.people = true }
+        else if tok == "strangers" { m.strangers = true }
+        else if tok == "crowd" { m.crowd = true }
+        else if tok == "aivat" { m.aivat = true }
+        else if tok == "dup" { m.dup = true }
+    }
+    m
+}
+
+/// Chips build `a` won minus build `b`, with optional exact unit-weight AIVAT control variates
+/// and full-table rotated duplicate deals (`rot in 0..s.t.n`).
+pub fn difference_aivat_on(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64, a_atlas: bool, b_atlas: bool, f_atlas: bool, shared_idx: svan.engine.AtlasIndex, shared_raw: [u8], aivat: bool, dup: bool) -> f32 {
+    if !aivat && !dup {
+        return difference_on(a, b, field, s, crowd, more, effort, seed, a_atlas, b_atlas, f_atlas, shared_idx, shared_raw)
+    }
+    let af_idx = if f_atlas { shared_idx } else { svan.engine.AtlasIndex.empty() }
+    let af_raw = if f_atlas { shared_raw } else { b"" }
+    let a_idx = if a_atlas { shared_idx } else { svan.engine.AtlasIndex.empty() }
+    let a_raw = if a_atlas { shared_raw } else { b"" }
+    let b_idx = if b_atlas { shared_idx } else { svan.engine.AtlasIndex.empty() }
+    let b_raw = if b_atlas { shared_raw } else { b"" }
+    let rots: u64 = if dup { s.t.n } else { 1 }
+    let sum: f64 = 0.0
+    for rot in 0..rots {
+        let won_a = svan.sim.arena.play_aivat_with(a, field, s, .Mind, crowd, more, seed, rot, aivat, a_idx, a_raw, af_idx, af_raw)
+        let won_b = svan.sim.arena.play_aivat_with(b, field, s, .Mind, crowd, effort, seed, rot, aivat, b_idx, b_raw, af_idx, af_raw)
+        sum += (won_a - won_b).to_f64()
+    }
+    (sum / rots.to_f64()).to_f32()
+}
+
 /// Whether a build spec asks for the shared board table (`atlas`).
 pub fn wants_atlas(spec: str) -> bool {
     for part in spec.split(",") { if part == "atlas" { return true } }
@@ -99,6 +151,8 @@ pub fn build(spec: str) -> svan.engine.Brain needs { std.sys.Fs, std.tasks.Tasks
         else if parts[i] == "atlas" { () }
         else if parts[i].starts_with("doubt=") { b.doubt = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_f32() }
         else if parts[i].starts_with("reach=") { b.reach = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_i32() }
+        else if parts[i].starts_with("solve=") { b.solve_river = parts[i][6..] == "1" }
+        else if parts[i].starts_with("ev=") { b.ev_size_adjust = parts[i][3..] == "1" }
         else { fail std.sys.io(std.sys.IoKind.Invalid, spec) }
     }
     b
@@ -130,8 +184,9 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     defer { std.ReadMap.close(move shared_map) ?? () }
     let shared_raw = shared_map.view_of()
     let count = std.num.parse_u64(args[4]) ?? 1000
+    let mode = if args.len() > 5 { parse_mode(args[5]) } else { Mode {} }
     // To measure the counted river alone: A counts, B samples.
-    if args.len() > 5 && args[5] == "river" { a.count = true }
+    if mode.river { a.count = true }
     let from = svan.sim.train.unseen_from(hands.len())
     let all = svan.sim.arena.setups(hands, from)
     if all.is_empty() {
@@ -140,36 +195,41 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     }
     // What knowing each person brings: A knows them, B goes by habits. In "people" the stand-ins
     // are those persons too, each as seen by their own net; in "strangers" they are not.
-    if args.len() > 5 && (args[5] == "people" || args[5] == "strangers" || args[5] == "crowd") {
+    if mode.people || mode.strangers || mode.crowd {
         let data = svan.sim.people.sort_hands(a.combos, hands)
-        let truth: Option<svan.sim.people.People> = if args[5] == "strangers" { .None } else { .Some(svan.sim.people.meet(field, hands, data, hands.len(), true)) }
+        let truth: Option<svan.sim.people.People> = if mode.strangers { .None } else { .Some(svan.sim.people.meet(field, hands, data, hands.len(), true)) }
         svan.sim.people.introduce(mut all, hands, svan.sim.people.meet(a, hands, data, from, true), truth)
-        a.personal = args[5] != "crowd"
+        a.personal = !mode.crowd
     }
     let effort = svan.engine.Effort { boards: 24, samples: 192, runs: 4 }
     let more = effort
     // What longer thinking is worth: A as long as it gets with many cores, B one live round.
-    if args.len() > 5 && args[5] == "think" {
+    if mode.think {
         effort = svan.engine.Effort { boards: 48, samples: 1200, runs: 8 }
         more = svan.engine.Effort { boards: 48, samples: 12000, runs: 8 }
     }
     // Both think one round as the live bots do.
-    if args.len() > 5 && args[5] == "live" {
+    if mode.live {
         effort = svan.engine.Effort { boards: 48, samples: 1200, runs: 8 }
         more = effort
     }
     // Rule players instead of the field's copies: `svan.sim.arena.by_rule`, all four kinds.
-    let crowd = if args.len() > 5 && args[5] == "rules" { svan.sim.arena.Crowd.Rules } else { svan.sim.arena.Crowd.Real }
+    let crowd = if mode.rules { svan.sim.arena.Crowd.Rules } else { svan.sim.arena.Crowd.Real }
     let jobs: Vec<u64> = []
     // A seventh argument starts at a later table, to repeat a result on fresh ones.
     let first = if args.len() > 6 { std.num.parse_u64(args[6]) ?? 0 } else { 0 }
     for i in first..first + count { jobs.push(i) }
     let t0 = std.perf.now_ns()
     let diffs = std.tasks.par_map_dynamic(jobs, 8, { i =>
-        difference_on(a, b, field, all[i * 7919 % all.len()], crowd, more, effort, i, a_atlas, b_atlas, f_atlas, shared_idx, shared_raw)
+        difference_aivat_on(a, b, field, all[i * 7919 % all.len()], crowd, more, effort, i, a_atlas, b_atlas, f_atlas, shared_idx, shared_raw, mode.aivat, mode.dup)
     })
     let v = judge(diffs)
     std.sys.Stdio.write_out("A minus B over ${v.tables} tables: ${v.mean} chips a table, 95% interval ${v.low} to ${v.high} (error ${v.error})\n")?
+    if mode.aivat || mode.dup {
+        let total_hands: u64 = 0
+        for i in first..first + count { total_hands += if mode.dup { all[i * 7919 % all.len()].t.n } else { 1 } }
+        std.sys.Stdio.write_out("Mode: aivat=${mode.aivat}, dup=${mode.dup}, rotated hands=$total_hands\n")?
+    }
     std.sys.Stdio.write_out("So many tables see a gain of ${sees(v)} chips or more, four times out of five\n")?
     std.sys.Stdio.write_out("${v.outcome}: ${if passed(v) { "PASS" } else { "FAIL" }}, ${(std.perf.now_ns() - t0) / 1000000} ms\n")?
 }

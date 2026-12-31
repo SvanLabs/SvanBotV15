@@ -9,6 +9,9 @@
 /// that mix. All live hands are shown at showdown on this venue, so together the two are the
 /// full likelihood of what we saw, without favouring hands that get shown.
 ///
+/// Extra options: `large=<weight>` (default 1) raises lines with a shove or >=3x-pot raise;
+/// `x8=<threshold>` (default 1, i.e. >=3x pot) sets the size test. Defaults leave the math unchanged.
+///
 /// To teach a net the newest season: `data.jsonl out.net 6 1 on models/policy.net 0.0003 3000` goes on from
 /// that net at that rate, and learns from the last 3,000 hands only. The hands before them fill the memory of
 /// players. Nothing is kept back for an exam: hold the result against hands that are not in the file.
@@ -35,6 +38,8 @@ pub struct Line {
     pub hand: u64
     /// Record number times 8, plus the player's number in it.
     pub who: u64
+    /// Recency weight: newer hands count more than older ones.
+    pub weight: f32 = 1.0
 }
 
 /// Some players' actions.
@@ -53,6 +58,8 @@ pub struct Lessons {
 pub struct Job {
     pub record: u64
     pub looks: [[f32; 19]; 6]
+    /// Recency weight of the hand: newer hands count more than older ones.
+    pub weight: f32 = 1.0
 }
 
 pub fn read(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.api.Record], jobs: [Job]) -> Part {
@@ -98,13 +105,33 @@ pub fn read(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.
                 if h.board.len() < last + 2 { continue }
                 dead = svan.poker.set_of(h.board.view_of()[0..last + 2])
             }
-            p.lines.push(Line { from, to: p.moves.len(), dead, hand, who: j.record * 8 + i })
+            p.lines.push(Line { from, to: p.moves.len(), dead, hand, who: j.record * 8 + i, weight: j.weight })
         }
     }
     p
 }
 
-const GUESSES: u64 = 48
+const GUESSES: u64 = 128
+/// Log-pot loss weighting: a line counts as 1 + POT_WEIGHT*log2(1+pot/bb), so large pots
+/// are not weighted the same as 20-chip preflop folds.
+const POT_WEIGHT: f32 = 0.05
+/// Recency weighting: an extra weight of up to RECENT_GAIN for the newest hand, halving
+/// every RECENT_HALF hands into the past, so the latest shape of the field counts more
+/// than hands from weeks ago while old hands still teach.
+const RECENT_GAIN: f32 = 0.3
+const RECENT_HALF: f64 = 20000.0
+
+/// Weight for one line: log-pot weight, recency/job weight, and an optional large-raise
+/// multiplier. With `large_weight` 1.0 this is exactly the old factor.
+pub fn line_factor(pot_bb: f32, weight: f32, large: bool, large_weight: f32) -> f32 {
+    let base = (1.0 + POT_WEIGHT * std.f32.log2(1.0 + pot_bb)) * weight
+    if large { base * large_weight } else { base }
+}
+
+/// Extra recency weight `age` hands before the newest learned hand.
+pub fn recency(age: u64) -> f32 {
+    1.0 + RECENT_GAIN * std.f32.exp((-std.f64.ln(2.0) * age.to_f64() / RECENT_HALF).to_f32())
+}
 /// Steps don't get smaller than this.
 const LEAST: f32 = 0.0005
 /// Lines per worker in one step.
@@ -113,27 +140,27 @@ const EACH: u64 = 32
 const WORKERS: u64 = 8
 
 @inline
-pub fn traits(c: svan.engine.Combos, places: svan.sim.places.Places, m: Move, hand: u64) -> [f32; 12] {
+pub fn traits(c: svan.engine.Combos, places: svan.sim.places.Places, m: Move, hand: u64) -> [f32; 16] {
     let (best, now) = places.at(m.row, hand)
     svan.engine.traits(m.street, best, now, c.a[hand], c.b[hand])
 }
 
 /// Adds the gradient of some lines to `g`. Returns the log-likelihood per line, summed.
-priv fn study(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part, net: svan.engine.Policy, picks: [u64], mut g: Vec<f32>, mut rng: svan.poker.Rng) -> f64 {
+priv fn study(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part, net: svan.engine.Policy, picks: [u64], mut g: Vec<f32>, mut rng: svan.poker.Rng, large_weight: f32, large_x8: f32) -> f64 {
     let sum: f64 = 0.0
     let h1: [[f32; 64]; 12] = [[0.0f32; 64]; 12]
     let h2: [[f32; 48]; 12] = [[0.0f32; 48]; 12]
-    let curve: [[f32; 128]; 12] = [[0.0f32; 128]; 12]
-    let trait: [[[f32; 12]; 48]; 12] = [[[0.0f32; 12]; 48]; 12]
-    let chance: [[[f32; 10]; 48]; 12] = [[[0.0f32; 10]; 48]; 12]
+    let curve: [[f32; 192]; 12] = [[0.0f32; 192]; 12]
+    let trait: [[[f32; 16]; 128]; 12] = [[[0.0f32; 16]; 128]; 12]
+    let chance: [[[f32; 10]; 128]; 12] = [[[0.0f32; 10]; 128]; 12]
     for q in picks {
         let l = p.lines[q]
         let n = std.num.min(l.to - l.from, 12)
         for s in 0..n { curve[s] = net.run(p.moves[l.from + s].x, mut h1[s], mut h2[s]) }
-        let hands: [u64; 48] = [0u64; 48]
-        let weight: [f32; 48] = [0.0f32; 48]
+        let hands: [u64; 128] = [0u64; 128]
+        let weight: [f32; 128] = [0.0f32; 128]
         let count: u64 = 0
-        let logs: [f32; 48] = [0.0f32; 48]
+        let logs: [f32; 128] = [0.0f32; 128]
         if l.hand != 9999 {
             hands[0] = l.hand
             count = 1
@@ -150,6 +177,15 @@ priv fn study(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part, ne
             }
         }
         if count == 0 { continue }
+        // Log-pot and recency weight: big pots and newer hands count more. A line with a shove or a
+        // >=3x-pot raise can get an extra multiplier; with large_weight 1.0 this is the old factor.
+        let last = p.moves[l.to - 1]
+        let pot_bb = std.f32.exp((last.x[12] / 0.1) * 0.6931472)
+        let large = false
+        for s in l.from..l.to {
+            if svan.sim.train.large_raise_x(p.moves[s].x, large_x8) { large = true; break }
+        }
+        let factor = line_factor(pot_bb, l.weight, large, large_weight)
         let top: f32 = -1.0e9
         for k in 0..count {
             let v: f64 = 1.0
@@ -167,15 +203,15 @@ priv fn study(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part, ne
             weight[k] = std.f32.exp(logs[k] - top)
             all += weight[k]
         }
-        sum += (std.f32.ln(all / count.to_f32()) + top).to_f64()
+        sum += factor.to_f64() * (std.f32.ln(all / count.to_f32()) + top).to_f64()
         for s in 0..n {
             let m = p.moves[l.from + s]
-            let d: [f32; 128] = [0.0f32; 128]
+            let d: [f32; 192] = [0.0f32; 192]
             for k in 0..count {
                 let w = weight[k] / all
                 if w < 0.0005 { continue }
                 for y in 0..svan.engine.TRAITS {
-                    let t = trait[s][k][y] * w
+                    let t = trait[s][k][y] * w * factor
                     if t == 0.0 { continue }
                     for a in 0..svan.engine.ACTIONS { d[svan.engine.cell(a, y)] += chance[s][k][a] * t }
                     d[svan.engine.cell(m.did, y)] -= t
@@ -244,7 +280,7 @@ fn gather(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.ap
     let all = Part { moves: [], lines: [] }
     for p in move got {
         let before = all.moves.len()
-        for l in p.lines { all.lines.push(Line { from: l.from + before, to: l.to + before, dead: l.dead, hand: l.hand, who: l.who }) }
+        for l in p.lines { all.lines.push(Line { from: l.from + before, to: l.to + before, dead: l.dead, hand: l.hand, who: l.who, weight: l.weight }) }
         all.moves.append_move(move p.moves)
     }
     all
@@ -266,6 +302,12 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let on = part == "on"
     let recent = if on { std.num.parse_u64(args[7]) ?? 0 } else { hands.len() }
     let cut = if on { hands.len() } else { svan.sim.train.unseen_from(hands.len()) }
+    let large_weight = 1.0f32
+    let large_x8 = 1.0f32
+    for i in 8..args.len() {
+        if args[i].starts_with("large=") { large_weight = (std.num.parse_f64(args[i][6..]) ?? 1.0).to_f32() }
+        else if args[i].starts_with("x8=") { large_x8 = (std.num.parse_f64(args[i][3..]) ?? 1.0).to_f32() }
+    }
     // To learn from, and the last seventh to be examined on.
     let jobs: [Vec<Job>; 2] = [[], []]
     let train_book = svan.engine.Book.new()
@@ -273,7 +315,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         if !on && x == cut { train_book = book.clone() }
         let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
         for i in 0..std.num.min(hands[x].players.len(), 6) { looks[i] = book.get(hands[x].players[i].name).look() }
-        let j = Job { record: x, looks }
+        let j = Job { record: x, looks, weight: if x < cut { recency(cut - 1 - x) } else { 1.0 } }
         if x >= cut { jobs[1].push(j) } else if (on && x + recent >= hands.len()) || (!on && picked(part, x)) { jobs[0].push(j) }
         book.learn(hands[x])
     }
@@ -304,7 +346,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
                 let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
                 let picks: [u64; 32] = [0u64; 32]
                 for k in 0..EACH { picks[k] = r.below(lines) }
-                let v = study(c, places, data, net, picks, mut g, mut r)
+                let v = study(c, places, data, net, picks, mut g, mut r, large_weight, large_x8)
                 (v, g)
             })
             let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)

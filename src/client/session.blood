@@ -103,7 +103,7 @@ const MIN_BUY_IN: i64 = 1000
 /// So many answered turns are remembered: more than a hand has.
 const TURNS: u64 = 32
 /// So many finished hand IDs are remembered across disconnects, restarts, and `seq=0` resyncs.
-const FINISHED: u64 = 256
+const FINISHED: u64 = 512
 /// Below this a bigger stack is worth the hands missed on the way to it.
 const SHORT: i64 = 2500
 /// What tables brought on average in season 19, in simulated chips a hand.
@@ -257,7 +257,7 @@ pub fn Session.running(s: Session, now: i64) -> str {
 /// one that the session's other calls use: the seat was last heard of as long ago as the file is old.
 pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
     let r = std.json.decode<Running>(text) ?? return
-    if now - r.at > HELD_MS || now < r.at || r.id.is_empty() { return }
+    if r.at <= 0 || now < r.at || now - r.at > HELD_MS || r.id.is_empty() { return }
     s.seat.joined(r.id, clock)
     s.seat.seq = r.seq
     s.seat.told = r.seq
@@ -717,8 +717,9 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     // An answer alone does not mean anybody plays here: without new hand events the seat timer
     // runs on and we leave. A real hand moves at least every 45 seconds.
     s.seat.answered(now)
-    // After a cold start we do not know our seat yet, and without it no hand can start.
+    // After a cold start we do not know our seat or occupants yet, and without them replayed hands drop unacted winners.
     if s.table.hero.is_none() && (snapshot.get_view("hero") is .Some(hero)) { s.table.hero = seat_of(hero, "seat") }
+    if s.table.roster.is_empty() { s.table.seed_roster(snapshot) }
     let ended: Vec<Out> = []
     let last_seq = known
     for e in events {
@@ -822,7 +823,7 @@ priv fn Session.take_turn(mut s: Session, hand_id: str, token: str, offer: Offer
     if s.answered.contains(key) { return [] }
     if s.answered.len() >= TURNS {
         let keep: Vec<str> = []
-        for i in (s.answered.len() + 1 - TURNS)..s.answered.len() { keep.push(s.answered[i].clone()) }
+        for i in (s.answered.len() - (TURNS - 1))..s.answered.len() { keep.push(s.answered[i].clone()) }
         s.answered = keep
     }
     s.answered.push(key)
@@ -890,6 +891,13 @@ priv fn Session.error(mut s: Session, code: str, m: std.json.Value, now: u64) ->
     }
     if code == "auth_failed" {
         s.auth_failed = true
+        return [note, Out.Reconnect]
+    }
+    // The venue says we will leave after the current hand, but we have no hand: we are stuck.
+    // Force a reconnect so we can sit down again.
+    if code == "leave_pending" && s.table.hand.is_none() {
+        s.lost_table()
+        s.seat.unseat(now, 1_000)
         return [note, Out.Reconnect]
     }
     if code == "insufficient_funds" || code == "insufficient_season_chips" || code == "season_buy_in_failed" {
