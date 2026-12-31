@@ -47,18 +47,19 @@ const Space = (() => {
     const k = Math.min(2, devicePixelRatio); canvas.width = Math.round(canvas.clientWidth * k); canvas.height = Math.round(canvas.clientHeight * k);
     const m = view(), { dust, wire } = tools; let n = 0, l = 0;
     const put = (p, tone, shine, size) => dust.data.set([...p, ...tone, shine, size], n++ * dust.wide), line = (a, b, tone, shine) => { for (const p of [a, b]) wire.data.set([...p, ...tone, shine], l++ * wire.wide); };
-    const pale = [.45, .62, .8];
+    const pale = [.45, .64, .84];
     for (let i = 0; i <= 5; i++) {
-      const v = -1.2 + i * .48;
-      line([v, -1.2, -1.2], [v, -1.2, 1.2], pale, .22); line([-1.2, -1.2, v], [1.2, -1.2, v], pale, .22);
-      line([v, -1.2, -1.2], [v, 1.2, -1.2], pale, .1); line([-1.2, v, -1.2], [1.2, v, -1.2], pale, .1);
+      const v = -1.2 + i * .48, edge = i === 0 || i === 5 ? .28 : .16;
+      line([v, -1.2, -1.2], [v, -1.2, 1.2], pale, edge); line([-1.2, -1.2, v], [1.2, -1.2, v], pale, edge);
+      line([v, -1.2, -1.2], [v, 1.2, -1.2], pale, i === 0 || i === 5 ? .14 : .07); line([-1.2, v, -1.2], [1.2, v, -1.2], pale, i === 0 || i === 5 ? .14 : .07);
     }
     players.slice(0, 1200).forEach((p, i) => {
       const at = place(p), tone = p.net > 0 ? [1, .38, .46] : p.net < 0 ? [.25, .92, .62] : [.6, .7, .85];
       // A thread down to the floor says where it stands.
-      line(at, [at[0], -1.2, at[2]], tone, i === over ? .9 : .13);
-      put(at, i === over ? [1, 1, 1] : tone, 1, (14 + 26 * p.size) * (i === over ? 1.35 : 1));
-      if (p.here) put(at, [.85, .97, 1], .75, 56 * (.4 + p.size));
+      line(at, [at[0], -1.2, at[2]], tone, i === over ? .95 : .14);
+      put(at, i === over ? [1, 1, 1] : tone, i === over ? 1 : .95, (14 + 26 * p.size) * (i === over ? 1.4 : 1));
+      if (i === over) put(at, [.85, .97, 1], .55, 48 * (.55 + p.size));
+      if (p.here) put(at, [.85, .97, 1], .78, 56 * (.4 + p.size));
     });
     dust.count = n; dust.send(); wire.count = l; wire.send();
     gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(.03, .043, .066, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);

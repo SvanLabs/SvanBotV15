@@ -1,11 +1,17 @@
 /* The page. Colours, corners, shadows and times come from tokens.css; nothing here invents one. */
+/* Subtle custom scrollbars matching each theme so dark panels never flash white. */
+:root { scrollbar-color: var(--rim) transparent; scrollbar-width: thin }
 *, ::before, ::after { box-sizing: border-box }
+::selection { background: var(--beam-soft); color: var(--text) }
 body {
   margin: 0; color: var(--text);
   background: var(--night); overflow-x: clip;
   font: 15px/1.5 var(--body);
   -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility;
 }
+:root[data-theme="night"] body { background: radial-gradient(ellipse 110% 55% at 50% -10%, oklch(.22 .025 245 / .55), transparent 65%), var(--night) }
+:root[data-theme="olive"] body { background: radial-gradient(ellipse 110% 55% at 50% -10%, #242b1c88, transparent 65%), var(--night) }
+:root[data-theme="day"] body { background: radial-gradient(ellipse 110% 55% at 50% -10%, oklch(.98 .01 232 / .9), transparent 65%), var(--night) }
 h1, h2, h3 { text-wrap: balance }
 p { text-wrap: pretty }
 h1, h2, h3, p, ol, ul, dl, dd { margin: 0; padding: 0 }
@@ -36,10 +42,15 @@ button:active, .button:active { transform: scale(.97) }
 button:disabled { opacity: .45; cursor: default }
 .go { background: var(--beam); border-color: var(--beam); color: var(--ink); font-weight: 650 }
 .go:hover { box-shadow: var(--glow) }
-input {
-  font: 16px var(--body); color: inherit; background: var(--night);
+input, select {
+  font: 15px var(--body); color: inherit; background: var(--night);
   min-height: 44px; padding: 0 14px; border-radius: var(--round-small); border: 1px solid var(--rim);
+  transition: border-color var(--quick), box-shadow var(--quick);
 }
+input::placeholder { color: var(--dim); opacity: .75 }
+input:focus-visible, select:focus-visible { outline: 0; border-color: var(--beam); box-shadow: 0 0 0 3px var(--beam-soft) }
+select { padding: 0 10px; cursor: pointer }
+input[type="checkbox"] { min-height: 0; width: 18px; height: 18px; accent-color: var(--beam); vertical-align: middle }
 
 /* frame */
 body > header {
@@ -61,7 +72,7 @@ nav a:hover { color: var(--text) }
 nav [aria-current] { color: var(--text) }
 nav [aria-current] svg { color: var(--beam) }
 /* One line of light moves from page to page: the browser glides it, since it has a name. */
-nav [aria-current]::after { content: ""; position: absolute; inset: auto 9px -7px; height: 2px; border-radius: var(--pill); background: var(--beam) }
+nav [aria-current]::after { content: ""; position: absolute; inset: auto 9px -7px; height: 2px; border-radius: var(--pill); background: var(--beam); box-shadow: 0 0 10px var(--beam-soft) }
 nav svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round }
 #mark { position: absolute; top: 9px; left: 25px; width: 10px; height: 10px; border-radius: var(--pill); background: var(--amber); border: 2px solid var(--bar) }
 #line { margin-left: auto; color: var(--dim); font-size: 14px; white-space: nowrap }
@@ -79,11 +90,12 @@ body > footer p { display: flex; flex-wrap: wrap; gap: 4px 0; align-items: cente
 /* Moving between pages: the old one sinks a little, the new one rises. Never longer than a blink. */
 main.turned > article:not([hidden]) { animation: rise var(--calm) var(--ease) backwards }
 @keyframes rise { from { opacity: 0; transform: translateY(14px) } }
-/* A panel is a step lighter than the page. No outline, no lamp: room does the grouping. */
-.box { position: relative; min-width: 0; margin-top: var(--gap); padding: var(--pad); border-radius: var(--round); background: var(--box); box-shadow: var(--low) }
+/* A panel is a step lighter than the page with a crisp hairline rim. */
+.box { position: relative; min-width: 0; margin-top: var(--gap); padding: var(--pad); border-radius: var(--round); background: var(--box); border: 1px solid color-mix(in oklch, var(--edge) 68%, transparent); box-shadow: var(--low); transition: border-color var(--calm) var(--ease) }
 :root[data-theme="contrast"] :is(.box, .tiles div) { border: 1px solid var(--edge) }
 .box > header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 2px 18px; margin-bottom: 14px }
-.box > header p { color: var(--dim) }
+.box > header h2 { letter-spacing: .01em }
+.box > header p { color: var(--dim); font-size: 13.5px }
 .halves { display: grid; grid-template-columns: 1fr 1fr; column-gap: var(--gap); align-items: start }
 .halves > * { min-width: 0 }
 .ready { background: color-mix(in oklch, var(--beam) 9%, var(--box)) }
@@ -92,7 +104,8 @@ main.turned > article:not([hidden]) { animation: rise var(--calm) var(--ease) ba
 .alarm b { color: var(--down); display: block }
 
 /* home */
-#hero { position: relative; margin-top: var(--gap); height: clamp(340px, 46vh, 420px); border-radius: var(--round); overflow: hidden; background: var(--scene-night); color: var(--scene-moon) }
+#hero { position: relative; margin-top: var(--gap); height: clamp(340px, 46vh, 420px); border-radius: var(--round); overflow: hidden; background: var(--scene-night); color: var(--scene-moon); border: 1px solid color-mix(in oklab, var(--scene-line) 28%, transparent); box-shadow: var(--float) }
+#hero::after { content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit; box-shadow: inset 0 1px 0 color-mix(in oklab, var(--scene-white) 10%, transparent), inset 0 0 64px color-mix(in oklab, var(--scene-black) 32%, transparent) }
 #scene { position: absolute; inset: 0 }
 #scene canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; cursor: grab }
 #scene canvas:active { cursor: grabbing }
@@ -142,35 +155,22 @@ thead th { white-space: nowrap }
 #ranks .us .meter { background: linear-gradient(90deg, var(--beam) var(--p), var(--lift) 0) }
 #ranks .skip { border-top: 3px double var(--edge) }
 .chase { display: flex; align-items: center; gap: 22px; margin: 4px 0 16px }
-.chase .rank { font: 300 54px/1 var(--display); font-stretch: 112%; letter-spacing: -.03em; color: var(--beam) }
-.track { position: relative; flex: 1; height: 10px; margin: 0 16px; border-radius: var(--pill); background: linear-gradient(90deg, var(--steel), var(--beam)) 0 / var(--us) 100% no-repeat, var(--well) }
+.chase .rank { font: 300 54px/1 var(--display); font-stretch: 112%; letter-spacing: -.03em; font-variant-numeric: tabular-nums; color: var(--beam) }
+.track { position: relative; flex: 1; height: 10px; margin: 0 16px; border-radius: var(--pill); background: linear-gradient(90deg, var(--steel), var(--beam)) 0 / var(--us) 100% no-repeat, var(--well); box-shadow: inset 0 1px 2px var(--shade) }
 .track > * { position: absolute; top: 50%; transform: translate(-50%, -50%) }
 .track svg { left: var(--us); width: 36px; height: 32px; margin-top: -15px; color: var(--feather); filter: drop-shadow(0 2px 3px var(--shade-deep)); transition: left var(--slow) var(--ease) }
-.puck { left: var(--at); width: 26px; height: 26px; border-radius: var(--pill); border: 1.5px solid var(--steel); background: var(--high); font: 600 13px/23px var(--display); text-align: center; font-style: normal }
+.puck { left: var(--at); width: 26px; height: 26px; border-radius: var(--pill); border: 1.5px solid var(--steel); background: var(--high); box-shadow: 0 2px 6px var(--shade); font: 600 13px/23px var(--display); text-align: center; font-style: normal; transition: left var(--slow) var(--ease) }
 .puck.one { border-color: var(--violet); color: var(--violet) }
-.tiles { display: flex; flex-wrap: wrap; margin-top: var(--gap); border-radius: var(--round); overflow: hidden; background: var(--box); box-shadow: var(--low) }
+.tiles { display: flex; flex-wrap: wrap; margin-top: var(--gap); border-radius: var(--round); overflow: hidden; background: var(--box); border: 1px solid color-mix(in oklch, var(--edge) 68%, transparent); box-shadow: var(--low) }
 /* Each draws one hairline round itself; neighbours share it and the strip cuts off the outer one. */
-.tiles div { flex: 1 1 136px; min-width: 0; display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 2px; padding: 16px 20px; box-shadow: 0 0 0 1px var(--edge) }
-.tiles dd { font: 500 28px/1.15 var(--display); font-variant-numeric: tabular-nums }
-.tiles dt { color: var(--dim); font-size: 13.5px; line-height: 1.35 }
+.tiles div { flex: 1 1 136px; min-width: 0; display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 3px; padding: 16px 20px; box-shadow: 0 0 0 1px var(--edge); transition: background-color var(--quick) }
+.tiles div:hover { background: color-mix(in oklch, var(--lift) 55%, var(--box)) }
+.tiles dd { font: 500 28px/1.15 var(--display); font-variant-numeric: tabular-nums; letter-spacing: -.01em }
+.tiles dt { color: var(--dim); font-size: 13px; line-height: 1.35 }
 .lamp { display: inline-block; width: 10px; height: 10px; margin-right: 8px; border-radius: var(--pill); background: var(--steel) }
 .lamp.good { background: var(--up); box-shadow: 0 0 0 4px color-mix(in oklch, var(--up) 22%, transparent) }
-.lamp.wait { background: var(--amber) }
-.lamp.bad { background: var(--alarm) }
-
-#ranks .meter { display: block; height: 4px; margin-top: 3px; border-radius: var(--pill); background: linear-gradient(90deg, var(--steel) var(--p), transparent 0) }
-#ranks .us { color: var(--beam); font-weight: 650 }
-#ranks .us td { color: inherit; font-weight: inherit }
-#ranks .us .meter { background: linear-gradient(90deg, var(--beam) var(--p), transparent 0) }
-#ranks .skip { border-top: 3px double var(--edge) }
-
-.chase { display: flex; align-items: center; gap: 22px; margin: 4px 0 16px }
-.chase .rank { font: 500 50px/1 var(--display); color: var(--beam) }
-.track { position: relative; flex: 1; height: 14px; margin: 0 16px; border-radius: var(--pill); background: linear-gradient(90deg, var(--steel) var(--us), var(--shade) 0); box-shadow: inset 0 1px 3px var(--shade) }
-.track > * { position: absolute; top: 50%; transform: translate(-50%, -50%) }
-.track svg { left: var(--us); width: 38px; height: 34px; margin-top: -14px; color: var(--feather); filter: drop-shadow(0 2px 2px var(--shade)); transition: left var(--slow) }
-.puck { left: var(--at); width: 30px; height: 30px; border-radius: var(--pill); border: 4px dashed var(--ice); background: var(--high); outline: 1px solid var(--shade); font: 700 15px/22px var(--display); text-align: center; transition: left var(--slow) }
-.puck.one { background: var(--violet) }
+.lamp.wait { background: var(--amber); box-shadow: 0 0 0 4px color-mix(in oklch, var(--amber) 22%, transparent) }
+.lamp.bad { background: var(--alarm); box-shadow: 0 0 0 4px color-mix(in oklch, var(--alarm) 26%, transparent) }
 
 /* table */
 #tabs { scrollbar-width: none; display: flex; gap: 10px; padding-top: 18px; overflow-x: auto }
@@ -183,7 +183,7 @@ thead th { white-space: nowrap }
 .say b { color: var(--beam); font-weight: 650 }
 #highs { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 18px }
 #highs > div { min-width: 0 }
-#highs > div > b { display: block; font: 500 33px/1.15 var(--display) }
+#highs > div > b { display: block; font: 500 33px/1.15 var(--display); font-variant-numeric: tabular-nums }
 #highs p { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px }
 .watch { display: grid; grid-template-columns: 1fr 360px; gap: 18px; margin-top: 14px; align-items: stretch }
 .watch > * { min-width: 0 }
@@ -255,7 +255,8 @@ thead th { white-space: nowrap }
 .plate { position: relative; padding: .55cqw 1cqw; border-radius: max(8px, 1cqw); background: linear-gradient(color-mix(in oklab, var(--scene-raised) 94%, transparent), color-mix(in oklab, var(--scene-plate) 96%, transparent)); border: 1px solid color-mix(in oklab, var(--scene-line) 60%, transparent); box-shadow: inset 0 1px 0 color-mix(in oklab, var(--scene-white) 14%, transparent), 0 .5cqw 1.6cqw color-mix(in oklab, var(--scene-black) 60%, transparent); font-size: max(12px, 1.25cqw); line-height: 1.3; transition: border-color var(--calm), box-shadow var(--calm) }
 .plate b { display: block; font: 500 max(15px, 1.95cqw)/1.15 var(--display); font-variant-numeric: tabular-nums }
 .spot.me .plate { border-color: color-mix(in oklab, var(--scene-neon) 75%, transparent) }
-.spot.turn .plate { border-color: var(--scene-neon); box-shadow: 0 0 0 1px var(--scene-neon), 0 0 2.6cqw color-mix(in oklab, var(--scene-neon) 60%, transparent), inset 0 1px 0 color-mix(in oklab, var(--scene-white) 20%, transparent) }
+.spot.turn .plate { border-color: var(--scene-neon); box-shadow: 0 0 0 1px var(--scene-neon), 0 0 2.6cqw color-mix(in oklab, var(--scene-neon) 60%, transparent), inset 0 1px 0 color-mix(in oklab, var(--scene-white) 20%, transparent); animation: turn-pulse 2s ease-in-out infinite alternate }
+@keyframes turn-pulse { to { box-shadow: 0 0 0 2px var(--scene-neon), 0 0 3.6cqw color-mix(in oklab, var(--scene-neon) 75%, transparent), inset 0 1px 0 color-mix(in oklab, var(--scene-white) 24%, transparent) } }
 .spot.won .plate { background: linear-gradient(var(--scene-winlow), color-mix(in oklab, var(--scene-winlow) 55%, var(--scene-black))); border-color: var(--scene-win); box-shadow: 0 0 2.6cqw color-mix(in oklab, var(--scene-win) 50%, transparent) }
 .spot.fold .plate > * { opacity: .6 }
 .spot.fold .held { filter: brightness(.5) }
@@ -281,13 +282,13 @@ thead th { white-space: nowrap }
 #money div { flex-basis: 128px; padding: 12px 16px }
 #money dd { font-size: 25px }
 #form { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px 26px }
-#form b { display: block; font: 500 22px/1.2 var(--display) }
+#form b { display: block; font: 500 22px/1.2 var(--display); font-variant-numeric: tabular-nums }
 #form .meter { display: block; height: 5px; margin: 5px 0 4px; border-radius: var(--pill); background: linear-gradient(90deg, var(--steel), var(--beam)) 0 / var(--p) 100% no-repeat, var(--shade) }
 .bars { display: flex; align-items: center; gap: 4px; height: 92px; margin-top: 4px }
 .bars i { flex: 1; max-width: 34px; height: 100%; background: linear-gradient(var(--c), var(--c)) 0 var(--top) / 100% var(--tall) no-repeat, linear-gradient(var(--rim), var(--rim)) 0 50% / 100% 1px no-repeat; border-radius: var(--tiny) }
 .bars .won { --c: var(--up) } .bars .lost { --c: var(--down) }
 .sums { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px 18px; margin-bottom: 14px }
-.sums b { display: block; font: 500 22px/1.2 var(--display) }
+.sums b { display: block; font: 500 22px/1.2 var(--display); font-variant-numeric: tabular-nums }
 .mate { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; width: 100%; padding: 9px 10px; text-align: left; background: none; border: 0; border-top: 1px solid var(--edge); border-radius: 0 }
 .mate[aria-current=true] { background: var(--lift) }
 .mate small { display: block }
@@ -305,7 +306,8 @@ thead th { white-space: nowrap }
 
 /* players and hands */
 .people { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px }
-.person { min-width: 0; padding: 14px; border-radius: var(--round-small); background: var(--lift) }
+.person { min-width: 0; padding: 14px; border-radius: var(--round-small); background: var(--lift); border: 1px solid color-mix(in oklch, var(--edge) 60%, transparent); transition: border-color var(--quick), transform var(--quick) }
+.person:hover { border-color: var(--rim) }
 .person.fold { opacity: .6 }
 .person dl { display: grid; grid-template-columns: 1fr 1fr 1fr; margin-top: 10px }
 .person dl div { display: flex; flex-direction: column-reverse }
@@ -324,7 +326,8 @@ thead th { white-space: nowrap }
 .scroll { overflow-x: auto }
 .grid th, .grid td { padding: 8px 0 8px 14px; vertical-align: middle; white-space: nowrap }
 .grid th:first-child, .grid td:first-child { padding-left: 0 }
-.grid tbody tr:hover { background: var(--lift) }
+.grid tbody tr { transition: background-color var(--quick) }
+.grid tbody tr:hover { background: color-mix(in oklch, var(--lift) 75%, var(--box)) }
 .grid td small { display: block }
 .grid th button { min-height: 32px; padding: 0; border: 0; border-radius: var(--tiny); background: none; font-size: 13px; white-space: nowrap }
 .grid th button::after { content: "↕"; margin-left: 4px; opacity: .35 }
@@ -449,7 +452,7 @@ h3 > .who { max-width: 100% }
 .sieve label { display: grid; gap: 4px; font-size: 13px; color: var(--dim) }
 .sieve :is(select, input) { width: 150px; height: 44px }
 .sieve select { padding: 0 10px; color: inherit; font: inherit; background: var(--night); border: 1px solid var(--steel); border-radius: var(--round-small) }
-.reel input { accent-color: var(--beam, var(--beam)) }
+.reel input { accent-color: var(--beam) }
 #past li { grid-template-columns: 112px 110px 80px 170px 90px 1fr; content-visibility: auto; contain-intrinsic-size: auto 44px }
 #met tbody tr { content-visibility: auto; contain-intrinsic-size: auto 44px }
 .reel { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 14px }
@@ -468,6 +471,7 @@ dialog { max-width: 430px; color: inherit; background: var(--box); border: 1px s
 dialog[open], .tell:popover-open { transition: opacity var(--calm) var(--ease), transform var(--calm) var(--ease); opacity: 1; transform: translateY(0) }
 @starting-style { dialog[open], .tell:popover-open { opacity: 0; transform: translateY(10px) } }
 dialog::backdrop { background: var(--veil) }
+@supports (backdrop-filter: blur(1px)) { :root:not([data-theme="contrast"]) dialog::backdrop { backdrop-filter: blur(6px) } }
 dialog p { margin: 12px 0 }
 dialog input { display: block; width: 100% }
 .row { display: flex; gap: 10px; margin: 18px 0 0 }
@@ -662,7 +666,8 @@ legend { margin-bottom: 6px; color: var(--dim); font-size: 13px }
 #command:fullscreen { padding: 16px; background: var(--night); overflow: auto }
 .bridge { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 14px }
 /* One stage, as on Home: the core fills it, the words stand on the night beside it. */
-.stage { grid-column: 1 / -1; position: relative; min-height: 440px; border-radius: var(--round); overflow: hidden; background: var(--scene-night); color: var(--scene-moon) }
+.stage { grid-column: 1 / -1; position: relative; min-height: 440px; border-radius: var(--round); overflow: hidden; background: var(--scene-night); color: var(--scene-moon); border: 1px solid color-mix(in oklab, var(--scene-line) 28%, transparent); box-shadow: var(--float) }
+.stage::after { content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit; box-shadow: inset 0 1px 0 color-mix(in oklab, var(--scene-white) 10%, transparent), inset 0 0 64px color-mix(in oklab, var(--scene-black) 32%, transparent) }
 #bridgecore { position: absolute; inset: 0 }
 #bridgescore { position: relative; display: flex; flex-direction: column; justify-content: center; gap: 6px; min-height: 440px; max-width: 520px; padding: 32px 40px; color: var(--scene-soft); pointer-events: none }
 #bridgescore .over { font: 600 13px/1.4 var(--body); letter-spacing: .02em; color: var(--scene-bright) }
@@ -693,6 +698,15 @@ main { min-height: calc(100dvh - 62px) }
 .heat .lost { background: color-mix(in oklab, var(--down) var(--sure), var(--lift)) }
 
 @media (min-width: 641px) { .felt { aspect-ratio: 16 / 11 } }
+/* Setup form polish: clean grid alignment for fields and actions. */
+#setup-form { margin-top: 16px }
+#setup-form .row { flex-wrap: wrap; align-items: end; gap: 14px 18px }
+#setup-form label { display: grid; gap: 5px; font-size: 13px; color: var(--dim) }
+#setup-form label:has(input[type="checkbox"]) { display: flex; align-items: center; gap: 8px; min-height: 44px; color: var(--text) }
+#setup-form h3 { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--edge) }
+#setup-form h3 + p { margin-top: 4px }
+#setup-form input[type="number"], #setup-form input[type="text"], #setup-form input[type="password"] { min-width: 180px }
+
 /* Without a connection what stands here is old: it loses its colour, and the head says from when it is. */
 [data-lost] :is(#felt, .felt, .pulse, #scene) { filter: grayscale(.85) }
 #lookrate { margin-top: 14px }

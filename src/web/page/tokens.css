@@ -58,7 +58,7 @@
   --up: #86c99e; --down: #e4978f; --alarm: #b33e47; --alarm-back: #2b1817;
   --s1: #c98500; --s2: #3987e5; --s3: #d55181;
   --well: #0d100a; --veil: #0d100ac8;
-  --low: 0 1px 2px #00000042, 0 4px 12px #00000024;
+  --low: 0 1px 0 var(--glint) inset, 0 4px 12px #00000024;
   --glow: 0 0 0 1px var(--beam);
   --scene-night: #10130c; --scene-ink: #1b2015; --scene-plate: #161b11; --scene-raised: #242b1c; --scene-rail: #313826;
   --scene-shadow: #14170f; --scene-cloth: #1c2416; --scene-pool: #364428; --scene-line: #7b8561; --scene-bright: #ddb65f; --scene-neon: #ddb65f;
@@ -74,7 +74,7 @@
   --violet: oklch(.5 .18 295); --violet-soft: oklch(.5 .18 295 / .1); --amber: oklch(.55 .115 70);
   --up: oklch(.47 .11 160); --down: oklch(.51 .17 18); --alarm: oklch(.53 .19 20); --alarm-back: oklch(.95 .025 18);
   --s1: oklch(.52 .11 232); --s2: oklch(.52 .18 295); --s3: oklch(.6 .125 70);
-  --low: 0 1px 2px oklch(.35 .04 250 / .08), 0 4px 16px -8px oklch(.35 .04 250 / .14);
+  --low: 0 1px 0 var(--glint) inset, 0 2px 6px oklch(.35 .04 250 / .06), 0 8px 20px -10px oklch(.35 .04 250 / .14);
   --shade: oklch(.35 .04 250 / .14); --shade-deep: oklch(.35 .04 250 / .3); --well: oklch(.905 .014 236); --veil: oklch(.35 .04 250 / .45);
   --glow: 0 0 0 1px var(--beam), 0 6px 20px -8px oklch(.49 .108 232 / .5);
 }
