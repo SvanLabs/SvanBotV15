@@ -92,6 +92,14 @@ pub enum End {
 @derive(Copy, Eq, Show)
 pub enum Next { Stop, Rest, Wait, Dial }
 
+/// Why a bot may not connect now: it was asked to stop, or it is paused.
+@derive(Copy, Eq, Show)
+pub enum Halt {
+    Run,
+    Paused,
+    Stop,
+}
+
 /// When a bot may connect again. No I/O and no clock, so that `orders_tests.blood` can try every order.
 @derive(Copy)
 pub struct Door {
@@ -101,9 +109,9 @@ pub struct Door {
     refusals: u64 = 0,
 }
 
-pub fn Door.next(d: Door, mut c: Crew, i: u64, stop: bool, paused: bool, now: u64) -> Next {
-    if stop { return .Stop }
-    if paused || !c.may_play(i) { return .Rest }
+pub fn Door.next(d: Door, mut c: Crew, i: u64, halt: Halt, now: u64) -> Next {
+    if halt is .Stop { return .Stop }
+    if halt is .Paused || !c.may_play(i) { return .Rest }
     if now >= d.ready { return if c.dial(now) { .Dial } else { .Wait } }
     // Without Pro the others wait for this one. A key refused three times must not keep them all off the tables.
     if !c.pro && d.ready - now > MAX_BACKOFF_S * 1000 { c.bar(i) }

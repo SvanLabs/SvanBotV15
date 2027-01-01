@@ -6,7 +6,7 @@ namespace svan.engine
 
 /// Live river solving is on: the CFR river solver runs first and falls back to rollout when it does not fit.
 pub const SOLVE_RIVER: bool = true
-const SOLVE_ROUNDS: u64 = 200
+const SOLVE_ROUNDS: u64 = 20
 /// Bets and raises later in the round, as parts of the pot. Our own next move has the exact sizes
 /// of the options instead.
 const LATER_BETS: [f64; 2] = [0.5, 1.0]

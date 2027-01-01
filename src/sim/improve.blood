@@ -9,19 +9,55 @@
 /// maniacs. The search still takes them for the field, as it does live. `keep` builds the net in.
 /// `large=<weight>` (default 1) and `x8=<threshold>` (default 1, >=3x pot) add extra weight to
 /// lessons where our turn is a shove or a raise of at least that multiple of the pot; default 1 is unchanged.
+///
+/// Distillation (TKT-0223): `soft=<beta>` makes the stronger teacher (for example `models,count=1,apart`,
+/// with the exact river solver and the six-net ensemble) produce soft action targets and trains the
+/// student by cross-entropy instead of the default EV loss. Extra flags: `effort=boards,samples,runs`
+/// sets teacher effort (default 16,160,4), `seed=N` fixes the deterministic seeds (default 1 in soft mode),
+/// `exam=N` holds out N teacher-played tables for nats/calibration, `out=PATH` always writes the student,
+/// and `report=PATH` writes the deterministic provenance and exam report. Soft mode is deterministic for
+/// a fixed hands file, teacher spec, seed and flags; default mode is unchanged.
 namespace svan.sim.improve
 
 /// One of our turns: what the net sees, and what each action was worth.
-@derive(Copy)
 struct Lesson {
     x: [f32; 64]
     t: [f32; 16]
     /// Worth of each action against the best one, as a share of the pot. At most 0.
     worth: [f32; 10]
+    /// Teacher soft action distribution over the legal actions (sums to 1 in soft mode; zeros otherwise).
+    want: [f32; 10]
+    /// Whether study uses the soft cross-entropy loss rather than the default EV loss.
+    soft: bool
     can_fold: bool
     can_raise: bool
     /// 1.0 for the default loss; >1.0 oversamples a large-raise line when configured.
     weight: f32
+}
+
+/// Softmax over legal actions from the teacher's option worth; deterministic and sum 1.
+pub fn soft_target(worth: [f32; 10], can_fold: bool, can_raise: bool, beta: f32) -> [f32; 10] {
+    let out: [f32; 10] = [0.0f32; 10]
+    if !(beta > 0.0) { return out }
+    let top: f32 = -1.0e9
+    for a in 0..svan.engine.ACTIONS {
+        let legal = a == 1 || (a == 0 && can_fold) || (a >= 2 && can_raise)
+        if !legal { continue }
+        let z = worth[a] * beta
+        out[a] = z
+        top = std.f32.max(top, z)
+    }
+    let all: f32 = 0.0
+    for a in 0..svan.engine.ACTIONS {
+        let legal = a == 1 || (a == 0 && can_fold) || (a >= 2 && can_raise)
+        if !legal { out[a] = 0.0; continue }
+        out[a] = std.f32.exp(out[a] - top)
+        all += out[a]
+    }
+    if all > 0.0 {
+        for a in 0..svan.engine.ACTIONS { out[a] = out[a] / all }
+    }
+    out
 }
 
 /// The rule players' kinds (see `svan.sim.arena.by_rule`), as often as they are drawn.
@@ -42,7 +78,7 @@ pub fn share(word: str) -> Option<f32> {
 }
 
 /// Plays one table and writes down every turn of ours.
-fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effort, mix: f32, large_weight: f32, large_x8: f32, seed: u64) -> Vec<Lesson> {
+fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effort, mix: f32, large_weight: f32, large_x8: f32, soft: f32, seed: u64) -> Vec<Lesson> {
     let out: Vec<Lesson> = []
     let rng = svan.poker.Rng.new(seed)
     let deck: [u8; 52] = [0u8; 52]
@@ -82,11 +118,12 @@ fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effo
         }
         let t = b.think(k, hands[i], effort, rng.next())
         if t.samples == 0 { break }
-        let x = svan.engine.inputs(k.g, k.view, svan.engine.company(k.g.t, k.looks, i))
+        let x = svan.engine.inputs(k.g, k.view, svan.engine.company(k.g.t, k.looks, i), b.pos_fix)
         let l = Lesson {
             x,
             t: svan.engine.traits(k.g.t.street, k.best[hands[i]], k.now[hands[i]], b.combos.a[hands[i]], b.combos.b[hands[i]]),
-            worth: [0.0f32; 10], can_fold: t.facing, can_raise: t.count > 2,
+            worth: [0.0f32; 10], want: [0.0f32; 10], soft: soft > 0.0,
+            can_fold: t.facing, can_raise: t.count > 2,
             weight: if svan.sim.train.large_raise_x(x, large_x8) { large_weight } else { 1.0 },
         }
         let pot = std.f32.max(k.g.t.pot.to_f32(), 1.0)
@@ -99,6 +136,7 @@ fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effo
         }
         let top = t.chips[t.best]
         for a in 0..svan.engine.ACTIONS { l.worth[a] = std.f32.max((l.worth[a] - top) / pot, -3.0) }
+        if l.soft { l.want = soft_target(l.worth, l.can_fold, l.can_raise, soft) }
         out.push(l)
         // Mostly the best move, sometimes any, so the net also learns odd corners.
         let pick = if t.count > 1 && rng.unit() < 0.2 { 1 + rng.below(t.count - 1) } else { t.best }
@@ -111,15 +149,28 @@ fn table(b: svan.engine.Brain, s: svan.sim.arena.Setup, effort: svan.engine.Effo
 fn study(net: svan.engine.Policy, l: Lesson, mut g: Vec<f32>) -> f32 {
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
-    let p = svan.engine.choose(net.run(l.x, mut h1, mut h2), l.t, l.can_fold, l.can_raise)
+    let p = svan.engine.choose(net.run(l.x, mut h1, mut h2), l.t, svan.engine.Allowed { can_fold: l.can_fold, can_raise: l.can_raise })
+    let d: [f32; 192] = [0.0f32; 192]
+    let w = l.weight
+    if l.soft {
+        // Distillation: cross-entropy to the teacher's soft distribution. dL/dz = p - q.
+        let ce: f32 = 0.0
+        for a in 0..svan.engine.ACTIONS {
+            if l.want[a] > 0.0 { ce -= l.want[a] * std.f32.ln(p[a] + 1.0e-6) }
+            let e = (p[a] - l.want[a]) * w
+            for k in 0..svan.engine.TRAITS {
+                d[svan.engine.cell(a, k)] = e * l.t[k]
+            }
+        }
+        net.learn(l.x, h1, h2, d, mut g)
+        return ce * w
+    }
     let mean: f32 = 0.0
     let calm: f32 = 0.0
     for a in 0..svan.engine.ACTIONS {
         mean += p[a] * l.worth[a]
         calm += p[a] * std.f32.ln(p[a] + 1.0e-6)
     }
-    let d: [f32; 192] = [0.0f32; 192]
-    let w = l.weight
     for a in 0..svan.engine.ACTIONS {
         // Down the loss: chips given up, and a little for being too sure too early.
         let e = p[a] * (CALM * (std.f32.ln(p[a] + 1.0e-6) - calm) - (l.worth[a] - mean))
@@ -135,14 +186,87 @@ fn study(net: svan.engine.Policy, l: Lesson, mut g: Vec<f32>) -> f32 {
 const CALM: f32 = 0.004
 const BATCH: u64 = 512
 
+struct Score {
+    nats: f64
+    ece: f64
+    top: f64
+    count: u64
+}
+
+/// Held-out distillation metrics against teacher soft targets: mean cross-entropy in nats,
+/// top-action agreement, and 10-bin calibration error between student confidence and teacher
+/// probability on the student's chosen action.
+fn measure(net: svan.engine.Policy, lessons: [Lesson]) -> Score {
+    let nats: f64 = 0.0
+    let top: u64 = 0
+    let n: u64 = 0
+    let conf: [f64; 10] = [0.0f64; 10]
+    let target_p: [f64; 10] = [0.0f64; 10]
+    let count: [f64; 10] = [0.0f64; 10]
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    for l in lessons {
+        let p = svan.engine.choose(net.run(l.x, mut h1, mut h2), l.t, svan.engine.Allowed { can_fold: l.can_fold, can_raise: l.can_raise })
+        for a in 0..svan.engine.ACTIONS {
+            if l.want[a] > 0.0 {
+                nats -= l.want[a].to_f64() * std.f64.ln((p[a] + 1.0e-6).to_f64())
+            }
+        }
+        let best: u64 = 0
+        let qbest: u64 = 0
+        for a in 1..svan.engine.ACTIONS {
+            if p[a] > p[best] { best = a }
+            if l.want[a] > l.want[qbest] { qbest = a }
+        }
+        if best == qbest { top += 1 }
+        let c = p[best]
+        let b = std.num.min((c * 10.0).to_u64(), 9)
+        conf[b] += c.to_f64()
+        target_p[b] += l.want[best].to_f64()
+        count[b] += 1.0
+        n += 1
+    }
+    let ece: f64 = 0.0
+    if n > 0 {
+        for b in 0..10u64 {
+            if count[b] > 0.0 {
+                let d = conf[b] - target_p[b]
+                ece += (if d < 0.0 { -d } else { d }) / n.to_f64()
+            }
+        }
+    }
+    let denom = if n > 0 { n.to_f64() } else { 1.0 }
+    Score { nats: nats / denom, ece, top: top.to_f64() / denom, count: n }
+}
+
+fn append_teacher_file(mut data: Vec<u8>, path: str) needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+    if got is .Some(b) { data.push_bytes(b.view_of()) }
+}
+
+fn teacher_hash(spec: str) -> str needs { std.sys.Fs } {
+    let folder = spec.split(",")[0].clone()
+    let data: Vec<u8> = []
+    data.push_bytes(std.bytes.of_str(spec).view_of())
+    for name in ["policy.net", "policy-2.net", "policy-3.net", "policy-4.net", "policy-5.net", "policy-6.net", "own.net"] {
+        append_teacher_file(mut data, "$folder/$name")
+    }
+    svan.update.hex(std.crypto.sha256(data.view_of()))
+}
+
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } { work()? }
 }
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
-    let b = svan.sim.compare.build(args[1])?
+    if args.len() < 5 {
+        std.sys.Stdio.write_out("Usage: improve <hands.jsonl> <spec> <rounds> <tables> <passes> ...\n")?
+        return
+    }
+    let (hands, file_sum) = svan.sim.train.load_hands_file_sum(args[0])?
+    let spec = args[1].clone()
+    let b = svan.sim.compare.build(spec)?
     let folder = args[1].split(",")[0].clone()
     let rounds = std.num.parse_u64(args[2]) ?? 4
     let count = std.num.parse_u64(args[3]) ?? 1000
@@ -151,14 +275,43 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let keep_it = false
     let large_weight = 1.0f32
     let large_x8 = 1.0f32
+    let soft: f32 = 0.0
+    let effort = svan.engine.Effort { boards: 16, samples: 160, runs: 4 }
+    let exam_tables: u64 = 0
+    let seed_arg: u64 = 1
+    let has_seed = false
+    let out_path: str = ""
+    let report_path: str = ""
     for i in 5..args.len() {
         if args[i] == "keep" { keep_it = true }
         else if share(args[i]) is .Some(v) { mix = v }
         else if args[i].starts_with("large=") { large_weight = (std.num.parse_f64(args[i][6..]) ?? 1.0).to_f32() }
         else if args[i].starts_with("x8=") { large_x8 = (std.num.parse_f64(args[i][3..]) ?? 1.0).to_f32() }
-        else { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
+        else if args[i].starts_with("soft=") {
+            let v = (std.num.parse_f64(args[i][5..]) ?? -1.0).to_f32()
+            if !(v > 0.0) { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
+            soft = v
+        } else if args[i].starts_with("seed=") {
+            seed_arg = std.num.parse_u64(args[i][5..]) ?? 0
+            if seed_arg == 0 { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
+            has_seed = true
+        } else if args[i].starts_with("exam=") {
+            exam_tables = std.num.parse_u64(args[i][5..]) ?? 0
+        } else if args[i].starts_with("out=") { out_path = args[i][4..].clone() }
+        else if args[i].starts_with("report=") { report_path = args[i][7..].clone() }
+        else if args[i].starts_with("effort=") {
+            let eff = args[i][7..].clone()
+            let pr = eff.split(",")
+            if pr.len() != 3 { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
+            let bs = std.num.parse_u64(pr[0]) ?? 0
+            let ss = std.num.parse_u64(pr[1]) ?? 0
+            let rs = std.num.parse_u64(pr[2]) ?? 0
+            if bs == 0 || ss == 0 || rs == 0 { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
+            effort = svan.engine.Effort { boards: bs, samples: ss, runs: rs }
+        } else { fail std.sys.io(std.sys.IoKind.Invalid, args[i]) }
     }
-    let all = svan.sim.arena.setups(hands[0..svan.sim.train.unseen_from(hands.len())], hands.len() / 7)
+    let unseen = svan.sim.train.unseen_from(hands.len())
+    let all = svan.sim.arena.setups(hands[0..unseen], hands.len() / 7)
     if all.is_empty() {
         std.sys.Stdio.write_out("No playable training tables found.\n")?
         return
@@ -169,21 +322,36 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         for i in 2880u64..4096 { net.w[i] = 0.0 }
         b.own = .Some(move net)
     }
-    let effort = svan.engine.Effort { boards: 16, samples: 160, runs: 4 }
+    let start_net = b.own.clone()
+    let exam_lessons: Vec<Lesson> = []
+    if soft > 0.0 && exam_tables > 0 {
+        let exam_setups = svan.sim.arena.setups(hands[0..hands.len()], unseen)
+        if !exam_setups.is_empty() {
+            let erng = svan.poker.Rng.new(seed_arg + 7_000_000)
+            let ejobs: Vec<u64> = []
+            for _ in 0..exam_tables { ejobs.push(erng.next()) }
+            let egot = std.tasks.par_map_dynamic(ejobs, 8, { seed => table(b, exam_setups[seed % exam_setups.len()], effort, 0.0, 1.0, 1.0, soft, seed) })
+            for q in egot { for l in q { exam_lessons.push(l.clone()) } }
+            std.sys.Stdio.write_out("exam: ${exam_lessons.len()} held-out turns from $exam_tables tables\n")?
+        }
+    }
     let began = std.perf.now_ns()
-    let rng = svan.poker.Rng.new(began)
+    let training_seed = if has_seed { seed_arg } else { 1u64 }
+    let rng = if soft > 0.0 { svan.poker.Rng.new(training_seed) } else { svan.poker.Rng.new(began) }
     let lessons: Vec<Lesson> = []
+    let final_path: str = ""
+    let kept_last = false
     for round in 0..rounds {
         let jobs: Vec<u64> = []
         for _ in 0..count { jobs.push(rng.next()) }
-        let got = std.tasks.par_map_dynamic(jobs, 8, { seed => table(b, all[seed % all.len()], effort, mix, large_weight, large_x8, seed) })
+        let got = std.tasks.par_map_dynamic(jobs, 8, { seed => table(b, all[seed % all.len()], effort, mix, large_weight, large_x8, soft, seed) })
         // The last three rounds count: older ones were weighed with a worse net.
         let old = lessons.len()
         let fresh: Vec<Lesson> = []
         let keep = if old > LAST { old - LAST } else { 0 }
-        for i in keep..old { fresh.push(lessons[i]) }
+        for i in keep..old { fresh.push(lessons[i].clone()) }
         let first_new = fresh.len()
-        for q in got { for l in q { fresh.push(l) } }
+        for q in got { for l in q { fresh.push(l.clone()) } }
         lessons = move fresh
         if lessons.is_empty() {
             std.sys.Stdio.write_out("round $round: no turns collected, skipping\n")?
@@ -242,11 +410,45 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
             se = std.f64.max(std.f64.sqrt(var / n_late.to_f64()), 1.0e-6)
         }
         let improved = new_count > 0 && late > 0.0 && n_late >= 2 && should_take_over(gain, se, false)
-        let target = if improved { "$folder/own.net" } else { "$folder/own.net.tried" }
-        std.sys.write_text(target, net.save())?
+        kept_last = improved
+        if out_path.is_empty() {
+            let target = if improved { "$folder/own.net" } else { "$folder/own.net.tried" }
+            std.sys.write_text(target, net.save())?
+            final_path = target.clone()
+        } else {
+            std.sys.write_text(out_path, net.save())?
+            final_path = out_path.clone()
+        }
         if improved { b.own = .Some(move net) }
         std.sys.Stdio.write_out("round $round: $new_count new turns, loses $before_avg of the pot a turn, $after_avg after learning, kept=$improved, ${(std.perf.now_ns() - began) / 1000000} ms\n")?
     }
+    if final_path.is_empty() {
+        std.sys.Stdio.write_out("No student was written.\n")?
+        return
+    }
+    let student = svan.sim.arena.load_net(final_path)?
+    let empty_score = Score { nats: 0.0, ece: 0.0, top: 0.0, count: 0 }
+    let student_score = if exam_lessons.is_empty() { empty_score } else { measure(student, exam_lessons) }
+    let base_score = if exam_lessons.is_empty() { empty_score } else if start_net is .Some(base) { measure(base, exam_lessons) } else { empty_score }
+    std.sys.Stdio.write_out("held-out incumbent: nats ${base_score.nats} ece ${base_score.ece} top ${base_score.top} (${base_score.count})\n")?
+    std.sys.Stdio.write_out("held-out student: nats ${student_score.nats} ece ${student_score.ece} top ${student_score.top} (${student_score.count})\n")?
+    let prov = "distill v1\n"
+    prov.push("teacher $spec\n")
+    if soft > 0.0 { prov.push("teacher_sha256 ${teacher_hash(spec)}\n") }
+    prov.push("hands_sha256 $file_sum\n")
+    prov.push("data_cutoff learned_from $unseen of ${hands.len()} hands; held_out_from $unseen\n")
+    prov.push("seed $training_seed\n")
+    prov.push("beta $soft\n")
+    prov.push("effort ${effort.boards},${effort.samples},${effort.runs}\n")
+    prov.push("rounds $rounds tables $count passes $passes\n")
+    prov.push("exam_tables $exam_tables exam_lessons ${exam_lessons.len()}\n")
+    prov.push("incumbent nats ${base_score.nats} ece ${base_score.ece} top ${base_score.top} count ${base_score.count}\n")
+    prov.push("student nats ${student_score.nats} ece ${student_score.ece} top ${student_score.top} count ${student_score.count}\n")
+    prov.push("kept $kept_last\n")
+    let net_text = svan.engine.Policy.save(student)
+    prov.push("student_sha256 ${svan.update.hex(std.crypto.sha256(std.bytes.of_str(net_text).view_of()))}\n")
+    if soft > 0.0 { std.sys.write_text("${final_path}.from", prov)? }
+    if !report_path.is_empty() { std.sys.write_text(report_path, prov)? }
     if keep_it {
         std.sys.Stdio.write_out("To build it into the program: tools/build_nets.py\n")?
     }

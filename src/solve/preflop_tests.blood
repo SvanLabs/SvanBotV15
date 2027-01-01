@@ -54,3 +54,95 @@ test "anchored_strategy clamps confidence to [0,1]" {
     let (f2, c2, r2) = anchored_strategy(0.8, 0.1, 0.1, 0.2, 0.3, 0.5, 2.0)
     assert f2 == 0.8 && c2 == 0.1 && r2 == 0.1
 }
+
+test "preflop setup sizes its DCFR table by decision nodes, not hand entries" {
+    let sizes: Vec<f64> = Vec.with_capacity<f64>(0)
+    let raises: Vec<f64> = Vec.with_capacity<f64>(0)
+    let (game, _, _, total_slots) = preflop_heads_up_setup(100.0, 20.0, sizes, raises, 0)
+    assert total_slots == game.tree.nodes.len()
+    assert total_slots < 1326
+}
+
+test "build_heads_up_blueprint reads root PLAY slot, not raw tree.root" {
+    let sizes: Vec<f64> = Vec.with_capacity<f64>(0)
+    let raises: Vec<f64> = Vec.with_capacity<f64>(0)
+    let (game, _, _, total_slots) = preflop_heads_up_setup(100.0, 20.0, sizes, raises, 0)
+    let play_slots = build_play_slots(game.tree)
+    let root_slot = play_slots[game.tree.root]
+    assert game.tree.nodes[game.tree.root].kind == PLAY
+    assert root_slot != game.tree.root
+
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(1326u64)
+    hands_per.push(1326u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(total_slots)
+    slots_per.push(total_slots)
+    let run = new_dcfr(2, hands_per, slots_per, total_slots, 0.95)
+
+    // Populate the PLAY slot with a distinct non-uniform distribution for hand 0.
+    let base = dcfr_offset(run, 0, root_slot, 0, 0)
+    run.sum[base + 0] = 3.0
+    run.sum[base + 1] = 1.0
+    // Put a decoy distribution at the raw tree.root index if it differs.
+    let raw_base = dcfr_offset(run, 0, game.tree.root, 0, 0)
+    run.sum[raw_base + 0] = 1.0
+    run.sum[raw_base + 1] = 9.0
+
+    let entries = build_heads_up_blueprint(run, game.tree, 0)
+    assert entries.len() == 1326
+    assert entries[0].fold_prob > 0.74 && entries[0].fold_prob < 0.76
+    assert entries[0].call_prob > 0.24 && entries[0].call_prob < 0.26
+}
+
+test "build_heads_up_blueprint sums all raise actions beyond index 2" {
+    let sizes = Vec.with_capacity<f64>(0)
+    let raises = Vec.with_capacity<f64>(2)
+    raises.push(0.5)
+    raises.push(1.0)
+    let (game, _, _, total_slots) = preflop_heads_up_setup(200.0, 20.0, sizes, raises, 1)
+    let play_slots = build_play_slots(game.tree)
+    let root_slot = play_slots[game.tree.root]
+    let nd = game.tree.nodes[game.tree.root]
+    assert nd.count >= 4
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(1326u64)
+    hands_per.push(1326u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(total_slots)
+    slots_per.push(total_slots)
+    let run = new_dcfr(2, hands_per, slots_per, total_slots, 0.95)
+    let base = dcfr_offset(run, nd.actor, root_slot, 0, 0)
+    run.sum[base + 0] = 1.0
+    run.sum[base + 1] = 2.0
+    run.sum[base + 2] = 3.0
+    run.sum[base + 3] = 4.0
+    let entries = build_heads_up_blueprint(run, game.tree, nd.actor)
+    assert entries.len() == 1326
+    let sum = entries[0].fold_prob + entries[0].call_prob + entries[0].raise_prob
+    assert sum > 0.999 && sum < 1.001
+    assert entries[0].raise_prob > 0.69 && entries[0].raise_prob < 0.71
+}
+
+test "preflop_heads_up_setup does not double-count blinds in root pot" {
+    let sizes = Vec.with_capacity<f64>(0)
+    let raises = Vec.with_capacity<f64>(0)
+    let (game, _, _, _) = preflop_heads_up_setup(100.0, 20.0, sizes, raises, 0)
+    let nd = game.tree.nodes[game.tree.root]
+    assert nd.kind == PLAY
+    let fold_kid = game.tree.kids[nd.first]
+    let fold_nd = game.tree.nodes[fold_kid]
+    // SB folding immediately loses only SB (10.0), not SB + half (20.0).
+    let sh = Vec.with_capacity<Hand>(2)
+    sh.push(Hand { a: 0, b: NONE }); sh.push(Hand { a: 1, b: NONE })
+    let sr = Vec.with_capacity<f64>(2)
+    sr.push(1.0); sr.push(1.0)
+    let sample = Sample { n: 2, hands: sh, reach: sr }
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(1326u64)
+    hands_per.push(1326u64)
+    let p0 = dcfr_payoff(game.tree, fold_nd, 0, sample)
+    let p1 = dcfr_payoff(game.tree, fold_nd, 1, sample)
+    assert p0 == -10.0
+    assert p1 == 10.0
+}

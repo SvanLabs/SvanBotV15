@@ -64,10 +64,10 @@ test "players of one hand are one piece of evidence" {
     let apart: Vec<Seen> = []
     let together: Vec<Seen> = []
     for i in 0u64..100u64 {
-        let x = s
+        let x = s.clone()
         x.strength = if i / 2 % 2 == 0 { 1.0 } else { 0.0 }
         x.hand = i
-        apart.push(x)
+        apart.push(x.clone())
         x.hand = i / 2
         together.push(x)
     }

@@ -1,0 +1,469 @@
+/// Copyable prompts for fixing play and health, built only from the JSON files the keeper and the
+/// daily job leave: `health.json`, `incidents.json` and the lab report (`SVAN_LAB`). For the owner;
+/// it changes nothing and holds no secrets, hole cards or thoughts.
+namespace svan.web
+
+const MAX_PROMPTS: u64 = 24
+const MAX_READ: u64 = 1_000_000
+
+@derive(std.Json, Eq, Show)
+pub struct Fix {
+    pub id: str,
+    pub kind: str,
+    pub title: str,
+    pub problem: str,
+    pub evidence: str,
+    pub files: Vec<str>,
+    pub prompt: str,
+    /// Relative or http(s) links from the source row (docs/manifest, evidence, report).
+    pub links: Vec<str>,
+    /// Unix milliseconds.
+    pub timestamp: i64,
+}
+
+@derive(std.Json)
+pub struct Fixes {
+    pub at: i64,
+    pub prompts: Vec<Fix>,
+}
+
+/// Keep only plain printable text, clipped to `most` bytes, on a UTF-8 boundary.
+fn clean(text: str, most: u64) -> str {
+    let b = std.bytes.of_str(text).view_of()
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len {
+        if out.len() >= most { break }
+        let c = b[i]
+        if c >= 32 && c != 127 { out.push_byte(c) }
+        else if c == 10 || c == 9 || c == 13 { out.push_byte(32) }
+    }
+    let v = out.view_of()
+    let end = v.len
+    while end > 0 {
+        let got = std.text.from_utf8_slice(v[0..end]) ?? ""
+        if !got.is_empty() { return got.trim().clone() }
+        end -= 1
+    }
+    ""
+}
+
+/// One decimal place, deterministic and bounded.
+fn tenth(x: f64) -> str {
+    let y = std.f64.max(-1_000_000_000.0, std.f64.min(x, 1_000_000_000.0))
+    let sign = if y < 0.0 { "-" } else { "" }
+    let scaled = std.f64.round(std.f64.abs(y) * 10.0).to_i64()
+    "$sign${scaled / 10}.${scaled % 10}"
+}
+
+/// Whole number, deterministic and bounded (for decision/hand counts).
+fn whole(x: f64) -> str {
+    let y = std.f64.max(-1_000_000_000.0, std.f64.min(x, 1_000_000_000.0))
+    "${std.f64.round(y).to_i64()}"
+}
+
+fn num_of(v: std.json.Value, at: u64, fallback: f64) -> f64 {
+    let .Some(x) = v.at_view(at) else { return fallback }
+    if x.as_f64() is .Some(f) { return f }
+    if x.as_i64() is .Some(i) { return i.to_f64() }
+    if x.as_u64() is .Some(u) { return u.to_f64() }
+    fallback
+}
+
+fn int_at(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    if v.get_view(key) is .Some(x) {
+        if x.as_i64() is .Some(i) { return i }
+        if x.as_u64() is .Some(u) { return std.num.min(u, 9_223_372_036_854_775_807).to_i64() }
+        if x.as_f64() is .Some(f) { return std.f64.round(f).to_i64() }
+    }
+    fallback
+}
+
+fn str_at(v: std.json.Value, key: str, fallback: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s.clone() }
+    }
+    fallback.clone()
+}
+
+fn bool_at(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+
+fn join_names(items: Vec<str>, none: str) -> str {
+    if items.is_empty() { none.clone() } else { std.text.join(items, ", ") }
+}
+
+fn add_file(mut out: Vec<str>, path: str) {
+    if !out.contains(path) { out.push(path.clone()) }
+}
+
+fn files_for(kind: str, words: str) -> Vec<str> {
+    let t = std.text.lower("$kind $words")
+    let out: Vec<str> = []
+    if t.contains("raise") || t.contains("size") || t.contains("bet") || t.contains("pot") || t.contains("aggress") {
+        add_file(mut out, "src/engine/game.blood")
+        add_file(mut out, "src/engine/search.blood")
+        add_file(mut out, "src/engine/track.blood")
+        add_file(mut out, "docs/engineering/EV_SIZING_PROTOCOL.md")
+    }
+    if t.contains("hand") || t.contains("turn") || t.contains("river") || t.contains("flop") || t.contains("call") {
+        add_file(mut out, "src/engine/search.blood")
+        add_file(mut out, "src/engine/track.blood")
+    }
+    if t.contains("missing") || t.contains("lost") || t.contains("save") || t.contains("record") || t.contains("broken") || t.contains("line") {
+        add_file(mut out, "src/client/view.blood")
+        add_file(mut out, "src/client/session.blood")
+        add_file(mut out, "src/web/health.blood")
+        add_file(mut out, "src/web/incidents.blood")
+    }
+    if t.contains("slow") || t.contains("safe") || t.contains("think") || t.contains("memory") || t.contains("leak") {
+        add_file(mut out, "src/engine/search.blood")
+        add_file(mut out, "src/engine/track.blood")
+        add_file(mut out, "src/client/session.blood")
+        add_file(mut out, "src/web/health.blood")
+    }
+    if t.contains("net") || t.contains("model") || t.contains("weight") {
+        add_file(mut out, "models/")
+        add_file(mut out, "src/engine/net.blood")
+        add_file(mut out, "tools/daily.sh")
+    }
+    if t.contains("bot ") || t.contains("connect") || t.contains("offline") {
+        add_file(mut out, "src/client/live.blood")
+        add_file(mut out, "src/client/session.blood")
+        add_file(mut out, "src/web/incidents.blood")
+    }
+    if t.contains("copy") || t.contains("disk") || t.contains("nightly") {
+        add_file(mut out, "tools/full_disk.sh")
+        add_file(mut out, "docs/engineering/RUNBOOK.md")
+    }
+    if out.is_empty() {
+        add_file(mut out, "src/engine/search.blood")
+        add_file(mut out, "src/engine/track.blood")
+        add_file(mut out, "src/sim/knowledge.blood")
+        add_file(mut out, "src/web/fixes.blood")
+    }
+    add_file(mut out, "tools/auto_experiment.py")
+    out
+}
+
+fn add_fix(mut out: Vec<Fix>, fix: Fix) {
+    if out.len() >= MAX_PROMPTS { return }
+    for x in out { if x.id == fix.id { return } }
+    out.push(fix.clone())
+}
+
+fn make_fix(id: str, kind: str, title: str, problem: str, evidence: str, files: Vec<str>, now: i64) -> Fix {
+    let clean_files: Vec<str> = []
+    for f in files { clean_files.push(clean(f, 120)) }
+    let lines: Vec<str> = [
+        "Problem: ${clean(problem, 600)}",
+        "Evidence: ${clean(evidence, 600)}",
+        "Files to look at: ${std.text.join(clean_files, ", ")}",
+        "Acceptance and gate:",
+        "- Fix the root cause with the smallest change; add or update focused tests.",
+        "- Prove it with a paired fresh-table compare against the current champion (champion frozen cards, same seeds, all-in luck out).",
+        "- Pass only when the whole 95% CI of bb/100 is > 0 and no field is worse (no category with whole 95% CI < 0).",
+        "- Never edit gates, evaluators, or live weights; leave play unchanged unless the gate passes.",
+        "- Open a PR with the evidence; do not merge or deploy without owner review.",
+        "Timestamp: $now",
+    ]
+    Fix {
+        id: clean(id, 160),
+        kind: clean(kind, 32),
+        title: clean(title, 160),
+        problem: clean(problem, 600),
+        evidence: clean(evidence, 600),
+        files: clean_files,
+        prompt: std.text.join(lines, "\n"),
+        links: [],
+        timestamp: now,
+    }
+}
+
+fn with_links(f: Fix, links: Vec<str>) -> Fix {
+    Fix {
+        id: f.id.clone(), kind: f.kind.clone(), title: f.title.clone(), problem: f.problem.clone(),
+        evidence: f.evidence.clone(), files: f.files.clone(), prompt: f.prompt.clone(), links: links.clone(),
+        timestamp: f.timestamp,
+    }
+}
+
+fn add_link(mut out: Vec<str>, raw: str) {
+    if out.len() >= 4 { return }
+    let s = clean(raw, 200)
+    if s.is_empty() { return }
+    let ok = s.starts_with("docs/") || (s.starts_with("/") && !s.starts_with("//")) || s.starts_with("target/") || s.starts_with("http://") || s.starts_with("https://")
+    if ok && !out.contains(s) { out.push(s) }
+}
+
+fn links_of(x: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if x.get_view("links") is .Some(l) {
+        if l.as_str() is .Some(s) { add_link(mut out, s) }
+        for key in ["manifest", "evidence", "report"] {
+            if l.get_view(key) is .Some(v) {
+                if v.as_str() is .Some(s) { add_link(mut out, s) }
+            }
+        }
+        for i in 0..std.num.min(l.len(), 8) {
+            if l.at_view(i) is .Some(v) {
+                if v.as_str() is .Some(s) { add_link(mut out, s) }
+            }
+        }
+    }
+    out
+}
+
+fn why_text(root: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if root.get_view("why") is .Some(why) {
+        for i in 0..std.num.min(why.len(), 8) {
+            let .Some(row) = why.at_view(i) else { break }
+            let reason = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+            let times = num_of(row, 1, 0.0)
+            if !reason.is_empty() { out.push("${clean(reason, 60)} (${tenth(times)})") }
+        }
+    }
+    join_names(out, "no reason recorded")
+}
+
+fn from_knowledge(rows: std.json.Value, suffix: str, id_prefix: str, now: i64, mut out: Vec<Fix>) {
+    let total = std.num.min(rows.len(), 120)
+    for i in 0..total {
+        let .Some(row) = rows.at_view(i) else { break }
+        let name = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+        if name.is_empty() { continue }
+        let count = num_of(row, 1, 0.0)
+        let hands = num_of(row, 2, 0.0)
+        let said = num_of(row, 3, 0.0)
+        let got = num_of(row, 4, 0.0)
+        let got_err = num_of(row, 5, 0.0)
+        let gap_err = num_of(row, 6, 0.0)
+        let leak = if row.at_view(8) is .Some(x) { x.as_str() ?? "" } else { "" }
+        let gap = got - said
+        let under = said - got > gap_err && gap_err >= 0.0
+        if leak.is_empty() && !under { continue }
+        let tag = if leak.is_empty() { "promise gap" } else { leak }
+        let title = if name.contains("raise") { "Raise under-delivery: $name" } else { "Leak: $name" }
+        let problem = "Spot '$name' is marked '$tag'$suffix: what the bot said a decision would bring is above what actually came."
+        let evidence = "${whole(count)} decisions in ${whole(hands)} hands; said ${tenth(said)} chips, came ${tenth(got)} ± ${tenth(got_err)}; gap ${tenth(gap)} ± ${tenth(gap_err)} (95% intervals)."
+        let files = files_for("leak", "$name $tag")
+        add_fix(mut out, make_fix("$id_prefix:${clean(name, 80)}", "leak", title, problem, evidence, files, now))
+    }
+}
+
+fn from_lab(lab: str, now: i64, mut out: Vec<Fix>) {
+    if lab.is_empty() || lab.len() > MAX_READ { return }
+    let .Ok(root) = try std.json.Value.parse(lab) else { return }
+    let knowledge: Option<std.json.Value> = .None
+    if root.get_view("knowledge") is .Some(k) { knowledge = .Some(k.to_owned()) }
+    else if root.get_view("rows") is .Some(_) { knowledge = .Some(root.clone()) }
+    if knowledge is .Some(k) {
+        if k.get_view("rows") is .Some(rows) { from_knowledge(rows, "", "leak", now, mut out) }
+        if k.get_view("recent") is .Some(recent) {
+            if recent.get_view("rows") is .Some(rows) { from_knowledge(rows, " (recent days)", "leak-recent", now, mut out) }
+        }
+    }
+    if root.get_view("experiments") is .Some(exps) {
+        for i in 0..std.num.min(exps.len(), 80) {
+            let .Some(x) = exps.at_view(i) else { break }
+            let name = str_at(x, "name", "experiment ${i + 1}")
+            let idea = str_at(x, "idea", "")
+            let how = str_at(x, "test", "")
+            let result = str_at(x, "result", "")
+            let verdict = str_at(x, "verdict", "")
+            let status = std.text.lower(str_at(x, "status", ""))
+            let note = str_at(x, "note", "")
+            let date = str_at(x, "date", "")
+            let links = links_of(x)
+            let link_text = join_names(links, "none")
+            let files = files_for("experiment", "$name $idea $how")
+            if !status.is_empty() {
+                let evidence = "status: ${clean(status, 20)}; idea: ${clean(idea, 160)}; test: ${clean(how, 120)}; result: ${clean(result, 120)}; links: ${clean(link_text, 160)}; date: ${clean(date, 40)}${if note.is_empty() { "" } else { "; note: ${clean(note, 160)}" }}"
+                let id_status = clean(status, 20)
+                let fix = if status == "queued" {
+                    make_fix("$id_status:${clean(name, 80)}", "experiment",
+                        "Experiment queued: $name",
+                        "Experiment '$name' is pre-registered and waits for a run; do not edit gates or weights to skip the queue.",
+                        evidence, files, now)
+                } else if status == "running" {
+                    make_fix("$id_status:${clean(name, 80)}", "experiment",
+                        "Experiment running: $name",
+                        "Experiment '$name' is running its pre-registered stages; wait for the ledger verdict before acting.",
+                        evidence, files, now)
+                } else if status == "passed" {
+                    make_fix("passed:${clean(name, 80)}", "experiment",
+                        "Experiment passed — promote: $name",
+                        "Experiment '$name' passed both gates: open the ready PR branch with its evidence and let the normal review, checks and updater canary promote it.",
+                        evidence, files, now)
+                } else if status == "failed" {
+                    make_fix("failed:${clean(name, 80)}", "experiment",
+                        "Experiment failed — do not retry as-is: $name",
+                        "Experiment '$name' failed a pre-registered gate: do not retry it as-is. Only a new pre-registered hypothesis with a different mechanism may revisit it.",
+                        evidence, files, now)
+                } else {
+                    make_fix("unproven:${clean(name, 80)}", "experiment",
+                        "Unproven — gate before use: $name",
+                        "Experiment '$name' has no final verdict yet: do not treat it as a win or live change without a fresh gate.",
+                        evidence, files, now)
+                }
+                add_fix(mut out, with_links(fix, links))
+                continue
+            }
+            let evidence = "idea: ${clean(idea, 160)}; test: ${clean(how, 120)}; result: ${clean(result, 120)}; verdict: ${clean(verdict, 40)}; date: ${clean(date, 40)}${if note.is_empty() { "" } else { "; note: ${clean(note, 160)}" }}"
+            let v = std.text.lower(verdict)
+            if v == "kept" || v == "solved" {
+                add_fix(mut out, make_fix("keep:${clean(name, 80)}", "experiment",
+                    "What works — keep: $name",
+                    "Experiment '$name' was $verdict: this is proven and must not regress.",
+                    evidence, files, now))
+            } else if v == "dropped" || v == "failed" || v == "rejected" {
+                add_fix(mut out, make_fix("do-not-retry:${clean(name, 80)}", "experiment",
+                    "Do not retry: $name",
+                    "Experiment '$name' was $verdict: do not retry it as-is. Only a new pre-registered hypothesis with a different mechanism may revisit it.",
+                    evidence, files, now))
+            } else {
+                add_fix(mut out, make_fix("unproven:${clean(name, 80)}", "experiment",
+                    "Unproven — gate before use: $name",
+                    "Experiment '$name' is not proven (verdict '$verdict'): do not treat it as a win or live change without a fresh gate.",
+                    evidence, files, now))
+            }
+        }
+    }
+    if root.get_view("gates") is .Some(gates) {
+        for i in 0..std.num.min(gates.len(), 40) {
+            let .Some(g) = gates.at_view(i) else { break }
+            let name = str_at(g, "name", "gate ${i + 1}")
+            let state = str_at(g, "state", "unknown")
+            let why = str_at(g, "why", "")
+            if state == "pass" { continue }
+            let evidence = "state: ${clean(state, 60)}; why: ${clean(why, 240)}"
+            let files = files_for("gate", "$name $why")
+            add_fix(mut out, make_fix("gate:${clean(name, 80)}", "gate",
+                "Gate not verified — $name: $state",
+                "Gate '$name' is '$state', so the gate cannot yet prove a play change.",
+                evidence, files, now))
+        }
+    }
+}
+
+fn from_health(health: str, now: i64, mut out: Vec<Fix>) {
+    if health.is_empty() || health.len() > MAX_READ { return }
+    let .Ok(root) = try std.json.Value.parse(health) else { return }
+    let at = int_at(root, "at", 0)
+    let missing_total: i64 = 0
+    let missing_bots: Vec<str> = []
+    let broken_total: i64 = 0
+    let broken_bots: Vec<str> = []
+    let safe_total: i64 = 0
+    let safe_bots: Vec<str> = []
+    if root.get_view("bots") is .Some(bots) {
+        for i in 0..std.num.min(bots.len(), 60) {
+            let .Some(row) = bots.at_view(i) else { break }
+            let bot = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+            if bot.is_empty() { continue }
+            let turns = num_of(row, 1, 0.0)
+            let safe = num_of(row, 2, 0.0)
+            let missing = num_of(row, 4, 0.0)
+            let broken = num_of(row, 5, 0.0)
+            if missing > 0.0 {
+                missing_total += missing.to_i64()
+                missing_bots.push("${clean(bot, 40)} (${tenth(missing)})")
+            }
+            if broken > 0.0 {
+                broken_total += broken.to_i64()
+                broken_bots.push("${clean(bot, 40)} (${tenth(broken)})")
+            }
+            if safe > 0.0 {
+                safe_total += safe.to_i64()
+                safe_bots.push("${clean(bot, 40)} (${tenth(safe)}/${tenth(turns)})")
+            }
+        }
+    }
+    let event_missing: i64 = 0
+    let event_latest: i64 = 0
+    if root.get_view("events") is .Some(events) {
+        for i in 0..std.num.min(events.len(), 60) {
+            let .Some(e) = events.at_view(i) else { break }
+            let what = if e.at_view(4) is .Some(x) { x.as_str() ?? "" } else { "" }
+            if what == "hand not saved" {
+                event_missing += 1
+                let when = num_of(e, 0, 0.0).to_i64()
+                if when > event_latest { event_latest = when }
+            }
+        }
+    }
+    if event_missing > missing_total { missing_total = event_missing }
+    if missing_total > 0 {
+        let files = files_for("health", "missing hands saved records")
+        let evidence = "${missing_total} hands missing from the hand logs in the last 24h (bots decided and no saved hand appeared within 10 min); bots: ${join_names(missing_bots, "see events")}; newest missing event: ${event_latest}; health at ${at}; safe-turn reasons: ${why_text(root)}."
+        add_fix(mut out, make_fix("health:missing-hands", "health",
+            "Missing hands in the records",
+            "Hands are missing from the hand logs, so results and health counts lose hands.",
+            evidence, files, now))
+    }
+    if broken_total > 0 {
+        let files = files_for("health", "broken lines records")
+        let evidence = "${broken_total} broken lines in the logs; bots: ${join_names(broken_bots, "unknown")}; health at ${at}."
+        add_fix(mut out, make_fix("health:broken-lines", "health",
+            "Broken lines in the hand or decision records",
+            "The logs hold broken lines, which hides turns or hands from stats and health.",
+            evidence, files, now))
+    }
+    if safe_total > 0 {
+        let files = files_for("health", "safe turns thinking")
+        let evidence = "${safe_total} turns played without thinking in the last 24h; bots: ${join_names(safe_bots, "unknown")}; reasons: ${why_text(root)}; health at ${at}."
+        add_fix(mut out, make_fix("health:safe-turns", "health",
+            "Turns played without thinking",
+            "The bot answered turns safe instead of deciding, usually because cards, time or context were missing.",
+            evidence, files, now))
+    }
+    if root.get_view("saved") is .Some(saved) {
+        let missing = int_at(saved, "missing", 0)
+        let late = bool_at(saved, "late")
+        let saved_at = int_at(saved, "at", 0)
+        if missing > 0 || late {
+            let files = files_for("health", "copy nightly disk")
+            let evidence = "nightly copy at ${saved_at}: missing ${missing} lines, late=${late}; checked lines=${int_at(saved, "lines", 0)}; room=${int_at(saved, "room", 0)} bytes; health at ${at}."
+            add_fix(mut out, make_fix("health:nightly-copy", "health",
+                "Nightly copy incomplete or late",
+                "The copy off this server is late or missing lines, so recovery would lose records.",
+                evidence, files, now))
+        }
+    }
+}
+
+fn from_incidents(incidents: str, now: i64, mut out: Vec<Fix>) {
+    if incidents.is_empty() || incidents.len() > MAX_READ { return }
+    let .Ok(root) = try std.json.Value.parse(incidents) else { return }
+    let .Some(list) = root.get_view("list") else { return }
+    for i in 0..std.num.min(list.len(), 80) {
+        let .Some(x) = list.at_view(i) else { break }
+        if int_at(x, "until", 0) != 0 { continue }
+        let kind = str_at(x, "kind", "incident")
+        let what = str_at(x, "what", "")
+        let from = int_at(x, "from", 0)
+        let age_min = if now >= from && from > 0 { (now - from) / 60_000 } else { 0 }
+        let evidence = "open since ${from} (${age_min} min ago); kind: ${clean(kind, 80)}; what: ${clean(what, 180)}; now: $now."
+        let files = files_for("incident", "$kind $what")
+        add_fix(mut out, make_fix("incident:${clean(kind, 60)}:${from}", "incident",
+            "Open incident — $kind",
+            "Open incident: ${clean(what, 200)}",
+            evidence, files, now))
+    }
+}
+
+/// All fix prompts, deterministic for the same inputs and `now`. Damaged or missing JSON yields
+/// whatever the other inputs still say (or an empty list), never a crash.
+pub fn build(health: str, incidents: str, lab: str, now: i64) -> Fixes {
+    let out: Vec<Fix> = []
+    from_lab(lab, now, mut out)
+    from_health(health, now, mut out)
+    from_incidents(incidents, now, mut out)
+    Fixes { at: now, prompts: out }
+}
+
+pub fn fixes_json(health: str, incidents: str, lab: str, now: i64) -> str {
+    std.json.encode(build(health, incidents, lab, now))
+}

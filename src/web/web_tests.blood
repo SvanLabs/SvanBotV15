@@ -20,7 +20,7 @@ priv fn state(now: i64, owner: bool) -> str {
     let known = Known {}
     known.reads.insert("<b>eve</b>", Read { hands: 40, plays: 30 })
     known.rivals.push(Rival { name: "nemesis", read: Read { hands: 90 } })
-    state_json([LIVE, "{damaged"], known, now, owner, Version {})
+    state_json([LIVE, "{damaged"], known, now, Access { owner }, Version {})
 }
 
 test "a guest never gets our cards, thoughts, reads or unknown fields" {
@@ -50,12 +50,12 @@ test "a bot that is long gone keeps no old numbers or refusals" {
     let old = LIVE.replace("\"secret\"", "\"trouble\":\"old_refusal: no\",\"secret\"")
     let known = Known { season: .Some(Season { n: 20, ends: 0, top: [Rank { rank: 1417, name: "SVANAR", score: 5000 }] }) }
     // Just now silent: its last words may matter.
-    let s = state_json([old.clone()], known, 1_040_000, false, Version {})
+    let s = state_json([old.clone()], known, 1_040_000, Access { owner: false }, Version {})
     assert s.contains("old_refusal") && s.contains("\"score\":7000")
-    let s = state_json([old.clone()], known, 2_000_000, false, Version {})
+    let s = state_json([old.clone()], known, 2_000_000, Access { owner: false }, Version {})
     assert !s.contains("old_refusal") && !s.contains("7000")
     assert s.contains("\"score\":5000,\"bank\":null,") && s.contains("\"hands\":0,\"net\":0")
-    let s = state_json([old.clone()], Known {}, 2_000_000, false, Version {})
+    let s = state_json([old.clone()], Known {}, 2_000_000, Access { owner: false }, Version {})
     assert !s.contains("7000")
 }
 
@@ -71,7 +71,7 @@ test "our bots are found on every page of the leaderboard" {
 
 test "the page reads what the client really writes" {
     let written = svan.client.Session.new(5000, "t").view("Svanar", 1_000_000, true)
-    let s = state_json([written], Known {}, 1_000_500, true, Version {})
+    let s = state_json([written], Known {}, 1_000_500, Access { owner: true }, Version {})
     assert s.contains("\"bot\":\"Svanar\"") && s.contains("\"state\":\"waiting\"")
 }
 
@@ -401,6 +401,30 @@ test "a player's profile is for the owner, by any spelling of the name" {
             assert body(http.call(.Get, "/api/player?name=FAR", me)).contains("\"profile\":null")
             assert http.call(.Get, "/api/player?name=nobody", me).status == 404
             assert http.call(.Get, "/api/player", me).status == 404
+        }
+    }
+}
+
+test "experiments dashboard is owner-only, reads the ledger export and rejects damaged files" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        let rows = "[{\"id\":\"exp-1\",\"status\":\"failed\",\"delta\":9.45,\"ci\":[-17.36,36.26],\"links\":{\"evidence\":\"docs/experiments/evidence/exp-1.txt\"}}]"
+        std.sys.Fs.write_atomic("$data/web/experiments.json", rows)?
+        provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys") } {
+            assert http.call(.Get, "/api/experiments").status == 403
+            let me = signed_in()
+            let yes = http.call(.Get, "/api/experiments", me)
+            assert yes.status == 200 && body(yes).contains("\"status\":\"failed\"") && body(yes).contains("\"delta\":9.45") && body(yes).contains("docs/experiments/evidence/exp-1.txt")
+            // Damaged or oversized files answer an empty list rather than an error or the raw bytes.
+            std.sys.Fs.write_atomic("$data/web/experiments.json", "{broken")?
+            let bad = http.call(.Get, "/api/experiments", me)
+            assert bad.status == 200 && body(bad).trim() == "[]"
+            std.sys.Fs.remove("$data/web/experiments.json")?
+            let none = http.call(.Get, "/api/experiments", me)
+            assert none.status == 200 && body(none).trim() == "[]"
         }
     }
 }

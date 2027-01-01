@@ -1,7 +1,7 @@
 # The nets
 
-Which nets the bots use, what they learned from and how they did. `tools/build_nets.py check`, part of
-`tools/validate.sh`, fails when a net in `models/` and its row here don't belong together. So a new net
+Which nets the bots use, what they learned from and how they did. `svan.sim.nets check` (and its kept
+Python twin `tools/build_nets.py check`), part of `tools/validate.sh`, fails when a net in `models/` and its row here don't belong together. So a new net
 needs its row changed in the same pull request. `svan.sim.teach` writes the facts beside each net it
 teaches, in `<net>.from`.
 
@@ -10,6 +10,47 @@ teaches them the hands since then, examines them on the newest and leaves a verd
 `tools/retrain.sh` accepts `LARGE_RAISE_WEIGHT`/`LARGE_RAISE_X8` (defaults 1) to oversample `own.net` lessons that are
 shoves or raises of at least that multiple of the pot; `tools/teach_nets.py` passes the same options to `svan.sim.teach`.
 Defaults leave the training math unchanged; a value above 1 is an experiment, not a default.
+
+### Distillation from a stronger teacher (TKT-0223)
+
+`svan.sim.improve` can distil a stronger teacher into `own.net` with soft targets: pass
+`soft=<beta>` (for example `models,apart,count=1` as the teacher spec, where `count=1` enables the
+exact river solver and `apart` uses all six opponent nets in turn), with optional `effort=boards,samples,runs`,
+`seed=N`, `exam=N` (held-out teacher tables for nats/ECE), `out=PATH` (student net), and `report=PATH`
+(deterministic provenance and held-out report). `count=1` is also a `svan.sim.compare` build token.
+The generator is deterministic for fixed hands, teacher spec and seed (same net and report SHA-256 on rerun);
+provenance records the teacher spec and SHA-256, hands SHA-256, data cutoff, beta, effort, seed and held-out
+metrics. Default `svan.sim.improve` (no `soft=`) is unchanged.
+
+Pre-registered experiment `distill-river-2027-01-01` (manifest `docs/experiments/manifests/distill-river-2027-01-01.json`,
+ledger `docs/experiments/ledger.jsonl`, evidence `docs/experiments/evidence/distill-river-2027-01-01.txt`):
+teacher `models,apart,count=1`, effort `24,320,6`, beta 2, 3 rounds x 300 tables, seed 20270101, 120 exam
+tables (305 held-out turns). Training took 11 s CPU-only on the same 15,120-weight shape.
+Held-out against the teacher: incumbent `own.net` nats 7.879, ECE 0.582, top agreement 67.9%; student
+nats 3.121, ECE 0.318, top agreement 35.7%. Chip gate on 3,000 fresh tables: **-98.93 chips a table
+(95% CI -140.35 to -57.51), Worse / FAIL**. Soft distillation lowered held-out cross-entropy and
+calibration error but played far worse; closed negative with no model shipped.
+
+### Data preprocessing and calibration challenger (TKT-0210)
+
+`svan.sim.teach` adds default-off v2 data/calibration options keeping the exact 15,120-weight shape and
+bit-identical default math: `robust=1` (median/IQR scaling on continuous slots, folded into Layer 1 on
+save via `Policy.fold_affine`/`unfold_affine` with zero serve overhead), `hard=<weight>` (bounded NLL
+reweighting), `replay=<share>` (evenly-spaced older hands mixed in `on` mode), and `temp=1` (reserves
+the last 10% of training lines to fit post-hoc output temperature scaling via `Policy.scale_logits`).
+`tools/teach_nets.py` forwards optional `ROBUST_SCALE`, `HARD_WEIGHT`, `REPLAY_SHARE`, and `TEMP_SCALE`
+env vars. `svan.sim.forecast` reports 10-bin held-out ECE (per action and street) and Brier score.
+Active v2 options and `cal_nll` are recorded in `<net>.from` without altering the 7 core provenance lines.
+
+Pre-registered experiment `v2-data-calib-2027-01-01` (manifest `docs/experiments/manifests/v2-data-calib-2027-01-01.json`,
+ledger `docs/experiments/ledger.jsonl`, evidence `docs/experiments/evidence/v2-data-calib-2027-01-01.txt`):
+6 opponent nets trained on `data/hands.jsonl` (31,159 unique hands, 8 passes, seeds 61..66,
+`robust=1 large=1.5 hard=1.3 temp=1`; `own.net` unchanged). Seed spread unseen nats/line: mean `-1.75405`,
+sd `0.00437` (`T` in `[0.96, 1.00]`). Same-data, same-seed ablation (seed 61 vs vanilla default flags,
+4,452 unseen hands): by habits alone **+0.052 ± 0.024 nats/hand** (ECE `0.0115` vs `0.0077`), knowing
+the person `+0.009 ± 0.020` (ECE `0.0270` vs `0.0264`). Chip gate on 3,000 fresh tables against the
+87k-trained incumbent: **+35.2 chips a table (95% CI -13.0 to +83.5), FAIL (not proven)**. Champion
+stage skipped; no model shipped.
 
 | File | SHA-256 begins | Job | In use since | Learned from | Passes | Seed |
 |---|---|---|---|---|---|---|
@@ -22,8 +63,19 @@ Defaults leave the training math unchanged; a value above 1 is an experiment, no
 | `own.net` | `0aad8de050ef` | Our later moves in an imagined hand | 2026-12-31 (TKT-0170) | Tables it played (aggressor-aware company) | 4 rounds | not noted |
 | `rival.net` | `ffc8fc02175e` | Players in the simulator. Never in the bots | 2026-12-27 | Half of an early file | not noted | not noted |
 
-All have the same shape: 64 numbers in, layers of 64 and 48, 192 numbers out (16 traits), 16,688 weights. The file is
-one weight a line, so its size says nothing about memory: a net takes 65 KB there. Older 12-trait nets are still read and padded.
+All have the same compact runtime shape: 64 numbers in, layers of 64 and 48, 160 numbers out (16 traits), 15,120 weights.
+Legacy text `.net` files hold one weight a line (16,688 padded or older 12-trait 13,552) and are still read and remapped.
+
+### Binary model packs (`SVANNET1`)
+
+`svan.sim.nets` (Blood; `tools/build_nets.py` kept as its independent twin, both checked in `tools/validate.sh`) compiles the 7 live nets (`policy`, `policy-2`..`policy-6`, `own`) into canonical little-endian binary packs (`models/*.bnet`) and embeds them as `SVANNET1\n<base64>` in `src/engine/{learned,instinct,voices}.blood`.
+Each `.bnet` file starts with a 64-byte header (`SVANNET1` magic, version `1`, dtype `f32` LE, shape `64/64/48/10/16`, `aux_dim=0`, `flags=0`, `meta_len <= 8192`, and SHA-256 over the payload), followed by UTF-8 `key=value\n` provenance (role `name`, `source_sha256`, and verified `.net.from` fields with no paths or player names) and `15,120` finite `f32` weights in action-major order.
+
+At startup the client loads all 7 `.bnet` files atomically from `SVAN_MODELS` (default `models`).
+If a pack is missing when `SVAN_MODELS` is unset, it uses the compiled-in embedded pack; if any file in an active pack is corrupt, truncated, mismatched on SHA-256 or role, or holds a non-finite weight, the whole pack falls back atomically to the embedded nets.
+`svan --doctor` verifies the active pack in its `nets` check (and fails when an explicit `SVAN_MODELS` directory is incomplete or corrupt).
+Live packs change only through a gated pull request and between-hands restart (`svan-update`); rollback restores the previous pack directory and identical decisions.
+Measured on the 7 live nets (`SVANNET1` vs legacy text `.net`): binary packs shrink on disk from 1,346,165 B to 425,304 B (-68.4%), embedded `.blood` source shrinks from 1,463,567 B to 567,736 B (-61.2%), the `svan` binary shrinks from 4,381,080 B to 3,647,896 B (-16.7%), and `svan --check` median startup time moves from 562 ms to 511 ms (-9.1%).
 
 - **Hands A**: 67,369 hands, seasons 18 and 19 added to the first file (SHA-256 begins `131cbf5d0cb1`). Learned from
   62,339; the 5,030 newest were kept for the exam.

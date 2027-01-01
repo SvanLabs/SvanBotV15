@@ -1,0 +1,57 @@
+namespace svan.sim.dailyreport
+
+test "fixed rounds half to even, like Python format" {
+    assert fixed(2.5, 0) == "2"
+    assert fixed(3.5, 0) == "4"
+    assert fixed(-2.5, 0) == "-2"
+    assert fixed(0.25, 1) == "0.2"
+    assert fixed(500000.0, 1) == "500000.0"
+    assert fixed(388.4, 0) == "388"
+}
+
+test "py_float keeps the .0 of a whole float, like Python str" {
+    assert py_float(200.0) == "200.0"
+    assert py_float(12.5) == "12.5"
+}
+
+test "header, no-decision alarm and section shapes" {
+    let out = report("one line\n", "a promise <-- clear\n", "some times\n", "season words\n\nThe last 7 days alone\nLEAK x: y\n", "", .None, 1800000000000)
+    assert out.starts_with("# The bots about themselves, 2027-01-15 08:00 UTC \n\nALARM: no decision for 500000.0 hours\n")
+    assert out.contains("\nLast 24 hours: 0 decisions, 0 without thought, longest 0 ms.\n")
+    assert out.contains("one line\none line\n")
+    assert out.contains("a promise <-- clear")
+    assert out.contains("The season:\nNothing counted.\n\nThe last 7 days:\nLEAK x: y\n")
+    assert out.contains("## Time per decision\n\nsome times\n\n")
+}
+
+priv fn fair_report(bb: str) -> str {
+    report("all: 1 hands, 0 chips, 0.0 ± 1.0 bb/100; without the luck of 2 all-ins 10 chips, $bb ± 10.0 bb/100\n", "", "", "s\n\nThe last 1 days alone\n", "", .None, 1800000000000)
+}
+
+test "the fair all-in alarm fires only below zero" {
+    assert fair_report("-30.0").contains("ALARM: the bots lose: -30.0 ± 10.0 bb/100 without the luck of all-ins")
+    assert !fair_report("30.0").contains("the bots lose")
+    assert !fair_report("-10.0").contains("the bots lose")
+}
+
+test "incidents: open rows alarm, a broken file says so, no file stays silent" {
+    let good = report("", "", "", "s\n\nThe last 1 days alone\n", "", .Some("{\"list\":[{\"what\":\"leak x\",\"until\":0},{\"what\":\"done\",\"until\":5},{\"until\":0}]}"), 1800000000000)
+    assert good.contains("ALARM: leak x\n")
+    assert good.contains("ALARM: an incident is open\n")
+    assert !good.contains("ALARM: done\n")
+    let broken = report("", "", "", "s\n\nThe last 1 days alone\n", "", .Some("{broken"), 1800000000000)
+    assert broken.contains("ALARM: incidents.json could not be read\n")
+    let notlist = report("", "", "", "s\n\nThe last 1 days alone\n", "", .Some("{\"list\":\"nope\"}"), 1800000000000)
+    assert notlist.contains("ALARM: incidents.json could not be read\n")
+    let none = report("", "", "", "s\n\nThe last 1 days alone\n", "", .None, 1800000000000)
+    assert !none.contains("could not be read")
+    assert none.contains("ALARM: no decision for")
+}
+
+test "blind turns and the slowest decision are counted in the last day" {
+    let dec = "{\"at\":1799999999000,\"ms\":12345,\"think\":{\"samples\":9}}\n{\"at\":1799999998000,\"safe\":\"no cards\"}\n{\"at\":1000,\"ms\":5,\"think\":{\"samples\":1}}\n"
+    let out = report("", "", "", "s\n\nThe last 1 days alone\n", dec, .None, 1800000000000)
+    assert out.contains("\nLast 24 hours: 2 decisions, 1 without thought, longest 12345 ms.\n")
+    assert out.contains("ALARM: a decision took 12345 ms\n")
+    assert !out.contains("no decision for")
+}

@@ -1,0 +1,125 @@
+namespace svan.engine
+
+test "fresh stats produce population prior with zero confidence" {
+    let a = ArchetypePost.of(Stats.new())
+    let sum: f32 = 0.0
+    for k in 0..ARCHETYPES {
+        assert a.weights[k] > 0.0 && std.f32.is_finite(a.weights[k])
+        sum += a.weights[k]
+    }
+    assert std.f32.abs(sum - 1.0) < 1.0e-4
+    assert a.confidence == 0.0
+    assert a.entropy > 0.9
+}
+
+test "archetype posterior identifies loose station, nit rock, maniac and trapper" {
+    let station = Stats.new()
+    station.hands = 80.0
+    station.had[ENTER] = 60.0; station.hit[ENTER] = 44.0
+    station.had[COLD_CALL] = 40.0; station.hit[COLD_CALL] = 26.0
+    station.had[FOLD_FLOP] = 35.0; station.hit[FOLD_FLOP] = 6.0
+    station.had[FOLD_BIG] = 25.0; station.hit[FOLD_BIG] = 6.0
+    station.had[RAISE_POST] = 35.0; station.hit[RAISE_POST] = 2.0
+    let as_ = ArchetypePost.of(station)
+    assert as_.dominant == ARCH_LOOSE_STATION
+    assert as_.weights[ARCH_LOOSE_STATION] > 0.7
+    assert as_.confidence > 0.4
+
+    let nit = Stats.new()
+    nit.hands = 80.0
+    nit.had[ENTER] = 60.0; nit.hit[ENTER] = 10.0
+    nit.had[FOLD_TO_RERAISE] = 20.0; nit.hit[FOLD_TO_RERAISE] = 16.0
+    nit.had[FOLD_FLOP] = 30.0; nit.hit[FOLD_FLOP] = 22.0
+    nit.had[FOLD_BIG] = 25.0; nit.hit[FOLD_BIG] = 22.0
+    nit.had[SHOW_STRENGTH] = 15.0; nit.hit[SHOW_STRENGTH] = 11.0
+    let an = ArchetypePost.of(nit)
+    assert an.dominant == ARCH_NIT_ROCK
+    assert an.weights[ARCH_NIT_ROCK] > 0.7
+
+    let maniac = Stats.new()
+    maniac.hands = 80.0
+    maniac.had[ENTER] = 60.0; maniac.hit[ENTER] = 46.0
+    maniac.had[OPEN] = 40.0; maniac.hit[OPEN] = 22.0
+    maniac.had[RERAISE] = 35.0; maniac.hit[RERAISE] = 10.0
+    maniac.had[BET_FLOP] = 35.0; maniac.hit[BET_FLOP] = 22.0
+    maniac.had[RAISE_POST] = 35.0; maniac.hit[RAISE_POST] = 14.0
+    maniac.had[SHOVE] = 30.0; maniac.hit[SHOVE] = 10.0
+    let am = ArchetypePost.of(maniac)
+    assert am.dominant == ARCH_MANIAC_LAG
+    assert am.weights[ARCH_MANIAC_LAG] > 0.7
+
+    let trapper = Stats.new()
+    trapper.hands = 80.0
+    trapper.had[ENTER] = 60.0; trapper.hit[ENTER] = 22.0
+    trapper.had[BET_FLOP] = 30.0; trapper.hit[BET_FLOP] = 3.0
+    trapper.had[CBET] = 25.0; trapper.hit[CBET] = 3.0
+    trapper.had[CHECK_RAISE] = 25.0; trapper.hit[CHECK_RAISE] = 10.0
+    trapper.had[RAISE_POST] = 30.0; trapper.hit[RAISE_POST] = 10.0
+    trapper.had[SHOW_STRENGTH] = 20.0; trapper.hit[SHOW_STRENGTH] = 14.0
+    let at = ArchetypePost.of(trapper)
+    assert at.dominant == ARCH_TRAPPER
+    assert at.weights[ARCH_TRAPPER] > 0.6
+}
+
+test "hierarchical lean uses archetype prior when thin and yields to individual evidence" {
+    let nit = Stats.new()
+    nit.hands = 60.0
+    nit.had[ENTER] = 50.0; nit.hit[ENTER] = 9.0
+    nit.had[FOLD_BIG] = 30.0; nit.hit[FOLD_BIG] = 25.0
+    nit.had[FOLD_FLOP] = 30.0; nit.hit[FOLD_FLOP] = 21.0
+    let post = ArchetypePost.of(nit)
+    assert post.confidence > 0.3
+
+    // Empty individual Lean adopts positive fold push from NitRock prior.
+    let empty_l = Lean.new()
+    let blended_thin = hierarchical_lean(empty_l, post, 0.0)
+    assert blended_thin.base[3 * PUSHES + 0] > 0.2
+
+    // Heavy individual evidence overrides the prior smoothly.
+    let strong_l = Lean.new()
+    strong_l.base[3 * PUSHES + 0] = -0.8
+    strong_l.base_sure[3 * PUSHES + 0] = 40.0
+    let blended_thick = hierarchical_lean(strong_l, post, 0.0)
+    assert blended_thick.base[3 * PUSHES + 0] < -0.7
+
+    // Zero confidence (fresh player) returns exact identity.
+    let fresh_post = ArchetypePost.of(Stats.new())
+    let unchanged = hierarchical_lean(strong_l, fresh_post, 0.0)
+    assert unchanged.base[3 * PUSHES + 0] == strong_l.base[3 * PUSHES + 0]
+}
+
+test "archetype confidence and hierarchical lean stay inactive during light warm-up" {
+    let nit = Stats.new()
+    nit.hands = 5.0
+    nit.had[ENTER] = 20.0; nit.hit[ENTER] = 3.0
+    nit.had[FOLD_BIG] = 15.0; nit.hit[FOLD_BIG] = 13.0
+    nit.had[FOLD_FLOP] = 15.0; nit.hit[FOLD_FLOP] = 11.0
+    // Too few hands (< MIN_ARCH_HANDS) even with many observations.
+    let early = ArchetypePost.of(nit)
+    assert early.confidence == 0.0
+    let empty_l = Lean.new()
+    let unchanged_early = hierarchical_lean(empty_l, early, 0.0)
+    assert unchanged_early.base[3 * PUSHES + 0] == 0.0
+
+    // Enough hands, but total_obs <= MIN_ARCH_OBS.
+    let thin = Stats.new()
+    thin.hands = 15.0
+    thin.had[ENTER] = 6.0; thin.hit[ENTER] = 1.0
+    thin.had[FOLD_BIG] = 4.0; thin.hit[FOLD_BIG] = 4.0
+    let thin_post = ArchetypePost.of(thin)
+    assert thin_post.confidence == 0.0
+    assert hierarchical_lean(empty_l, thin_post, 0.0).base[3 * PUSHES + 0] == 0.0
+
+    // Past both warm-up thresholds: confidence turns positive and grows with sample size.
+    nit.hands = 15.0
+    let warm15 = ArchetypePost.of(nit)
+    assert warm15.confidence > 0.0
+    assert hierarchical_lean(empty_l, warm15, 0.0).base[3 * PUSHES + 0] > 0.0
+
+    nit.hands = 80.0
+    nit.had[ENTER] = 50.0; nit.hit[ENTER] = 9.0
+    nit.had[FOLD_BIG] = 30.0; nit.hit[FOLD_BIG] = 25.0
+    nit.had[FOLD_FLOP] = 30.0; nit.hit[FOLD_FLOP] = 21.0
+    let warm80 = ArchetypePost.of(nit)
+    assert warm80.confidence > warm15.confidence
+}

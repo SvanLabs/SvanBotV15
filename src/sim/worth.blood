@@ -139,7 +139,7 @@ fn teach(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails
     let kept: Vec<svan.engine.Ended> = []
     let i: u64 = 0
     for v in move got {
-        for e in v { if i * 10 < jobs.len() * 9 { all.push(e) } else { kept.push(e) } }
+        for e in v { if i * 10 < jobs.len() * 9 { all.push(e.clone()) } else { kept.push(e.clone()) } }
         i += 1
     }
     std.sys.Stdio.write_out("${all.len()} ends of streets to learn from, ${kept.len()} to check, after ${(std.perf.now_ns() - began) / 1_000_000_000} s\n")?
@@ -191,7 +191,6 @@ fn check(net: svan.engine.Policy, seen: [svan.engine.Ended], kept: [svan.engine.
 }
 
 /// One spot of the exam.
-@derive(Copy)
 struct Mark {
     street: u64
     /// Today's round, the short search, pot odds, today's round mended by the net, two of today's rounds: error of the options in pots, and what the choice loses in pots.
@@ -255,7 +254,7 @@ fn mark(b: svan.engine.Brain, worth: svan.engine.Policy, hands: [Hand], j: Job, 
     let out = Mark { street: k.g.t.street, off: [0.0f32; 5], lost: [0.0f32; 5], blinds: [0.0f32; 5], ms: [0.0f32; 5], truth: truth.spread[1] / pot }
     let mended = b.think_mended_with(worth, k, j.hand, ROUND, samples, seed + 502, atlas, raw)
     let t3 = std.perf.now_ns()
-    let twice = today
+    let twice = today.clone()
     twice.add(b.think_atlas(k, j.hand, ROUND, seed + 503, atlas, raw))
     let spent = [t1 - t0, t2 - t1, 0, t3 - t2, std.perf.now_ns() - t3 + t1 - t0]
     let said = [today, short, pot_odds(k, today), mended, twice]
@@ -287,10 +286,10 @@ fn exam(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails 
     for i in 0..jobs.len() { order.push(i) }
     let got = std.tasks.par_map_dynamic(order, 1, { i => mark(b, worth, hands, jobs[i], samples, 9_300_000 + i * 1000, boards_idx, boards_raw) })
     let marks: Vec<Mark> = []
-    for m in got { if m is .Some(x) { marks.push(x) } }
+    for m in got { if m is .Some(x) { marks.push(x.clone()) } }
     for street in [0u64, 1, 2] {
         let some: Vec<Mark> = []
-        for m in marks { if street == 0 || m.street == street { some.push(m) } }
+        for m in marks { if street == 0 || m.street == street { some.push(m.clone()) } }
         if some.len() < 2 { continue }
         std.sys.Stdio.write_out("${["flop and turn", "flop", "turn"][street]}: ${some.len()} spots\n")?
         for w in 0u64..5 {

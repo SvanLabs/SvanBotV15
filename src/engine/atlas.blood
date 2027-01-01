@@ -28,6 +28,12 @@ fn atlas_offsets() -> ([u64; 5], u64) {
     (offsets, at)
 }
 
+/// Bytes of a whole atlas file: the mark, then every row `write` writes.
+pub fn Atlas.file_bytes() -> u64 {
+    let (_, total) = atlas_offsets()
+    total
+}
+
 /// Non-linear lookup index over the mapped atlas bytes. Safe to borrow across scoped `fork`s and
 /// worker pools while the owning scope holds the `std.ReadMap`.
 pub struct AtlasIndex {
@@ -45,13 +51,26 @@ pub fn AtlasIndex.empty() -> AtlasIndex {
 /// Every hand's place on `board` in 0..1 from the mapped bytes `raw`, as `Order.shares` gives it.
 pub fn AtlasIndex.shares(a: AtlasIndex, raw: [u8], board: u64, ends: bool, mut out: [f32]) {
     let cards = board.popcount()
+    if cards < 3 || cards > 5 || out.len < COMBOS { return }
     let street = cards - 3
+    if a.keys[street].len() == 0 {
+        for h in 0..COMBOS { out[h] = 0.0 }
+        return
+    }
     let (key, turn) = standard(board)
+    if a.moved.len() < (turn + 1) * COMBOS {
+        for h in 0..COMBOS { out[h] = 0.0 }
+        return
+    }
     let row = find_key(a.keys[street].view_of(), key) * COMBOS
     let all = 1.0 / ((52 - cards) * (51 - cards) / 2).to_f32()
     let to = a.moved.view_of()[turn * COMBOS..(turn + 1) * COMBOS]
     let part = if ends && street < 2 { street } else { 2 + street }
     let base = a.offsets[part] + row * 2
+    if base + COMBOS * 2 > raw.len {
+        for h in 0..COMBOS { out[h] = 0.0 }
+        return
+    }
     if base + COMBOS * 2 <= raw.len && out.len >= COMBOS && to.len >= COMBOS {
         let table = raw[base..base + COMBOS * 2]
         for h in 0..COMBOS {

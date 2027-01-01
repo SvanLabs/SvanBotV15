@@ -1,0 +1,44 @@
+namespace svan.sim.shadow
+
+test "is_legal_move enforces fold/check/call/raise boundaries" {
+    let sp_facing = svan.api.Spot {
+        hero: 0, button: 1, big_blind: 20, players: [], hole: [], board: [], acts: [],
+        call: 40, min_raise_to: 100, max_raise_to: 2000,
+    }
+    assert is_legal_move(sp_facing, .Fold)
+    assert is_legal_move(sp_facing, .Call)
+    assert !is_legal_move(sp_facing, .Check)
+    assert is_legal_move(sp_facing, .RaiseTo(100))
+    assert is_legal_move(sp_facing, .RaiseTo(2000))
+    assert !is_legal_move(sp_facing, .RaiseTo(99))
+    assert !is_legal_move(sp_facing, .RaiseTo(2001))
+
+    let sp_free = svan.api.Spot {
+        hero: 0, button: 1, big_blind: 20, players: [], hole: [], board: [], acts: [],
+        call: 0, min_raise_to: 40, max_raise_to: 2000,
+    }
+    assert !is_legal_move(sp_free, .Fold)
+    assert is_legal_move(sp_free, .Check)
+    assert !is_legal_move(sp_free, .Call)
+    assert is_legal_move(sp_free, .RaiseTo(40))
+}
+
+test "replay_shadow handles synthetic hand with zero illegal or safe turns and valid JSON" {
+    let players: Vec<svan.api.Player> = [
+        svan.api.Player { seat: 0, name: "svanism", stack: 2000, post: 10 },
+        svan.api.Player { seat: 1, name: "alice", stack: 2000, post: 20 },
+    ]
+    let acts: Vec<svan.api.Act> = [
+        svan.api.Act { seat: 0, street: 0, kind: .Call, added: 10, forced: false },
+        svan.api.Act { seat: 1, street: 0, kind: .Check, added: 0, forced: false },
+    ]
+    let rec = svan.api.Record { button: 0, big_blind: 20, players, board: [], acts, shown: [], winners: [0] }
+    let hole = svan.poker.parse_cards("AsAh") ?? []
+    let hands: Vec<ShadowHand> = [ShadowHand { at: 1000, rec, hole }]
+    let r = replay_shadow(hands.view_of(), 1, "svanism", svan.engine.AtlasIndex.empty(), b"")
+    assert r.turns == 1
+    assert r.base_safe == 0 && r.chal_safe == 0
+    assert r.base_illegal == 0 && r.chal_illegal == 0
+    let j = report_json(r)
+    assert j.contains("\"kind\":\"shadow_replay\"") && j.contains("\"turns\":1")
+}

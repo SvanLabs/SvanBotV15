@@ -20,14 +20,14 @@ const program = chrome();
 if (!program) { console.log("no browser here: skipped"); process.exit(0); }
 
 // ---- made-up answers
-const now = Date.now(), H = 36e5, names = ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gus", "Hana"];
+const now = Date.UTC(2026, 11, 31, 12, 0), H = 36e5, names = ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gus", "Hana"];
 const read = { hands: 80, plays: 30, raises: 12, faced: 40, folds: 18 };
 const think = { move: "raise 60", win: .61, samples: 9000, options: [["fold", 0, 0], ["call", 40, 6], ["raise 60", 55, 7]], others: [[1, 34, "_".repeat(20) + "Z".repeat(20) + "A".repeat(17)], [2, 71, "u".repeat(57)]] };
 const bot = (name, more) => ({ bot: name, at: now, state: "playing", trouble: "", hand: "h1", bb: 20, button: 1, hero: 0, street: 1, pot: 90, board: "Td2s6d", hole: "AhKs", turn: 0,
   seats: names.slice(0, 5).map((n, i) => ({ seat: i, name: i ? n : name, stack: 900 + 100 * i, bet: 20, in: true, rank: i + 2, read })), acts: [[1, 0, "r", 60], [2, 0, "c", 60], [1, 1, "x", 0]], result: null, score: 7000, bank: 100, here_hands: 5, here_net: 50,
   read, hands: 40, net: 70, think, recent: Array.from({ length: 12 }, (_, i) => ({ id: `h${i}`, at: now - i * 6e4, net: 90 - 40 * (i % 5), hole: "8hJh", board: "Td2s6d", pot: 190, end: ["won", "fold", "show"][i % 3] })), ...more });
 const rank = (n, name) => ({ rank: n, name, score: 90000 / n | 0, hands: 900, rebuys: 1, won: 5000 - 900 * n });
-const version = { live: "aaaa111 What runs now", ready: "bbbb222 Something better", failed: false, phase: "idle", since: now, to: "", from: "", before: 5, reached: 5, running_since: now - H, updated: now - H, installed: 9, undone: 1, refused: 0, bots: "aaaa111 What runs now", auto: true, kept: ["cccc333 The one before"], log: [{ at: now - H, text: "Installed aaaa111 What runs now", good: true, kind: "installed" }] };
+const version = { live: "aaaa111 What runs now", ready: "bbbb222 Something better", failed: false, phase: "idle", since: now, to: "", from: "", before: 5, reached: 5, running_since: now - H, updated: now - H, installed: 9, undone: 1, refused: 0, bots: "aaaa111 What runs now", auto: true, kept: ["cccc333 The one before"], log: [{ at: now - H, text: "Installed 9d90849d821e feat(tools): verify ops panel equivalence and define Bloodify (TKT-0220) (#327)", good: true, kind: "installed" }] };
 const full = {
   state: { now, owner: true, until: now + 9e8, ended: false, paused: false, version, bots: [bot("Svan"), bot("Goose", { state: "seated", hand: "", seats: [] }), bot("Duck", { state: "offline", trouble: "cannot connect", seats: [] })],
     season: { n: 20, starts: now - 40 * H, ends: now + 200 * H, at: now, players: 900, next: null, top: [rank(1, "Svan"), rank(2, "Ada"), rank(3, "Goose"), rank(4, "Duck")] }, race: { names: ["Svan", "Goose", "Duck"], points: Array.from({ length: 20 }, (_, i) => [now - (20 - i) * 2 * H, 900 * i, 5000 + 300 * i, 10 * i, 1, 5000 + 200 * i, 9 * i, 1, 5000 - 20 * i, 8 * i, 1]) },
@@ -40,6 +40,7 @@ const full = {
   trend: { points: Array.from({ length: 60 }, (_, i) => ({ at: now - (60 - i) * 6e5, turns: 90, safe: 0, usual: 200 + i, slow: 900 + 9 * i, slowest: 1500, hands: 60, used: 3500, free: 20000 - 9 * i, logs: 9 + i / 20 | 0, busy: 40, bots: 3 })) },
   doors: { since: 0, doors: [{ at: now - H, what: "wrong key", by: "Fox" }, { at: now, what: "in", by: "Fox on a phone" }], incidents: [{ kind: "bot Duck", what: "Duck is not connected", from: now - H, until: 0, seen: false }, { kind: "slow", what: "An answer took 21 seconds", from: now - 9 * H, until: now - 8 * H, seen: true }] },
   lab: { at: now, knowledge: { at: now, decisions: 900, rows: [["turn, more than the pot", 533, 500, 1203, 789, 153, 151, 80, "less than said"], ["limp", 90, 90, 20, 31, 50, 50, 4, ""]], recent: { days: 3, decisions: 0, rows: [] } }, nets: [["policy.net", "ab12", "Opponents", "2026-12-28", "Hands", "28", "1"]], experiments: [{ date: "2026-12-28", name: "Bigger", idea: "More is better", test: "A match", result: "-51 ± 86", verdict: "dropped", note: "No gain" }, { date: "2026-12-28", name: "Six", idea: "More opinions", test: "A match", result: "+626 ± 214", verdict: "kept", note: "" }], gates: [{ name: "5 Strategy", state: "not verified", why: "Games are missing" }, { name: "Data", state: "pass", why: "Checked each night" }] },
+  fixes: { at: now, prompts: [{ id: "leak:turn more than the pot", kind: "leak", title: "Leak: turn, more than the pot", problem: "Spot 'turn, more than the pot' is marked 'less than said': what the bot said a decision would bring is above what actually came.", evidence: "533 decisions in 500 hands; said 1203 chips, came 789 ± 153; gap -414 ± 151 (95% intervals).", files: ["src/engine/search.blood", "src/engine/track.blood", "src/engine/game.blood", "docs/engineering/EV_SIZING_PROTOCOL.md"], prompt: "Problem: ...", timestamp: now }, { id: "do-not-retry:Bigger", kind: "experiment", title: "Do not retry: Bigger", problem: "Experiment 'Bigger' was dropped: do not retry it as-is.", evidence: "idea: More is better; result: -51 ± 86; verdict: dropped; note: No gain", files: ["src/engine/search.blood", "src/engine/track.blood", "src/engine/game.blood"], prompt: "Problem: ...", timestamp: now }] },
   player: { name: "Ada", ours: false, rank: rank(2, "Ada"), profile: null, field: null },
 };
 const none = { ...full, state: { ...full.state, bots: [], season: null, race: { names: [], points: [] }, rivals: [], ops: {}, version: { ...version, live: "", ready: "", kept: [], log: [] } }, hands: { more: false, hands: [] }, stats: { at: 0, unknown: 0, bad: 0, undated: 0, rows: [] }, health: null, trend: { points: [] }, doors: { since: 0, doors: [], incidents: [] }, lab: null };
@@ -86,7 +87,7 @@ async function tab(port) {
   const errors = [];
   const { webSocketDebuggerUrl: url } = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json(), ws = new WebSocket(url), calls = new Map(); let id = 0;
   await new Promise(done => ws.onopen = done);
-  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id) { calls.get(m.id)?.(m.result ?? m.error); calls.delete(m.id); } else if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description?.split("\n")[0] ?? m.params.exceptionDetails.text); };
+  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id) { calls.get(m.id)?.(m.result ?? m.error); calls.delete(m.id); } else if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description?.split("\n")[0] ?? m.params.exceptionDetails.text); else if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") errors.push(m.params.args.map(a => a.value ?? a.description ?? "").join(" ")); };
   const cdp = (method, params = {}) => new Promise(done => { calls.set(++id, done); ws.send(JSON.stringify({ id, method, params })); });
   const js = async expression => { const r = await cdp("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? "script error"); return r.result.value; };
   await cdp("Page.enable"); await cdp("Runtime.enable");
@@ -151,9 +152,15 @@ async function lane([who, size, theme = "night"]) {
     const took = performance.now() - start; slowest = Math.max(slowest, took); await wait(400); looked++;
     // What a page fetches for itself may take a moment more.
     for (let i = 0; i < 40 && await t.js(`(document.querySelector("article:not([hidden])")?.innerText.trim().length ?? 0) < 20`); i++) await wait(50);
+    // Health fetches its own answer after the page shows its headings; wait for it before looking.
+    if (page === "health") for (let i = 0; i < 100 && await t.js(`state.owner && (typeof healthLoading === "undefined" || healthLoading || !(examined > 0) || !(trendExamined > 0))`); i++) await wait(50);
     // A phone widens its window to fit what sticks out, so that is where to look.
     const wide = await t.js("innerWidth"); if (wide > width + 1) faults.push(`${at}: something is ${wide} wide in a window of ${width}: ${await t.js(`[...document.querySelectorAll("body *")].filter(e => e.getBoundingClientRect().right > ${width} + 1 && !e.closest(".scroll, #tabs")).slice(0, 3).map(e => e.tagName + " " + e.id + " " + e.className).join(", ")`)}`);
     for (const fault of await t.js(LOOK)) faults.push(`${at}: ${fault}`);
+    if (page === "updates") {
+      const box = await t.js(`(() => { const e = el("checknow"); return { hidden: e.hidden, button: !!e.querySelector("[data-act=check]"), want: state.owner && !!state.version.live }; })()`);
+      if (box.want ? box.hidden || !box.button : !box.hidden) faults.push(`${at}: Check for updates box shown wrongly: ${JSON.stringify(box)}`);
+    }
     for (const e of t.errors.slice(before)) faults.push(`${at}: error in the console: ${e}`);
     // What the web calls good is the largest thing painted within 2.5 s, and hardly any jumping (0.1). Ten lanes on a busy computer get 5 s.
     const m = await t.js("measured"); worst.paint = Math.max(worst.paint, m.paint); worst.jumped = Math.max(worst.jumped, m.jumped);
@@ -199,6 +206,12 @@ async function presses() {
   }
   for (const [name, took] of best) { if (process.env.TIMES) console.log("press", name, took); if (took > answer) { answer = took; slowest_press = name; } }
   if (answer > 200) faults.push(`a press on "${slowest_press}" was answered only after ${answer} ms`);
+  // The header must fit between the phone bottom-nav breakpoint and laptop width too.
+  await t.cdp("Emulation.setDeviceMetricsOverride", { width: 900, height: 900, deviceScaleFactor: 1, mobile: false });
+  await t.cdp("Page.navigate", { url: `${base}/?header#home` });
+  for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state`).catch(() => false); i++) await wait(50);
+  const short = await t.js(`(() => { const w = innerWidth; const bad = [...document.querySelectorAll("body > header > *")].filter(e => getComputedStyle(e).display !== "none" && e.getBoundingClientRect().right > w + 1); return document.documentElement.scrollWidth > w + 1 ? "page " + document.documentElement.scrollWidth : bad.map(e => e.id || e.className || e.tagName).join(","); })()`);
+  if (short) faults.push("the header overflows at 900 px: " + short);
 }
 async function slow() {
   const t = await tab(deep), base = await site(full), grades = [];
@@ -212,6 +225,31 @@ async function slow() {
 }
 await Promise.all([...lanes.map(lane), slow()]);
 await presses();
+// Each Updates entry opens its changelog in a window; the button and Escape both close it.
+{
+  const t = await tab(plain), base = await site(full);
+  await t.cdp("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
+  await t.cdp("Page.navigate", { url: `${base}/?updates#updates` });
+  for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state && document.querySelector("#log .logentry")`).catch(() => false); i++) await wait(50);
+  const open = async label => { for (let i = 0; i < 100; i++) { if (await t.js(`document.getElementById("logdialog").open`)) return; await wait(50); } faults.push(`${label} did not open`); };
+  const closed = async label => { for (let i = 0; i < 100; i++) { if (!(await t.js(`document.getElementById("logdialog").open`))) return; await wait(50); } faults.push(`${label} did not close`); };
+  await t.js(`document.querySelector("#log .logentry").click()`);
+  await open("the changelog window");
+  const shown = await t.js(`({ title: document.getElementById("logdialogtitle").textContent, body: document.getElementById("logdialogbody").innerText })`);
+  if (!/Bloodify/.test(shown.title) || !/TKT-0220/.test(shown.body)) faults.push(`the changelog window does not show the entry: ${JSON.stringify(shown).slice(0, 300)}`);
+  await t.cdp("Input.dispatchMouseEvent", { type: "mousePressed", x: 4, y: 4, button: "left", clickCount: 1 });
+  await t.cdp("Input.dispatchMouseEvent", { type: "mouseReleased", x: 4, y: 4, button: "left", clickCount: 1 });
+  await closed("the changelog window closed by clicking outside");
+  await t.js(`document.querySelector("#log .logentry").click()`);
+  await open("the changelog window again");
+  await t.js(`document.getElementById("logdialogclose").click()`);
+  await closed("the changelog window closed by its button");
+  await t.js(`document.querySelector("#log .logentry").click()`);
+  await open("the changelog window again");
+  await t.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await t.cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await closed("the changelog window closed by Escape");
+}
 if (process.env.TIMES) console.log("lanes done after", Math.round(performance.now()), "ms");
 
 const t = await tab(deep), base = await site(full);
@@ -226,6 +264,12 @@ if (facts.drawn !== "WebGL2") faults.push(`the core is not drawn in 3D: ${JSON.s
 if (facts.open !== 1326 - (52 * 51 / 2 - 47 * 46 / 2)) faults.push(`five cards known, but ${facts.open} pairs still open`);
 // Drawn without a graphics card on a busy computer one picture can take a second.
 const one = await drawn(); for (let i = 0; i < 100 && await drawn() === one; i++) await wait(50); if (await drawn() === one) faults.push("the core does not move");
+// The command centre carries the same scene over; it must keep moving and fill its new box.
+await t.js(`location.hash = "#command"`); await wait(500);
+const carried = await drawn(); for (let i = 0; i < 100 && await drawn() === carried; i++) await wait(50); if (await drawn() === carried) faults.push("the core does not move on the command page");
+const filled = await t.js(`(() => { const c = document.querySelector("#bridgecore canvas"), b = document.querySelector("#bridgecore").getBoundingClientRect(); return !!c && b.width > 0 && c.width > 0 && Math.abs(c.width - b.width * Math.min(devicePixelRatio, 3)) < 4; })()`);
+if (!filled) faults.push("the core canvas did not resize for the command page");
+await t.js(`location.hash = "#home"`); await wait(300);
 await t.js(`location.hash = "#lab"`); await wait(1500); const away = await drawn(); await wait(400); if (await drawn() !== away) faults.push("the core goes on drawing where nobody sees it");
 await t.js(`look_.set("motion", "off"); Core.set({ quality: "max", still: true }); location.hash = "#home"`); await wait(500); const rest = await drawn(); await wait(400); if (await drawn() !== rest) faults.push("motion is off and the core still moves");
 // The command centre: a bot's news redraws the boxes around the tables, and must leave the tables in them.
@@ -234,6 +278,19 @@ for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && !!
 await t.js(`news({ ...state, bots: state.bots.map(b => ({ ...b, state: b.state === "playing" ? "seated" : b.state === "seated" ? "playing" : b.state })) })`); await wait(500);
 const bare = await t.js(`[...document.querySelectorAll("#bridgetables .felt")].filter(f => !f.querySelector(".oval")).length`);
 if (bare) faults.push(`${bare} tables on the command page are empty after a bot's news`);
+// A slower replay answer for the first hand must not overwrite the hand chosen second.
+await t.cdp("Page.navigate", { url: `${base}/?race#hands` });
+for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state`).catch(() => false); i++) await wait(50);
+await t.js(`(() => { const real = window.fetch; window.fetch = (url, opt) => { const s = String(url); if (!s.startsWith("/api/hand?")) return real(url, opt); const id = new URL(s, location.href).searchParams.get("id"), wait = id === "h0" ? 250 : 10; return new Promise(done => setTimeout(() => { const hand = { deal: { btn: 1, seats: [[0, "Svan", 1000, 10], [1, "Ada", 1000, 20]] }, bb: 20, b: "Td2s6d", a: [[0, "c", 10], [1, "x", 0]], cuts: [], sd: {}, won: [0], t: 1, id, v: "aaaa111" }; done(new Response(JSON.stringify({ hand, thoughts: [] }), { status: 200, headers: { "Content-Type": "application/json" } })); }, wait)); }; })()`);
+await t.js(`replay("Svan", "h0"); replay("Svan", "h1");`);
+await wait(500);
+if (await t.js(`typeof once === "undefined" || !once || once.hand.id`) !== "h1") faults.push("a slower replay answer overwrote the newer hand chosen");
+if (!await t.js(`calm({ log: [{ kind: "note", text: "Update check requested by the owner." }, { kind: "undone", text: "Went back, it broke." }] }).includes("last update was undone")`)) faults.push("an update check note hides the undone warning");
+// "As it was" must tick the boxes again, even after the user clicked one.
+await t.cdp("Page.navigate", { url: `${base}/?choose#home` });
+for (let i = 0; i < 100 && !await t.js(`document.readyState === "complete" && typeof state !== "undefined" && !!state`).catch(() => false); i++) await wait(50);
+const chosen = await t.js(`(async () => { el("arrange").click(); const box = el("choices").querySelector("input[data-box]"); box.click(); el("usualhome").click(); const again = el("choices").querySelector("input[data-box]"); const ok = again.checked && !choice.off.length; el("chosen").click(); return ok; })()`);
+if (!chosen) faults.push("As it was did not re-check a Home panel box");
 // By keyboard alone: Tab goes through the head, and what has the focus shows it.
 await t.js(`look_.set("scene", "light")`);
 await t.cdp("Page.navigate", { url: `${base}/?keys#home` });

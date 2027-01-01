@@ -24,7 +24,6 @@ pub struct Turn {
 }
 
 /// What one change did to one decision.
-@derive(Copy)
 pub struct Shift {
     pub change: u64
     pub street: u64
@@ -157,7 +156,7 @@ pub fn report(all: Vec<Shift>) -> str {
     let out = ""
     for c in 0..CHANGES.len() {
         let some: Vec<Shift> = []
-        for s in all { if s.change == c { some.push(s) } }
+        for s in all { if s.change == c { some.push(s.clone()) } }
         out.push(row(CHANGES[c], some))
     }
     let streets: [str; 4] = ["before the flop", "flop", "turn", "river"]
@@ -165,13 +164,13 @@ pub fn report(all: Vec<Shift>) -> str {
         out.push("${CHANGES[c]}, by spot\n")
         for t in 0u64..4u64 { for facing in [false, true] {
             let some: Vec<Shift> = []
-            for s in all { if s.change == c && s.street == t && s.facing == facing { some.push(s) } }
+            for s in all { if s.change == c && s.street == t && s.facing == facing { some.push(s.clone()) } }
             let how: str = if facing { "facing a bet" } else { "free" }
             if !some.is_empty() { out.push(row("  ${streets[t]}, $how", some)) }
         } }
         for was in 0u64..3u64 {
             let some: Vec<Shift> = []
-            for s in all { if s.change == c && s.was == was { some.push(s) } }
+            for s in all { if s.change == c && s.was == was { some.push(s.clone()) } }
             let names: [str; 3] = ["was a fold", "was a check or call", "was a raise"]
             if !some.is_empty() { out.push(row("  ${names[was]}", some)) }
         }
@@ -221,6 +220,6 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let jobs: Vec<u64> = []
     for i in from..turns.len() { jobs.push(i) }
     let all: Vec<Shift> = []
-    for v in std.tasks.par_map_dynamic(jobs, 4, { i => study(brains, turns[i], i * 7919 + 1) }) { for s in v { all.push(s) } }
+    for v in std.tasks.par_map_dynamic(jobs, 4, { i => study(brains, turns[i], i * 7919 + 1) }) { for s in v { all.push(s.clone()) } }
     std.sys.Stdio.write_out("${jobs.len()} decisions of ours thought over again\n${report(all)}")?
 }

@@ -9,7 +9,6 @@ namespace svan.engine
 const THEIRS: u64 = 10
 
 /// A street that ended in an imagined hand, and what came of it.
-@derive(Copy)
 pub struct Ended {
     pub x: [f32; 64]
     pub mine: [f32; 16]
@@ -21,13 +20,13 @@ pub struct Ended {
 }
 
 /// The public state at the end of a street's betting, seen from our side.
-fn ending(s: Scene, g: Game, looks: [[f32; 19]; 6], out: u64) -> [f32; 64] {
+fn ending(s: Scene, g: Game, looks: [[f32; 19]; 6], out: u64, pos_fix: bool) -> [f32; 64] {
     let view = s.outs[out].views[g.t.street]
-    let on = g
+    let on = g.clone()
     on.next_street()
     let first = on.t.actor
     on.t.actor = s.hero
-    let x = inputs(on, view, company(on.t, looks, s.hero))
+    let x = inputs(on, view, company(on.t, looks, s.hero), pos_fix)
     // How many act before us from now on.
     let i = first
     let before: f32 = 0.0
@@ -176,7 +175,7 @@ fn Tree.play_ends(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19
         }
         let i = t.forks[at].g.t.actor
         let facing = t.forks[at].g.t.to_call() > 0
-        let p = choose(t.curves[t.forks[at].curve.to_u64()], s.traits(b, out, t.forks[at].g.t.street, hands[i]), facing, t.forks[at].g.t.can_raise())
+        let p = choose(t.curves[t.forks[at].curve.to_u64()], s.traits(b, out, t.forks[at].g.t.street, hands[i]), Allowed { can_fold: facing, can_raise: t.forks[at].g.t.can_raise() })
         let act = draw(p, rng.unit())
         if act == 0 && i == s.hero { return ((t.forks[at].g.t.stack[i] - s.start.t.stack[i]).to_f32(), end) }
         if t.forks[at].next[act] == NOWHERE {
@@ -197,9 +196,9 @@ pub fn Brain.endings_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u
     let hero = k.g.t.actor
     let mine = b.combos.mask[hand]
     let sums = b.sums(k, mine)
-    let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [], voice: ALL }
+    let scene = Scene { hero, hand, start: k.g.clone(), push: k.push.clone(), outs: [], voice: ALL, ctxs: k.ctxs }
     for _ in 0..effort.boards { scene.outs.push(b.runout(k, mine, true, effort.runs, mut rng, atlas, raw)) }
-    let t = Thought.open(k.g.t, 0, b.reach)
+    let t = Thought.open(k.g.t, 0, b.reach, b.clamp_min)
     let tree = Tree.new()
     let roots: [u32; 11] = [NOWHERE; 11]
     for x in 0..effort.samples {
@@ -216,7 +215,7 @@ pub fn Brain.endings_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u
         let pot = g.t.pot.to_f32()
         let (ours, theirs) = scene.facing(b, g, hands, o)
         out.push(Ended {
-            x: ending(scene, g, k.looks, o), mine: ours, theirs,
+            x: ending(scene, g, k.looks, o, b.pos_fix), mine: ours, theirs,
             got: (chips - (g.t.stack[hero] - k.g.t.stack[hero]).to_f32()) / std.f32.max(pot, 1.0), deep: g.t.stack[hero].to_f32() / std.f32.max(pot, 1.0),
         })
     }
@@ -236,7 +235,7 @@ fn Ends.chips(mut e: Ends, worth: Policy, b: Brain, s: Scene, g: Game, looks: [[
         let h1: [f32; 64] = [0.0f32; 64]
         let h2: [f32; 48] = [0.0f32; 48]
         e.found.insert(end.to_u64(), at)
-        e.tables.push(worth.run(ending(s, g, looks, out), mut h1, mut h2))
+        e.tables.push(worth.run(ending(s, g, looks, out, b.pos_fix), mut h1, mut h2))
     }
     let (ours, theirs) = s.facing(b, g, hands, out)
     (g.t.stack[s.hero] - s.start.t.stack[s.hero]).to_f32() + g.t.pot.to_f32() * table_says(e.tables[at], ours, theirs)
@@ -244,13 +243,13 @@ fn Ends.chips(mut e: Ends, worth: Policy, b: Brain, s: Scene, g: Game, looks: [[
 
 /// `Brain.think` for a flop or turn, stopping where the betting of this street is over: there `worth` says what comes.
 pub fn Brain.think_short_with(b: Brain, worth: Policy, k: Track, hand: u64, samples: u64, seed: u64, atlas: AtlasIndex, raw: [u8]) -> Thought {
-    let t = Thought.open(k.g.t, 0, b.reach)
+    let t = Thought.open(k.g.t, 0, b.reach, b.clamp_min)
     let .Some(own) = b.own else { return t }
     let rng = svan.poker.Rng.new(seed)
     let hero = k.g.t.actor
     let mine = b.combos.mask[hand]
     let sums = b.sums(k, mine)
-    let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [b.runout(k, mine, false, 1, mut rng, atlas, raw)], voice: ALL }
+    let scene = Scene { hero, hand, start: k.g.clone(), push: k.push.clone(), outs: [b.runout(k, mine, false, 1, mut rng, atlas, raw)], voice: ALL, ctxs: k.ctxs }
     let tree = Tree.new()
     let roots: [u32; 11] = [NOWHERE; 11]
     let ends = Ends.new()
@@ -306,14 +305,14 @@ pub fn Brain.think_mended_with(b: Brain, worth: Policy, k: Track, hand: u64, eff
     let hero = k.g.t.actor
     let mine = b.combos.mask[hand]
     let sums = b.sums(k, mine)
-    let scene = Scene { hero, hand, start: k.g, push: k.push.clone(), outs: [], voice: ALL }
+    let scene = Scene { hero, hand, start: k.g.clone(), push: k.push.clone(), outs: [], voice: ALL, ctxs: k.ctxs }
     for _ in 0..effort.boards { scene.outs.push(b.runout(k, mine, true, effort.runs, mut rng, atlas, raw)) }
     let tree = Tree.new()
     let ends = Ends.new()
     let sum: [f64; 11] = [0.0f64; 11]
     let square: [f64; 11] = [0.0f64; 11]
-    let count: f64 = 0.0
-    let roots: [u32; 11] = [NOWHERE; 11]
+    let count: [f64; 11] = [0.0f64; 11]
+    let roots: Vec<u32> = Vec.filled(scene.outs.len() * 11, NOWHERE)
     for x in 0..effort.samples {
         let o = x % scene.outs.len()
         let hands: [u64; 6] = [hand; 6]
@@ -322,22 +321,26 @@ pub fn Brain.think_mended_with(b: Brain, worth: Policy, k: Track, hand: u64, eff
         for j in 0..k.g.t.n { if k.g.t.live(j) { made[j] = svan.poker.evaluate(scene.outs[o].cards | b.combos.mask[hands[j]]) } }
         let dice = svan.poker.Rng.new(rng.next())
         for m in 1..t.count {
-            if roots[m] == NOWHERE { roots[m] = tree.note(scene, b, own, k.looks, scene.after(t.to[m]), o) }
-            let (chips, end) = tree.play_ends(scene, b, own, k.looks, roots[m], hands, made, o, dice, false)
+            let ri = o * 11 + m
+            if roots[ri] == NOWHERE { roots[ri] = tree.note(scene, b, own, k.looks, scene.after(t.to[m]), o) }
+            let (chips, end) = tree.play_ends(scene, b, own, k.looks, roots[ri], hands, made, o, dice, false)
             if end == NOWHERE { continue }
             let g = tree.forks[end.to_u64()].g
             let off = (chips - ends.chips(worth, b, scene, g, k.looks, end, hands, o)).to_f64()
             sum[m] += off
             square[m] += off * off
+            count[m] += 1.0
         }
-        count += 1.0
     }
-    if count == 0.0 { return t }
+    let any = false
     for m in 1..t.count {
-        t.chips[m] += (sum[m] / count).to_f32()
-        let v = std.f64.max(square[m] / count - (sum[m] / count) * (sum[m] / count), 0.0) / count
+        if count[m] == 0.0 { continue }
+        any = true
+        t.chips[m] += (sum[m] / count[m]).to_f32()
+        let v = std.f64.max(square[m] / count[m] - (sum[m] / count[m]) * (sum[m] / count[m]), 0.0) / count[m]
         t.spread[m] = std.f32.sqrt(t.spread[m] * t.spread[m] + v.to_f32())
     }
+    if !any { return t }
     t.best = if t.facing { 0 } else { 1 }
     for m in 1..t.count { if t.chips[m] > t.chips[t.best] { t.best = m } }
     t

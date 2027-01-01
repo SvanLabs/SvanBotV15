@@ -28,7 +28,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         std.sys.Stdio.write_out("usage: forecast HANDS MODELS [RIVAL] [all]\n")?
         return
     }
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let all = args[args.len() - 1] == "all"
     let alone = args.len() - (if all { 1u64 } else { 0u64 }) < 3
     let from = if all { 0 } else { svan.sim.train.unseen_from(hands.len()) }
@@ -39,9 +39,13 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         let theirs = svan.sim.people.sort_hands(b.combos, hands, fade_of(args[2]))
         for learn in [false, true] {
             let a = svan.sim.people.meet(b, hands, data, from, learn)
-            let lead = ahead(a, svan.sim.people.meet(rival, hands, theirs, from, learn))
+            let b_got = svan.sim.people.meet(rival, hands, theirs, from, learn)
+            let lead = ahead(a, b_got)
             let (mean, error, _) = svan.sim.arena.sum_up(lead)
+            let ca = calibration(a)
+            let cb = calibration(b_got)
             std.sys.Stdio.write_out("${if learn { "knowing the person" } else { "by habits alone" }}: ${args[1]} is ahead of ${args[2]} by $mean ± ${1.96 * error} nats a hand, ${lead.len()} hands\n")?
+            std.sys.Stdio.write_out("  calibration (${if learn { "knowing" } else { "habits" }}): ${args[1]} ECE ${ca.ece.to_f32()} (fold ${ca.action_ece[0].to_f32()}, pass ${ca.action_ece[1].to_f32()}, raise ${ca.action_ece[2].to_f32()}, brier ${ca.brier.to_f32()}) vs ${args[2]} ECE ${cb.ece.to_f32()} (fold ${cb.action_ece[0].to_f32()}, pass ${cb.action_ece[1].to_f32()}, raise ${cb.action_ece[2].to_f32()}, brier ${cb.brier.to_f32()}), ${ca.decisions} decisions\n")?
         }
         return
     }
@@ -62,9 +66,79 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
             let avg = if count[k] > 0.0 { log[k] / count[k] } else { 0.0 }
             std.sys.Stdio.write_out("  ${kinds[k]}: ${avg.to_f32()} an action, ${count[k]}\n")?
         }
-        for flop in [false, true] { for all_in in [false, true] { shoves(got, flop, all_in)? } }
+        let cal = calibration(got)
+        std.sys.Stdio.write_out("  calibration: ECE ${cal.ece.to_f32()} (fold ${cal.action_ece[0].to_f32()}, passive ${cal.action_ece[1].to_f32()}, raise ${cal.action_ece[2].to_f32()}), brier ${cal.brier.to_f32()}, streets [${cal.street_ece[0].to_f32()}, ${cal.street_ece[1].to_f32()}, ${cal.street_ece[2].to_f32()}, ${cal.street_ece[3].to_f32()}], ${cal.decisions} decisions\n")?
+        for flop in [false, true] { for all_in in [false, true] { shoves(got, Shove { flop, all_in })? } }
         for flop in [false, true] { wars(got, flop)? }
     }
+}
+
+/// 10-bin expected calibration error and Brier score across fold, passive, and raise decisions.
+pub struct Calibration {
+    pub decisions: u64
+    pub ece: f64
+    pub action_ece: [f64; 3]
+    pub street_ece: [f64; 4]
+    pub brier: f64
+}
+
+fn bin_ece(count: [f64; 10], sum_prob: [f64; 10], sum_hit: [f64; 10]) -> f64 {
+    let total: f64 = 0.0
+    let gap: f64 = 0.0
+    for b in 0..10u64 {
+        total += count[b]
+        gap += std.f64.abs(sum_hit[b] - sum_prob[b])
+    }
+    if total > 0.0 { gap / total } else { 0.0 }
+}
+
+pub fn calibration(got: svan.sim.people.People) -> Calibration {
+    let ac: [[f64; 10]; 3] = [[0.0f64; 10]; 3]
+    let ap: [[f64; 10]; 3] = [[0.0f64; 10]; 3]
+    let ah: [[f64; 10]; 3] = [[0.0f64; 10]; 3]
+    let sc: [[f64; 10]; 4] = [[0.0f64; 10]; 4]
+    let sp: [[f64; 10]; 4] = [[0.0f64; 10]; 4]
+    let sh: [[f64; 10]; 4] = [[0.0f64; 10]; 4]
+    let decisions: u64 = 0
+    let brier_sum: f64 = 0.0
+    for p in got.before {
+        for c in p.choices {
+            let pf = std.f64.min(std.f64.max(c.fold.to_f64(), 0.0), 1.0)
+            let pr = std.f64.min(std.f64.max(c.raise.to_f64(), 0.0), 1.0)
+            let pp = std.f64.min(std.f64.max(1.0 - pf - pr, 0.0), 1.0)
+            let probs: [f64; 3] = [pf, pp, pr]
+            let actual: u64 = if c.did == 0 { 0 } else if c.did == 1 { 1 } else { 2 }
+            decisions += 1
+            for k in 0..3u64 {
+                let hit: f64 = if k == actual { 1.0 } else { 0.0 }
+                let b = std.num.min((probs[k] * 10.0).to_u64(), 9u64)
+                ac[k][b] += 1.0
+                ap[k][b] += probs[k]
+                ah[k][b] += hit
+                if c.street < 4 {
+                    sc[c.street][b] += 1.0
+                    sp[c.street][b] += probs[k]
+                    sh[c.street][b] += hit
+                }
+                let diff = probs[k] - hit
+                brier_sum += diff * diff
+            }
+        }
+    }
+    let action_ece: [f64; 3] = [
+        bin_ece(ac[0], ap[0], ah[0]),
+        bin_ece(ac[1], ap[1], ah[1]),
+        bin_ece(ac[2], ap[2], ah[2]),
+    ]
+    let street_ece: [f64; 4] = [
+        bin_ece(sc[0], sp[0], sh[0]),
+        bin_ece(sc[1], sp[1], sh[1]),
+        bin_ece(sc[2], sp[2], sh[2]),
+        bin_ece(sc[3], sp[3], sh[3]),
+    ]
+    let ece = (action_ece[0] + action_ece[1] + action_ece[2]) / 3.0
+    let brier = if decisions > 0 { brier_sum / (decisions.to_f64() * 3.0) } else { 0.0 }
+    Calibration { decisions, ece, action_ece, street_ece, brier }
 }
 
 /// How much likelier `a` found each hand than `b` did, in nats. A hand counts once with all its
@@ -85,9 +159,18 @@ fn tally(mut sums: Map<u64, f64>, p: svan.sim.people.People, sign: f64) {
     }
 }
 
+/// Whether the raise is after the flop, and whether it puts them all in.
+@derive(Copy)
+struct Shove {
+    flop: bool
+    all_in: bool
+}
+
 /// Answers to a raise before the flop, or to a bet after it, by price: said and seen. Behind the
 /// share of folds is its standard error.
-fn shoves(got: svan.sim.people.People, flop: bool, all_in: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn shoves(got: svan.sim.people.People, which: Shove) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let flop = which.flop
+    let all_in = which.all_in
     let top: [f32; 9] = [2.5, 4.5, 8.0, 15.0, 30.0, 60.0, 120.0, 250.0, 1.0e9]
     for b in 0..9u64 {
         let low: f32 = if b == 0 { 0.0 } else { top[b - 1] }

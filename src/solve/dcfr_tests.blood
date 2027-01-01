@@ -133,3 +133,116 @@ test "dcfr_exploitability_bound is zero at t=0" {
     let b = dcfr_exploitability_bound(run, 2, hands_per, slots_per, 10)
     assert b == 0.0
 }
+
+test "dcfr indexes regrets by PLAY-node slot without OOB and produces non-zero regrets" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(3u64)
+    hands_per.push(3u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(0u64)
+    slots_per.push(0u64)
+    let b = builder(1.0, 3, 3)
+    let sizes = Vec.with_capacity<f64>(1)
+    sizes.push(1.0)
+    let sp = Spot { stack: 2.0, sizes: sizes, raises: Vec.with_capacity<f64>(0), max_raises: 0 }
+    let root = build(mut b, sp, [0.0, 0.0], 0, 0)
+    let tree = finish(move b, root,
+        side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)),
+        side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)))
+    let play_slots = build_play_slots(tree.tree)
+    let play_count: u64 = 0
+    for i in 0..tree.tree.nodes.len() {
+        if tree.tree.nodes[i].kind == PLAY { play_count += 1 }
+    }
+    assert play_count > 0 && play_count < tree.tree.nodes.len()
+    // Size the run strictly to the number of PLAY nodes (not raw node count).
+    let run = new_dcfr(2, hands_per.clone(), slots_per.clone(), play_count, 0.5)
+    run.t = 1
+    let sides = Vec.with_capacity<Vec<Hand>>(2)
+    let h0 = Vec.with_capacity<Hand>(3)
+    for c in 0..3u8 { h0.push(Hand { a: c, b: NONE }) }
+    sides.push(h0)
+    let h1 = Vec.with_capacity<Hand>(3)
+    for c in 3..6u8 { h1.push(Hand { a: c, b: NONE }) }
+    sides.push(h1)
+    let weights = Vec.with_capacity<Vec<f64>>(2)
+    let w0 = Vec.with_capacity<f64>(3)
+    for _ in 0..3u64 { w0.push(0.333) }
+    weights.push(w0)
+    let w1 = Vec.with_capacity<f64>(3)
+    for _ in 0..3u64 { w1.push(0.333) }
+    weights.push(w1)
+    let rng = svan.poker.Rng.new(123)
+    dcfr_iteration(tree.tree, sides.clone(), weights.clone(), 2, hands_per.clone(), mut run, mut rng)
+    let root_slot = play_slots[tree.tree.root]
+    let sum_root: f64 = 0.0
+    let any_regret: bool = false
+    for h in 0..3u64 {
+        sum_root += run.sum[dcfr_offset(run, 0, root_slot, h, 0)]
+    }
+    for i in 0..run.regret.len() {
+        if run.regret[i] != 0.0 { any_regret = true }
+    }
+    assert sum_root > 0.0
+    assert any_regret
+}
+
+test "dcfr_discount_regrets discounts each entry exactly once per call" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(1u64)
+    hands_per.push(1u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(1u64)
+    slots_per.push(1u64)
+    let run = new_dcfr(2, hands_per, slots_per, 1, 0.5)
+    run.regret[0] = 8.0
+    run.regret[11] = 4.0
+    dcfr_discount_regrets(mut run)
+    assert run.regret[0] == 4.0 && run.regret[11] == 2.0
+}
+
+test "dcfr_iteration guards run.t == 0 and avoids NaN/Inf" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(2u64)
+    hands_per.push(2u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(4u64)
+    slots_per.push(4u64)
+    let run = new_dcfr(2, hands_per.clone(), slots_per, 4, 0.95)
+    assert run.t == 0
+    let b = builder(0.0, 2, 2)
+    let sp = Spot { stack: 10.0, sizes: Vec.with_capacity<f64>(0), raises: Vec.with_capacity<f64>(0), max_raises: 0 }
+    let root = build(mut b, sp, [1.0, 2.0], 0, 0)
+    let game = finish(move b, root,
+        side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)),
+        side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)))
+    let sides = Vec.with_capacity<Vec<Hand>>(2)
+    let h0 = Vec.with_capacity<Hand>(2)
+    h0.push(Hand { a: 0, b: NONE }); h0.push(Hand { a: 1, b: NONE })
+    sides.push(h0)
+    let h1 = Vec.with_capacity<Hand>(2)
+    h1.push(Hand { a: 2, b: NONE }); h1.push(Hand { a: 3, b: NONE })
+    sides.push(h1)
+    let weights = Vec.with_capacity<Vec<f64>>(2)
+    let w0 = Vec.with_capacity<f64>(2); w0.push(0.5); w0.push(0.5); weights.push(w0)
+    let w1 = Vec.with_capacity<f64>(2); w1.push(0.5); w1.push(0.5); weights.push(w1)
+    let rng = svan.poker.Rng.new(7)
+    dcfr_iteration(game.tree, sides, weights, 2, hands_per, mut run, mut rng)
+    assert run.t == 1
+    for i in 0..run.sum.len() { assert std.f64.is_finite(run.sum[i]) }
+    for i in 0..run.regret.len() { assert std.f64.is_finite(run.regret[i]) }
+}
+
+test "dcfr_average returns zeros safely for invalid k or out-of-range indices" {
+    let hands_per = Vec.with_capacity<u64>(2)
+    hands_per.push(2u64)
+    hands_per.push(2u64)
+    let slots_per = Vec.with_capacity<u64>(2)
+    slots_per.push(2u64)
+    slots_per.push(2u64)
+    let run = new_dcfr(2, hands_per, slots_per, 2, 0.95)
+    let s1 = dcfr_average(run, 0, 0, 0, 12)
+    assert s1[0] == 0.0
+    let s2 = dcfr_average(run, 5, 0, 0, 2)
+    assert s2[0] == 0.0
+}

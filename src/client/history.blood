@@ -75,9 +75,11 @@ pub fn history_line(r: svan.api.Record, from: Source) -> str {
 }
 
 /// Appends a hand to the log at `path`. A hand whose id is already in the log is not written again:
-/// a lagging or restarted process must not leave the same hand twice.
-pub fn history_append(path: str, r: svan.api.Record, from: Source) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !from.id.is_empty() {
+/// a lagging or restarted process must not leave the same hand twice. `known_new` is for a caller
+/// that has already proven the id unseen (for example, against the in-memory ids loaded from the
+/// tail at startup): it skips rescanning and JSON-parsing the tail of the log.
+pub fn history_append(path: str, r: svan.api.Record, from: Source, known_new: bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !known_new && !from.id.is_empty() {
         let saved = saved_hand_ids(path, FINISHED)
         if saved.contains(from.id.clone()) { return }
     }
@@ -96,11 +98,11 @@ pub fn append_line(path: str, text: str) needs { std.sys.Fs } fails { std.sys.Io
 priv fn append_with(path: str, text: str, lasting: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 384)?
     defer std.sys.Fs.close_quiet(move fd)
-    let before = std.sys.Fs.stat(path)?.len
+    let before = std.sys.Fs.size(fd)?
     let gap: str = if cut_off(path, before) ?? false { "\n" } else { "" }
     try { std.sys.Fs.write_all(fd, "$gap$text\n")? } catch {
         e => {
-            std.sys.Fs.truncate(fd, before)?
+            std.sys.Fs.truncate(fd, before) ?? ()
             fail e
         },
     }
@@ -116,46 +118,72 @@ priv fn cut_off(path: str, len: u64) -> bool needs { std.sys.Fs } fails { std.sy
     std.sys.Fs.read_at(fd, len - 1, 1, mut last)? == 1 && last.view_of()[0] != 10
 }
 
+/// The id of a whole, valid hand line, or empty when the line is corrupt or has none.
+priv fn saved_id_of(line: str) -> str {
+    let .Ok(v) = try std.json.Value.parse(line) else { return "" }
+    let .Some(x) = v.get_view("id") else { return "" }
+    x.as_str() ?? ""
+}
+
+/// Keeps an id once, in its newest place: a hand written again counts as the newest, not the oldest.
+priv fn push_saved_id(mut out: Vec<str>, id: str) {
+    if id.is_empty() { return }
+    let left: Vec<str> = []
+    for old in out { if old != id { left.push(old.clone()) } }
+    left.push(id.clone())
+    out = left
+}
+
 /// Reads up to `limit` unique hand IDs from the tail of `path` (oldest-to-newest).
 /// Returns `[]` when the file is missing or unreadable; skips partial and corrupt lines.
 pub fn saved_hand_ids(path: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
     if limit == 0 { return [] }
-    let tail_cap: u64 = 262_144
-    let start: u64 = 0
-    let buf = std.bytes.Bytes.new()
+    let out: Vec<str> = []
+    let first_window: u64 = 262_144
+    let cap_window: u64 = std.num.max(first_window, limit * 4096)
+    let window: u64 = first_window
     try {
         let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let size = std.sys.Fs.size(fd)?
         if size == 0 { return [] }
-        start = if size > tail_cap { size - tail_cap } else { 0 }
-        let pos = start
-        while pos < size {
-            let have = buf.view_of().len
-            if have >= tail_cap { break }
-            let got = std.sys.Fs.read_at(fd, pos, std.num.min(size - pos, tail_cap - have), mut buf)?
-            if got == 0 { break }
-            pos += got
+        loop {
+            let start = if size > window { size - window } else { 0 }
+            let buf = std.bytes.Bytes.new()
+            let pos = start
+            while pos < size {
+                let have = buf.view_of().len
+                if have >= window { break }
+                let got = std.sys.Fs.read_at(fd, pos, std.num.min(size - pos, window - have), mut buf)?
+                if got == 0 { break }
+                pos += got
+            }
+            let b = buf.view_of()
+            let from: u64 = 0
+            // Reading from the middle of the file starts mid-line: discard up to the first newline.
+            let skip_first = start > 0
+            out.clear()
+            for i in 0u64..b.len {
+                if b[i] != 10 { continue }
+                if skip_first {
+                    skip_first = false
+                    from = i + 1
+                    continue
+                }
+                let line = std.text.from_utf8_slice(b[from..i]) ?? ""
+                from = i + 1
+                if line.is_empty() { continue }
+                push_saved_id(mut out, saved_id_of(line))
+            }
+            // A trailing line without a newline counts only when it is whole JSON: a cut-off line
+            // may still contain an "id" field but cannot be trusted as the saved hand.
+            if !skip_first && from < b.len {
+                let line = std.text.from_utf8_slice(b[from..b.len]) ?? ""
+                push_saved_id(mut out, saved_id_of(line))
+            }
+            if out.len() >= limit || start == 0 || window >= cap_window { break }
+            window = std.num.min(window * 2, cap_window)
         }
     } catch { std.sys.IoError { .. } => return [] }
-    let b = buf.view_of()
-    let from: u64 = 0
-    // Reading from the middle of the file starts mid-line: discard up to the first newline.
-    let skip_first = start > 0
-    let out: Vec<str> = []
-    for i in 0u64..b.len {
-        if b[i] != 10 { continue }
-        if skip_first {
-            skip_first = false
-            from = i + 1
-            continue
-        }
-        let line = std.text.from_utf8_slice(b[from..i]) ?? ""
-        from = i + 1
-        if line.is_empty() { continue }
-        let id = std.json.Cursor.new(line).str_or("id", "") ?? ""
-        if !id.is_empty() && !out.contains(id) { out.push(id) }
-    }
-    // A line that ends without a newline is cut off and cannot be trusted, so it is not counted.
     keep_last(move out, limit)
 }

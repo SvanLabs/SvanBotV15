@@ -107,9 +107,9 @@ pub fn Seat.joined(mut s: Seat, table: str, now: u64) {
 
 /// Any message from a table: remember where a resync should start.
 pub fn Seat.seen(mut s: Seat, table: str, seq: i64, now: u64) {
-    if table.is_empty() { return }
+    if table.is_empty() || table != s.table { return }
     s.last_seen = now
-    if table == s.table { s.seq = std.num.max(s.seq, seq) }
+    s.seq = std.num.max(s.seq, seq)
 }
 
 /// Whether a public event is news. The venue may send one twice or late, and says to ignore those: an action

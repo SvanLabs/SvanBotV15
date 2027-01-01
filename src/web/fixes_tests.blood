@@ -1,0 +1,152 @@
+namespace svan.web
+
+const FX_NOW: i64 = 1_798_400_000_000
+const FX_KEY: str = "0123456789abcdef0123456789abcdef"
+const FX_FORM: str = "Content-Type: application/x-www-form-urlencoded"
+
+priv fn fx_health() -> str {
+    "{\"at\":$FX_NOW,\"streets\":[],\"bots\":[[\"me\",100,3,50,2,1,${FX_NOW - 5}]],\"why\":[[\"no cards\",3]],\"events\":[[${FX_NOW - 100},\"me\",\"Me\",\"\",\"hand not saved\"]],\"fit\":null,\"doubles\":0,\"logs\":9000,\"saved\":{\"at\":${FX_NOW - 5},\"lines\":50,\"missing\":2,\"late\":false,\"room\":50000000000},\"started\":${FX_NOW - 9},\"used\":0,\"free\":0,\"total\":0}"
+}
+
+priv fn fx_incidents() -> str {
+    "{\"list\":[{\"kind\":\"slow\",\"what\":\"An answer took 21 seconds\",\"from\":${FX_NOW - 600_000},\"until\":0,\"seen\":false},{\"kind\":\"bot x\",\"what\":\"closed incident\",\"from\":1,\"until\":${FX_NOW - 10},\"seen\":true}],\"away\":{}}"
+}
+
+priv fn fx_lab() -> str {
+    "{\"at\":$FX_NOW,\"knowledge\":{\"at\":$FX_NOW,\"decisions\":900,\"rows\":[[\"turn, more than the pot\",533,500,1203,789,153,151,80,\"less than said\"],[\"limp\",90,90,20,31,50,50,4,\"\"]],\"recent\":{\"days\":3,\"decisions\":0,\"rows\":[]}},\"nets\":[],\"experiments\":[{\"date\":\"2026-12-28\",\"name\":\"Bigger\",\"idea\":\"More is better\",\"test\":\"A match\",\"result\":\"-51 ± 86\",\"verdict\":\"dropped\",\"note\":\"No gain\"},{\"date\":\"2026-12-28\",\"name\":\"Six\",\"idea\":\"More opinions\",\"test\":\"A match\",\"result\":\"+626 ± 214\",\"verdict\":\"kept\",\"note\":\"\"},{\"date\":\"2026-12-29\",\"name\":\"Maybe\",\"idea\":\"Try river\",\"test\":\"Small screen\",\"result\":\"+1 ± 3\",\"verdict\":\"unproven\",\"note\":\"\"}],\"gates\":[{\"name\":\"Data\",\"state\":\"pass\",\"why\":\"Checked\"},{\"name\":\"5 Strategy\",\"state\":\"not verified\",\"why\":\"Games are missing\"}]}"
+}
+
+priv fn fx_assets() -> Assets { Assets { html: "<p>page</p>", css: "p{}", js: "1" } }
+
+priv fn fx_body(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn fx_auth() -> str needs { http.App } {
+    let ok = http.call(.Post, "/login", FX_FORM, "key=$FX_KEY")
+    let cookie = ok.header("Set-Cookie") ?? ""
+    "Cookie: ${cookie.split(";")[0]}"
+}
+
+test "fix prompts cover leaks, health, incidents, experiments and gates with the gate rule" {
+    let out = build(fx_health(), fx_incidents(), fx_lab(), FX_NOW)
+    assert out.at == FX_NOW && out.prompts.len() >= 8
+    let ids: Vec<str> = []
+    let by_id = Map.new<str, Fix>()
+    for p in out.prompts {
+        ids.push(p.id.clone())
+        by_id.insert(p.id.clone(), p.clone())
+        assert p.prompt.contains("paired fresh-table compare")
+        assert p.prompt.contains("95% CI")
+        assert p.prompt.contains("no field")
+        assert p.prompt.contains("champion frozen cards")
+        assert p.prompt.contains("Never edit gates, evaluators, or live weights")
+        assert p.prompt.contains("Open a PR")
+        assert p.prompt.contains("Timestamp: $FX_NOW")
+        assert p.timestamp == FX_NOW && p.problem.len() > 0 && p.files.len() > 0
+    }
+    assert ids.contains("leak:turn, more than the pot")
+    let leak = by_id.lookup("leak:turn, more than the pot") ?? fail std.NotFound {}
+    assert leak.kind == "leak" && leak.title.contains("Leak:")
+    assert leak.evidence.contains("533 decisions in 500 hands") && leak.evidence.contains("1203") && leak.evidence.contains("789") && leak.evidence.contains("153") && leak.evidence.contains("151")
+    assert leak.files.contains("src/engine/search.blood") && leak.files.contains("src/engine/track.blood") && !leak.files.contains("src/engine/brain.blood")
+    assert !ids.contains("leak:limp")
+    let retry = by_id.lookup("do-not-retry:Bigger") ?? fail std.NotFound {}
+    assert retry.title.contains("Do not retry") && retry.prompt.contains("do not retry it as-is") && retry.evidence.contains("-51 ± 86")
+    let kept = by_id.lookup("keep:Six") ?? fail std.NotFound {}
+    assert kept.title.contains("What works") && kept.prompt.contains("proven") && kept.evidence.contains("+626 ± 214")
+    let unproven = by_id.lookup("unproven:Maybe") ?? fail std.NotFound {}
+    assert unproven.title.contains("Unproven") && unproven.prompt.contains("do not treat it as a win")
+    assert ids.contains("health:missing-hands") && ids.contains("health:broken-lines") && ids.contains("health:safe-turns") && ids.contains("health:nightly-copy")
+    let missing = by_id.lookup("health:missing-hands") ?? fail std.NotFound {}
+    assert missing.evidence.contains("2 hands missing") && missing.evidence.contains("no cards (3.0)")
+    assert ids.contains("incident:slow:${FX_NOW - 600_000}")
+    let incident = by_id.lookup("incident:slow:${FX_NOW - 600_000}") ?? fail std.NotFound {}
+    assert incident.prompt.contains("An answer took 21 seconds")
+    assert !by_id.contains("incident:bot x:1")
+    assert ids.contains("gate:5 Strategy") && !by_id.contains("gate:Data")
+    // Same inputs, same text, and valid JSON.
+    assert fixes_json(fx_health(), fx_incidents(), fx_lab(), FX_NOW) == fixes_json(fx_health(), fx_incidents(), fx_lab(), FX_NOW)
+    let parsed = std.json.decode<Fixes>(fixes_json(fx_health(), fx_incidents(), fx_lab(), FX_NOW))?
+    assert parsed.at == FX_NOW && parsed.prompts.len() == out.prompts.len()
+}
+
+test "fix prompts show queued, running, passed and failed experiments with safe links" {
+    let lab = "{\"experiments\":[{\"name\":\"exp-q\",\"idea\":\"Queue idea\",\"test\":\"auto experiment\",\"result\":\"queued\",\"verdict\":\"unproven\",\"status\":\"queued\",\"date\":\"2027-01-01\",\"links\":{\"manifest\":\"docs/experiments/manifests/exp-q.json\"}},{\"name\":\"exp-r\",\"idea\":\"Run idea\",\"test\":\"auto experiment\",\"result\":\"screen PASS\",\"verdict\":\"unproven\",\"status\":\"running\",\"date\":\"2027-01-01\",\"links\":{\"manifest\":\"docs/experiments/manifests/exp-r.json\"}},{\"name\":\"exp-p\",\"idea\":\"Good idea\",\"test\":\"auto experiment\",\"result\":\"gate PASS\",\"verdict\":\"kept\",\"status\":\"passed\",\"date\":\"2027-01-01\",\"links\":{\"manifest\":\"docs/experiments/manifests/exp-p.json\",\"report\":\"/srv/svan/exp-p-report.json\",\"bad\":\"javascript:alert(1)\"}},{\"name\":\"exp-f\",\"idea\":\"Bad idea\",\"test\":\"auto experiment\",\"result\":\"gate FAIL\",\"verdict\":\"dropped\",\"status\":\"failed\",\"date\":\"2027-01-01\",\"links\":[\"docs/experiments/evidence/exp-f.txt\",\"javascript:alert(1)\"]}]}"
+    let out = build("", "", lab, FX_NOW)
+    assert out.prompts.len() == 4
+    let ids: Vec<str> = []
+    for p in out.prompts { ids.push(p.id.clone()) }
+    assert ids.contains("queued:exp-q")
+    assert ids.contains("running:exp-r")
+    assert ids.contains("passed:exp-p")
+    assert ids.contains("failed:exp-f")
+    let queued = out.prompts[0]
+    assert queued.title.contains("queued") && queued.links.contains("docs/experiments/manifests/exp-q.json")
+    assert queued.prompt.contains("paired fresh-table compare") && queued.prompt.contains("Evidence: status: queued")
+    let passed = out.prompts[2]
+    assert passed.title.contains("passed") && passed.title.contains("promote")
+    assert passed.problem.contains("open the ready PR branch")
+    assert passed.links.contains("docs/experiments/manifests/exp-p.json")
+    assert passed.links.contains("/srv/svan/exp-p-report.json")
+    assert !passed.links.contains("javascript:alert(1)")
+    let failed = out.prompts[3]
+    assert failed.title.contains("failed") && failed.problem.contains("do not retry it as-is")
+    assert failed.links.contains("docs/experiments/evidence/exp-f.txt") && failed.links.len() == 1
+}
+
+test "fix prompts tolerate empty, missing and corrupt inputs" {
+    for (health, inc, lab) in [
+        ("", "", ""),
+        ("null", "null", "null"),
+        ("{broken", "[1,2,", "\"text\""),
+        ("{\"at\":\"x\"}", "{\"list\":\"no\"}", "{\"knowledge\":[],\"experiments\":{},\"gates\":\"x\"}"),
+    ] {
+        let out = build(health, inc, lab, FX_NOW)
+        assert out.at == FX_NOW && out.prompts.is_empty()
+        let text = fixes_json(health, inc, lab, FX_NOW)
+        assert text.contains("\"prompts\":[]") && (try std.json.Value.parse(text)) is .Ok(_)
+    }
+    // One damaged file leaves the others' prompts.
+    let out = build(fx_health(), "{broken", "{broken", FX_NOW)
+    assert out.prompts.len() == 4
+    for p in out.prompts { assert p.kind == "health" }
+}
+
+test "fixes API is owner-only, reads the files and never crashes on missing or corrupt data" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("fixes")?
+        defer std.r#test.TempDir.close_quiet(move fs)
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        std.sys.Fs.write_atomic("$data/web/health.json", fx_health())?
+        std.sys.Fs.write_atomic("$data/web/incidents.json", fx_incidents())?
+        std.sys.Fs.write_atomic("$data/lab.json", fx_lab())?
+        provide { Site(data, FX_KEY, fx_assets(), Updates {}, "$data/lab.json", "$data/keys") } {
+            assert http.call(.Get, "/api/fixes").status == 403
+            let auth = fx_auth()
+            let reply = http.call(.Get, "/api/fixes", auth)
+            assert reply.status == 200
+            let text = fx_body(reply)
+            assert text.contains("\"kind\":\"leak\"")
+            assert text.contains("What works")
+            assert text.contains("health:missing-hands")
+            assert text.contains("\"prompts\":[")
+            assert text.contains("paired fresh-table compare") && !text.contains("\"hole\"") && !text.contains("web-key")
+            // Corrupt files answer 200 with no prompts, never an error.
+            std.sys.Fs.write_atomic("$data/web/health.json", "{broken")?
+            std.sys.Fs.write_atomic("$data/web/incidents.json", "oops")?
+            std.sys.Fs.write_atomic("$data/lab.json", "[")?
+            let bad = http.call(.Get, "/api/fixes", auth)
+            assert bad.status == 200 && fx_body(bad).contains("\"prompts\":[]")
+            // Missing files answer 200 with no prompts too.
+            std.sys.Fs.remove("$data/web/health.json")?
+            std.sys.Fs.remove("$data/lab.json")?
+            let none = http.call(.Get, "/api/fixes", auth)
+            assert none.status == 200 && fx_body(none).contains("\"prompts\":[]")
+        }
+    }
+}

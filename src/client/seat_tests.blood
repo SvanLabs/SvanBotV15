@@ -53,3 +53,10 @@ test "seated at a table the venue doesn't name: give that seat up, then join aga
     }
     assert left && joined
 }
+
+test "an event from another table does not refresh the seat timer" {
+    let s = Seat {}
+    s.joined("t1", 1_000)
+    s.seen("t2", 5, 200_000)
+    assert !s.held(200_000)
+}

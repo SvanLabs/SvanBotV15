@@ -391,7 +391,7 @@ priv fn House.second(mut h: House) -> str {
             let _ = h.doors[i].closed(mut h.crew, i, .Resting, h.on[i], h.now)
             h.on[i] = 0
         }
-        if h.doors[i].next(mut h.crew, i, false, h.paused, h.now) != Next.Dial { continue }
+        if h.doors[i].next(mut h.crew, i, if h.paused { Halt.Paused } else { Halt.Run }, h.now) != Next.Dial { continue }
         if !may { return "bot $i dials while it should rest" }
         h.dials.retain { at => h.now - at < 60_000 }
         h.dials.push(h.now)
@@ -499,15 +499,15 @@ test "a bot that is turned away waits longer each time, also when it rested in b
     let d = Door {}
     let now = O_START
     for want in [7u64, 14, 28, 56, 112, 120, 120] {
-        assert d.next(mut c, 0, false, false, now) == Next.Dial
+        assert d.next(mut c, 0, Halt.Run, now) == Next.Dial
         assert d.closed(mut c, 0, .Lost, now, now) == want
-        assert d.next(mut c, 0, false, true, now) == Next.Rest
-        assert d.next(mut c, 0, false, false, now + want * 1000 - 1) == Next.Wait
+        assert d.next(mut c, 0, Halt.Paused, now) == Next.Rest
+        assert d.next(mut c, 0, Halt.Run, now + want * 1000 - 1) == Next.Wait
         now += want * 1000
     }
     // One that lasted starts over, and whoever left on purpose need not wait.
     assert d.closed(mut c, 0, .Lost, now, now + 61_000) == 7
     assert d.closed(mut c, 0, .Resting, now, now + 70_000) == 0
-    assert d.next(mut c, 0, false, false, now + 70_000) == Next.Dial
-    assert d.next(mut c, 0, true, false, now + 70_000) == Next.Stop
+    assert d.next(mut c, 0, Halt.Run, now + 70_000) == Next.Dial
+    assert d.next(mut c, 0, Halt.Stop, now + 70_000) == Next.Stop
 }

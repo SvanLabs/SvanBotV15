@@ -112,7 +112,7 @@ fn hand_of(log: str, line: str, ours: Vec<str>) -> Option<Hand> {
     let pot: i64 = 0
     for p in h.players { pot += p.post }
     for a in h.acts {
-        pot += a.added
+        pot += std.num.clamp(a.added, 0, 1_000_000_000)
         if a.seat == seat && a.kind is .Fold { folded = true }
     }
     let known = c.i64_or("net", std.i64.MIN) ?? std.i64.MIN
@@ -148,7 +148,7 @@ fn holds(hole: str, want: str) -> bool {
 /// The day (UTC) of a moment in Unix milliseconds, as "2026-12-28".
 fn day_of(at: i64) -> str {
     // Upper bound keeps `at * 1_000_000` within signed i64 (found by TKT-0146 fuzz harness).
-    if at <= 0 || at > 9_223_372_036_854 { return "" }
+    if at <= 0 || at > PAST_MOST_MS { return "" }
     std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000 })[0..10].clone()
 }
 
@@ -230,12 +230,15 @@ struct Reel {
     at: i64 = 0,
 }
 
+/// The largest Unix millisecond time that is still a date and within the range used everywhere else.
+const PAST_MOST_MS: i64 = 9_223_372_036_854
+
 /// Goes back to the next line that is old enough, and notes when that hand ended.
 fn Reel.back(mut r: Reel, before: i64) {
     while r.left > 0 {
         r.left -= 1
         r.at = std.json.Cursor.new(r.lines[r.left]).i64_or("t", 0) ?? 0
-        if r.at > 0 && (before <= 0 || r.at < before) { return }
+        if r.at > 0 && r.at <= PAST_MOST_MS && (before <= 0 || r.at < before) { return }
     }
     r.at = 0
 }
@@ -352,7 +355,10 @@ pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.F
         if (w.player.is_empty() || low_line.contains(w.player)) && (w.id.is_empty() || low_line.contains(w.id)) {
             if hand_of(reels[i].log, line, ours) is .Some(h) {
                 if w.fits(h) {
-                    if out.len() == AT_ONCE && !w.most {
+                    // Keep every hand sharing the page-boundary timestamp on this page, so the
+                    // next page's strict `before` never skips a sibling with the same time.
+                    let same_time = out.len() > 0 && h.at == out[out.len() - 1].at
+                    if out.len() >= AT_ONCE && !w.most && !same_time {
                         more = true
                         break
                     }
@@ -389,6 +395,8 @@ pub fn hand_json(data: str, log: str, id: str) -> Option<str> needs { std.sys.Fs
         if l.contains(id) && is_of(l, "id", id) { found = l.clone(); break }
     }
     if found.is_empty() { return .None }
+    let at = std.json.Cursor.new(found).i64_or("t", 0) ?? 0
+    if at < 0 || at > PAST_MOST_MS { return .None }
     let thoughts: Vec<str> = []
     for l in read_log_lines("$data/decisions-$log.jsonl") {
         if l.contains(id) && is_of(l, "hand", id) { thoughts.push(l.clone()) }

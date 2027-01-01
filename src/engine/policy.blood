@@ -9,13 +9,14 @@ pub const ACTIONS: u64 = 10
 pub const TRAITS: u64 = 16
 const P1: u64 = 64
 const P2: u64 = 48
-const PO: u64 = 192
+/// Output stride: 16 traits times 10 actions, with no padding between rows.
+const PO: u64 = 160
 const PB1: u64 = 4096
 const PW2: u64 = 4160
 const PB2: u64 = 7232
 const PW3: u64 = 7280
-const PB3: u64 = 16496
-pub const POLICY_WEIGHTS: u64 = 16688
+const PB3: u64 = 14960
+pub const POLICY_WEIGHTS: u64 = 15120
 
 pub struct Policy {
     pub w: Vec<f32>
@@ -33,8 +34,9 @@ pub fn Policy.new(seed: u64) -> Policy {
 }
 
 /// Silences neurons below zero, lists the others in `on` and counts them. About half fire, at
-/// random as far as a processor can guess, so there is no branch on it.
-@inline(always)
+/// random as far as a processor can guess, so there is no branch on it. The count stops at 64,
+/// so wrapping arithmetic gives the same answer without an overflow check on every neuron.
+@overflow(wrap) @inline(always)
 fn firing(mut h: [f32], mut on: [u8; 64]) -> u64 {
     let count: u64 = 0
     for i in 0..h.len {
@@ -45,8 +47,8 @@ fn firing(mut h: [f32], mut on: [u8; 64]) -> u64 {
     count
 }
 
-/// Lists non-zero entries of `x[0..IN]` into `on` and returns their count.
-@inline(always)
+/// Lists non-zero entries of `x[0..IN]` into `on` and returns their count. At most 64, wrapped.
+@overflow(wrap) @inline(always)
 fn active_inputs(x: [f32; 64], mut on: [u8; 64]) -> u64 {
     let count: u64 = 0
     for i in 0..IN {
@@ -56,10 +58,11 @@ fn active_inputs(x: [f32; 64], mut on: [u8; 64]) -> u64 {
     count
 }
 
-/// The inference core: active inputs, the two hidden layers, and the 192 curves.
-/// `rows64/48/56/32` below are the SIMD kernels for the fixed layer widths. Keep their
-/// arithmetic order; the tests compare `Policy.run` with this core and load current and
-/// old 12-trait nets, so a layout change must be shown bit-identical before it is kept.
+/// The inference core: active inputs, the two hidden layers, and the 160 live curves (the
+/// rest of the [f32; 192] result stays zero). `rows64/48/32` below are the SIMD kernels
+/// for the fixed layer widths. Keep their arithmetic order; the tests compare `Policy.run`
+/// with this core and load current and old nets, so a layout change must be shown
+/// bit-identical before it is kept.
 @inline
 pub fn Policy.run_on(net: Policy, x: [f32; 64], on0: [u8; 64], count0: u64, mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 192] {
     let w = net.w.view_of()
@@ -103,6 +106,40 @@ pub fn Policy.learn(net: Policy, x: [f32; 64], h1: [f32; 64], h2: [f32; 48], d3:
     }
     axpy(mut g, PB1, 1.0, d1, 0, P1)
     for i in 0..IN { if x[i] != 0.0 { axpy(mut g, i * P1, x[i], d1, 0, P1) } }
+}
+
+/// Folds input normalization `x_norm[i] = (x[i] - mean[i]) / scale[i]` into Layer 1 weights and
+/// biases so serving on raw inputs is exact with zero extra cost (including sparse zero inputs).
+pub fn Policy.fold_affine(mut net: Policy, mean: [f32; 64], scale: [f32; 64]) {
+    for i in 0..IN {
+        if scale[i] <= 1.0e-6 || (scale[i] == 1.0 && mean[i] == 0.0) { continue }
+        let inv = 1.0 / scale[i]
+        for j in 0..P1 {
+            let w = net.w[i * P1 + j] * inv
+            net.w[i * P1 + j] = w
+            net.w[PB1 + j] -= w * mean[i]
+        }
+    }
+}
+
+/// Inverse of `fold_affine`: maps a raw-input net into normalized coordinates so fine-tuning
+/// starts from the exact same function.
+pub fn Policy.unfold_affine(mut net: Policy, mean: [f32; 64], scale: [f32; 64]) {
+    for i in 0..IN {
+        if scale[i] <= 1.0e-6 || (scale[i] == 1.0 && mean[i] == 0.0) { continue }
+        for j in 0..P1 {
+            let w = net.w[i * P1 + j]
+            net.w[PB1 + j] += w * mean[i]
+            net.w[i * P1 + j] = w * scale[i]
+        }
+    }
+}
+
+/// Post-hoc temperature scaling: divides output layer weights and biases by `temp`.
+pub fn Policy.scale_logits(mut net: Policy, temp: f32) {
+    if temp <= 1.0e-6 || temp == 1.0 { return }
+    let inv = 1.0 / temp
+    for k in PW3..POLICY_WEIGHTS { net.w[k] *= inv }
 }
 
 const KNOT: [f32; 8] = [0.0, 0.2, 0.4, 0.57, 0.72, 0.85, 0.94, 1.0]
@@ -170,9 +207,18 @@ const KEEP: [f32; 64] = [
     1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
 ]
 
+/// Which of folding and raising the rules allow here.
+@derive(Copy, Eq, Show)
+pub struct Allowed {
+    pub can_fold: bool
+    pub can_raise: bool
+}
+
 /// Chances of the ten actions for one hand.
 @inline
-pub fn choose(curve: [f32; 192], t: [f32; 16], can_fold: bool, can_raise: bool) -> [f32; 10] {
+pub fn choose(curve: [f32; 192], t: [f32; 16], allowed: Allowed) -> [f32; 10] {
+    let can_fold = allowed.can_fold
+    let can_raise = allowed.can_raise
     let row = (if can_fold { 16u64 } else { 0u64 }) + (if can_raise { 32u64 } else { 0u64 })
     // Lanes 0 to 7 hold the first eight actions, the first two of `y` the others; what else `y`
     // picks up belongs to the next trait and falls away below.
@@ -215,6 +261,7 @@ pub fn Policy.save(net: Policy) -> str {
 }
 
 pub fn Policy.load(text: str) -> Option<Policy> {
+    if text.starts_with(PACK_PREFIX) { return Policy.load_pack_str(text) }
     let parsed: Vec<f32> = Vec.with_capacity<f32>(POLICY_WEIGHTS)
     for line in text.lines() {
         let v = std.num.parse_f64(line) ?? std.f64.NAN
@@ -222,35 +269,37 @@ pub fn Policy.load(text: str) -> Option<Policy> {
         if !std.f32.is_finite(v.to_f32()) { return .None }
         parsed.push(v.to_f32())
     }
-    // v1 nets (12 traits) are accepted and padded into the 16-trait layout.
-    let OLD_TRAITS: u64 = 12
-    let OLD_PO: u64 = 128
-    let OLD_PW3: u64 = 7280
-    let OLD_PB3: u64 = 13424
-    let OLD_WEIGHTS: u64 = 13552
+    // Older files are accepted: v2 nets have 16-trait rows padded to 192 floats, and v1 nets have
+    // 12-trait rows padded to 128 floats. Both use action-major order inside each row, so the live
+    // entries are copied into the compact 160-wide layout and the padding falls away.
+    let OLD12_TRAITS: u64 = 12
+    let OLD12_PO: u64 = 128
+    let OLD12_WEIGHTS: u64 = 13552
+    let OLD16_PO: u64 = 192
+    let OLD16_WEIGHTS: u64 = 16688
     let w: Vec<f32> = if parsed.len() == POLICY_WEIGHTS {
         parsed
-    } else if parsed.len() == OLD_WEIGHTS {
+    } else if parsed.len() == OLD16_WEIGHTS {
         let out: Vec<f32> = Vec.filled(POLICY_WEIGHTS, 0.0f32)
-        // Hidden layers only: the output weights live at PW3 and are remapped below, so copying
-        // through OLD_PB3 would leave the new trait slots holding misaligned old weights.
         for i in 0..PW3 { out[i] = parsed[i] }
-        // Remap the output layer trait by trait: hidden2->output weights.
-        for r in 0..P2 {
-            for k in 0..OLD_TRAITS {
-                for a in 0..ACTIONS {
-                    let oi = OLD_PW3 + r * OLD_PO + a * OLD_TRAITS + k
-                    let ni = PW3 + r * PO + a * TRAITS + k
-                    out[ni] = parsed[oi]
+        for r in 0..P2 + 1 {
+            for a in 0..ACTIONS {
+                for k in 0..TRAITS {
+                    out[PW3 + r * PO + a * TRAITS + k] = parsed[PW3 + r * OLD16_PO + a * TRAITS + k]
                 }
             }
         }
-        // Output bias row.
-        for k in 0..OLD_TRAITS {
+        out
+    } else if parsed.len() == OLD12_WEIGHTS {
+        let out: Vec<f32> = Vec.filled(POLICY_WEIGHTS, 0.0f32)
+        // Hidden layers only: the output weights live at PW3 and are remapped below, so copying
+        // through the old output block would leave the new trait slots holding misaligned weights.
+        for i in 0..PW3 { out[i] = parsed[i] }
+        for r in 0..P2 + 1 {
             for a in 0..ACTIONS {
-                let oi = OLD_PB3 + a * OLD_TRAITS + k
-                let ni = PB3 + a * TRAITS + k
-                out[ni] = parsed[oi]
+                for k in 0..OLD12_TRAITS {
+                    out[PW3 + r * PO + a * TRAITS + k] = parsed[PW3 + r * OLD12_PO + a * OLD12_TRAITS + k]
+                }
             }
         }
         out

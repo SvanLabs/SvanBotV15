@@ -43,6 +43,12 @@ pub enum Style {
 pub enum Pilot {
     Engine
     Plain
+    /// Engine with Opponent Intelligence V2 + exploitative strategy controller enabled.
+    Challenger
+    /// Engine with equity-gated bluff-raise dampener (`bdamp=1`) enabled.
+    BluffDamp
+    /// Engine with OppV2 + ExploitCtrl + BluffDamp combined.
+    Combo
 }
 
 /// How often `cards` wins against `others` random hands, ties shared.
@@ -210,8 +216,19 @@ fn sitting(field: Option<Style>, who: Pilot, seed: u64) -> f32 {
 /// Big blinds won a hand in the first and in the second half of a sitting.
 fn halves(field: Option<Style>, who: Pilot, seed: u64) -> (f32, f32) {
     let engine = svan.engine.Engine.new()
+    if who is .Challenger {
+        engine.set_opp_v2(true)
+        engine.set_exploit_ctrl(true)
+    } else if who is .BluffDamp {
+        engine.set_bluff_damp(svan.engine.BLUFF_DAMP_DEFAULT)
+    } else if who is .Combo {
+        engine.set_opp_v2(true)
+        engine.set_exploit_ctrl(true)
+        engine.set_bluff_damp(svan.engine.BLUFF_DAMP_DEFAULT)
+    }
     // One round of thinking a move, or a run takes hours. At the table it gets up to ten.
     engine.patience_ms = 0
+    let is_engine = !(who is .Plain)
     let styles = seats(field)
     let names: [str; 6] = ["v15", "rival-1", "rival-2", "rival-3", "rival-4", "rival-5"]
     let deals = svan.poker.Rng.new(seed)
@@ -244,7 +261,7 @@ fn halves(field: Option<Style>, who: Pilot, seed: u64) -> (f32, f32) {
                 h.t.next_street()
                 continue
             }
-            if i == 0 && who is .Engine {
+            if i == 0 && is_engine {
                 match engine.decide(spot(h, names, posts)) {
                     .Fold => apply(mut h, .Fold, 0)
                     .Check => apply(mut h, .Check, 0)
@@ -262,7 +279,7 @@ fn halves(field: Option<Style>, who: Pilot, seed: u64) -> (f32, f32) {
         let paid = settle(h, mut r)
         let won = (paid[0] - h.t.total_in[0].to_f32()).to_f64()
         if n * 2 >= SITTING { late += won } else { early += won }
-        if who is .Engine { engine.learn(record(h, names, posts, paid)) }
+        if is_engine { engine.learn(record(h, names, posts, paid)) }
     }
     let half = SITTING.to_f64() * BB.to_f64() / 2.0
     ((early / half).to_f32(), (late / half).to_f32())
@@ -294,12 +311,38 @@ fn play_field(label: str, field: Option<Style>, sittings: u64, seed: u64) needs 
     std.sys.Stdio.write_out("$label: engine ${rate(engine)}, plain player ${rate(plain)}, difference ${rate(more)}\n")?
 }
 
+fn play_pair(label: str, tag: str, who: Pilot, field: Option<Style>, sittings: u64, seed: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let jobs: Vec<u64> = []
+    for i in 0..sittings { jobs.push(seed * 1000 + i) }
+    let again = jobs.clone()
+    let chal = std.tasks.par_map_dynamic(jobs, 1, { s => sitting(field, who, s) })
+    let base = std.tasks.par_map_dynamic(again, 1, { s => sitting(field, Pilot.Engine, s) })
+    let diff: Vec<f32> = []
+    for i in 0..chal.len() { diff.push(chal[i] - base[i]) }
+    std.sys.Stdio.write_out("$label: $tag ${rate(chal)}, incumbent ${rate(base)}, diff ${rate(diff)}\n")?
+}
+
 fn work() needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
     let hands = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 4000 } else { 4000 }
     let seed = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
     let sittings = std.num.max(hands / SITTING, 2)
     std.sys.Stdio.write_out("${sittings * SITTING} hands a field in $sittings sittings, seed $seed, 100 big blinds\n")?
+    if args.len() > 2 && (args[2] == "pair-xctrl" || args[2] == "pair-bdamp" || args[2] == "pair-combo") {
+        let who = if args[2] == "pair-bdamp" { Pilot.BluffDamp } else if args[2] == "pair-combo" { Pilot.Combo } else { Pilot.Challenger }
+        let tag = if args[2] == "pair-bdamp" { "bdamp" } else if args[2] == "pair-combo" { "oppv2+xctrl+bdamp" } else { "oppv2+xctrl" }
+        play_pair("mixed", tag, who, .None, sittings, seed)?
+        play_pair("solid", tag, who, .Some(.Solid), sittings, seed)?
+        play_pair("rocks", tag, who, .Some(.Rock), sittings, seed)?
+        play_pair("callers", tag, who, .Some(.Caller), sittings, seed)?
+        play_pair("maniacs", tag, who, .Some(.Maniac), sittings, seed)?
+        play_pair("raise every limp", tag, who, .Some(.Punisher), sittings, seed)?
+        play_pair("bet when checked to", tag, who, .Some(.Barreler), sittings, seed)?
+        play_pair("hide good hands", tag, who, .Some(.Trapper), sittings, seed)?
+        play_pair("smallest sizes", tag, who, .Some(.Nibbler), sittings, seed)?
+        play_pair("change halfway", tag, who, .Some(.Shifter), sittings, seed)?
+        return
+    }
     if args.len() > 2 && args[2] == "maniacs" {
         let jobs: Vec<u64> = []
         for i in 0..sittings { jobs.push(seed * 1000 + i) }

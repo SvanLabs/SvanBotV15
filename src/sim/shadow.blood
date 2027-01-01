@@ -1,0 +1,358 @@
+/// Read-only counterfactual shadow replay on real live hands (`TKT-0294`, `LIVE_VERIFICATION_PROTOCOL.md`).
+/// Replays real hero decision spots chronologically through incumbent `Engine(opp_v2=false, exploit_ctrl=false)`
+/// and challenger `Engine(opp_v2=true, exploit_ctrl=true)` side-by-side without touching live bots.
+///
+/// Usage:
+///   blood run --release svan.sim.shadow.main -- HANDS.jsonl [EVAL_HANDS] [--bot NAME] [--atlas] [--json OUT.json]
+namespace svan.sim.shadow
+
+/// One real hand line with hero's known hole cards (`"h"` or showdown).
+pub struct ShadowHand {
+    pub at: i64
+    pub rec: svan.api.Record
+    pub hole: Vec<u8>
+}
+
+/// Summary of counterfactual shadow replay across real live hero turns.
+pub struct ShadowReport {
+    pub hands_total: u64 = 0
+    pub warmup_hands: u64 = 0
+    pub eval_hands: u64 = 0
+    pub turns: u64 = 0
+    pub exact_same: u64 = 0
+    pub kind_same: u64 = 0
+    pub size_changed: u64 = 0
+    pub fold_to_continue: u64 = 0
+    pub continue_to_fold: u64 = 0
+    pub passive_to_raise: u64 = 0
+    pub raise_to_passive: u64 = 0
+    pub base_safe: u64 = 0
+    pub chal_safe: u64 = 0
+    pub base_illegal: u64 = 0
+    pub chal_illegal: u64 = 0
+    pub base_p50_ms: f64 = 0.0
+    pub base_p95_ms: f64 = 0.0
+    pub base_p99_ms: f64 = 0.0
+    pub base_max_ms: f64 = 0.0
+    pub chal_p50_ms: f64 = 0.0
+    pub chal_p95_ms: f64 = 0.0
+    pub chal_p99_ms: f64 = 0.0
+    pub chal_max_ms: f64 = 0.0
+    pub opp_checks: u64 = 0
+    pub shift_checks: u64 = 0
+    pub trapper_turns: u64 = 0
+    pub trapper_diff: u64 = 0
+    pub arch_counts: [u64; 6] = [0u64; 6]
+    pub trust_sum: f64 = 0.0
+    pub trust_max: f32 = 0.0
+    pub shift_sum: f64 = 0.0
+    pub shift_max: f32 = 0.0
+}
+
+priv fn move_kind(m: svan.api.Move) -> u64 {
+    match m {
+        .Fold => 0,
+        .Check | .Call => 1,
+        .RaiseTo(_) => 2,
+    }
+}
+
+/// Verifies a move is strictly legal for `spot`.
+pub fn is_legal_move(spot: svan.api.Spot, m: svan.api.Move) -> bool {
+    match m {
+        .Fold => spot.call > 0,
+        .Check => spot.call <= 0,
+        .Call => spot.call > 0,
+        .RaiseTo(to) => spot.max_raise_to > 0 && to >= spot.min_raise_to && to <= spot.max_raise_to,
+    }
+}
+
+priv fn parse_meta_hole(line: [u8]) -> (i64, str, Vec<u8>) {
+    let raw_t: i64 = 0
+    let id: str = ""
+    let hole: Vec<u8> = []
+    let c = std.json.Cursor.new(line)
+    loop {
+        let next = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+        if next is .None { break }
+        let f = match next { .Some(f) => f, .None => break }
+        if std.json.key_eq(f.key_raw, "t") {
+            let parsed_t: Option<i64> = try { .Some(f.value.as_i64()?) } catch { std.json.Bad { .. } => .None }
+            if parsed_t is .Some(v) { raw_t = v }
+        } else if std.json.key_eq(f.key_raw, "id") {
+            let parsed_id: Option<str> = try { .Some(f.value.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if parsed_id is .Some(v) { id = v }
+        } else if std.json.key_eq(f.key_raw, "h") {
+            let parsed_h: Option<[u8]> = try { .Some(f.value.as_str_raw()?) } catch { std.json.Bad { .. } => .None }
+            if parsed_h is .Some(raw) && raw.len() == 4 { hole = svan.poker.parse_cards(raw) ?? [] }
+        }
+    }
+    let at = if raw_t > 100_000_000_000 { raw_t / 1000 } else { raw_t }
+    (at, id, hole)
+}
+
+/// Loads chronological deduplicated hands with hero hole cards (when present in `"h"`).
+pub fn load_shadow_hands(path: str) -> Vec<ShadowHand> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let data = raw.view_of()
+    let out: Vec<ShadowHand> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let at: u64 = 0
+    while at < data.len {
+        let end = at
+        while end < data.len && data[end] != '\n' { end += 1 }
+        let line = data[at..end]
+        at = end + 1
+        if line.len < 10 { continue }
+        let (ts, id, hole) = parse_meta_hole(line)
+        if !id.is_empty() && seen.contains(id) { continue }
+        let rec_opt: Option<svan.api.Record> = try { .Some(svan.engine.read_hand(line)?) } catch { std.json.Bad { .. } => .None }
+        if rec_opt is .Some(rec) {
+            if !id.is_empty() { seen.insert(id, true) }
+            out.push(ShadowHand { at: ts, rec, hole })
+        }
+    }
+    // Insertion-sort by timestamp (inputs are already nearly chronological).
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j - 1].at > out[j].at {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1].clone()
+            out[j - 1] = move tmp
+            j -= 1
+        }
+    }
+    out
+}
+
+priv fn sort_f64(mut vals: Vec<f64>) {
+    let n = vals.len()
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let v = vals[i]
+            let j = i
+            while j >= gap && vals[j - gap] > v {
+                vals[j] = vals[j - gap]
+                j -= gap
+            }
+            vals[j] = v
+        }
+        gap /= 2
+    }
+}
+
+priv fn pct_sorted(vals: [f64], p: f64) -> f64 {
+    if vals.is_empty() { return 0.0 }
+    let idx = std.num.min(((vals.len - 1).to_f64() * p).to_u64(), vals.len - 1)
+    vals[idx]
+}
+
+priv fn find_hero(rec: svan.api.Record, bot_filter: str) -> Option<(u64, u8)> {
+    let want = bot_filter.trim().lower()
+    for i in 0..rec.players.len() {
+        let nm = rec.players[i].name.lower()
+        if !want.is_empty() {
+            if nm == want { return .Some((i, rec.players[i].seat)) }
+        } else if svan.sim.train.ours(rec.players[i].name) {
+            return .Some((i, rec.players[i].seat))
+        }
+    }
+    .None
+}
+
+priv fn shown_for(rec: svan.api.Record, seat: u8) -> Vec<u8> {
+    for s in rec.shown {
+        if s.seat == seat && s.cards.len() == 2 { return s.cards.clone() }
+    }
+    []
+}
+
+priv fn visible_board(board: [u8], street: u64) -> Vec<u8> {
+    let need: u64 = if street == 0 { 0 } else { street + 2 }
+    let out: Vec<u8> = []
+    if board.len >= need {
+        for i in 0..need { out.push(board[i]) }
+    }
+    out
+}
+
+/// Replays real hero turns across `hands[warmup..]` through incumbent vs `opp_v2 + exploit_ctrl`.
+pub fn replay_shadow(hands: [ShadowHand], eval_hands: u64, bot_filter: str, idx: svan.engine.AtlasIndex, raw: [u8]) -> ShadowReport {
+    let rep = ShadowReport { hands_total: hands.len }
+    if hands.len == 0 { return rep }
+    let warm = if hands.len > eval_hands { hands.len - eval_hands } else { 0 }
+    rep.warmup_hands = warm
+    rep.eval_hands = hands.len - warm
+
+    let base = svan.engine.Engine.new()
+    base.patience_ms = 0
+    base.refine = false
+    base.set_opp_v2(false)
+    base.set_exploit_ctrl(false)
+
+    let chal = svan.engine.Engine.new()
+    chal.patience_ms = 0
+    chal.refine = false
+    chal.set_opp_v2(true)
+    chal.set_exploit_ctrl(true)
+
+    let base_ms: Vec<f64> = []
+    let chal_ms: Vec<f64> = []
+
+    for h_idx in 0..hands.len {
+        let h = hands[h_idx]
+        if h_idx >= warm {
+            if find_hero(h.rec, bot_filter) is .Some((hero_pos, hero_seat)) {
+                let hole = if h.hole.len() == 2 { h.hole.clone() } else { shown_for(h.rec, hero_seat) }
+                if hole.len() == 2 {
+                    if svan.engine.Replay.start(h.rec.players, h.rec.button, h.rec.big_blind) is .Some(r) {
+                        let t = r.t
+                        let past: Vec<svan.api.Act> = []
+                        let ok = true
+                        for a in h.rec.acts {
+                            let st = a.street.to_u64()
+                            if st > 3 || (st > 0 && h.rec.board.len() < st + 2) { ok = false; break }
+                            while t.street < st {
+                                if t.actor != t.n || t.won_early() { ok = false; break }
+                                t.next_street()
+                            }
+                            if !ok || t.won_early() { break }
+                            if a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != t.actor { ok = false; break }
+                            if t.actor == hero_pos && !a.forced {
+                                let spot = svan.api.Spot {
+                                    hero: hero_seat,
+                                    button: h.rec.button,
+                                    big_blind: h.rec.big_blind,
+                                    players: h.rec.players.clone(),
+                                    hole: hole.clone(),
+                                    board: visible_board(h.rec.board.view_of(), t.street),
+                                    acts: past.clone(),
+                                    call: t.to_call().to_i64(),
+                                    min_raise_to: if t.can_raise() { t.min_to().to_i64() } else { 0 },
+                                    max_raise_to: if t.can_raise() { t.max_to().to_i64() } else { 0 },
+                                }
+                                let t0 = std.perf.now_ns()
+                                let mb = base.decide_with(spot, idx, raw)
+                                let dt_b = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+                                let t1 = std.perf.now_ns()
+                                let mc = chal.decide_with(spot, idx, raw)
+                                let dt_c = (std.perf.now_ns() - t1).to_f64() / 1_000_000.0
+
+                                rep.turns += 1
+                                base_ms.push(dt_b)
+                                chal_ms.push(dt_c)
+                                if dt_b > rep.base_max_ms { rep.base_max_ms = dt_b }
+                                if dt_c > rep.chal_max_ms { rep.chal_max_ms = dt_c }
+                                if base.samples() == 0 { rep.base_safe += 1 }
+                                if chal.samples() == 0 { rep.chal_safe += 1 }
+                                if !is_legal_move(spot, mb) { rep.base_illegal += 1 }
+                                if !is_legal_move(spot, mc) { rep.chal_illegal += 1 }
+
+                                let kb = move_kind(mb)
+                                let kc = move_kind(mc)
+                                if mb == mc { rep.exact_same += 1 }
+                                if kb == kc {
+                                    rep.kind_same += 1
+                                    if kb == 2 && mb != mc { rep.size_changed += 1 }
+                                } else {
+                                    if kb == 0 && kc > 0 { rep.fold_to_continue += 1 }
+                                    else if kb > 0 && kc == 0 { rep.continue_to_fold += 1 }
+                                    else if kb == 1 && kc == 2 { rep.passive_to_raise += 1 }
+                                    else if kb == 2 && kc == 1 { rep.raise_to_passive += 1 }
+                                }
+
+                                let has_trapper = false
+                                for p in 0..h.rec.players.len() {
+                                    if p == hero_pos || p >= t.n || !t.live(p) { continue }
+                                    let bel = chal.belief_of(h.rec.players[p].name)
+                                    rep.opp_checks += 1
+                                    let dom = bel.archetype.dominant
+                                    if dom < 6 { rep.arch_counts[dom] += 1 }
+                                    if dom == svan.engine.ARCH_TRAPPER && bel.archetype.confidence > 0.25 { has_trapper = true }
+                                    if bel.shift_detected { rep.shift_checks += 1 }
+                                    rep.trust_sum += bel.exploit_trust.to_f64()
+                                    if bel.exploit_trust > rep.trust_max { rep.trust_max = bel.exploit_trust }
+                                    rep.shift_sum += bel.shift_score.to_f64()
+                                    if bel.shift_score > rep.shift_max { rep.shift_max = bel.shift_score }
+                                }
+                                if has_trapper {
+                                    rep.trapper_turns += 1
+                                    if mb != mc { rep.trapper_diff += 1 }
+                                }
+                            }
+                            let to = std.num.min(t.street_in[t.actor].to_i64() + a.added, t.max_to().to_i64()).to_i32()
+                            if a.kind is .Fold { t.fold() }
+                            else if to > t.high && t.can_raise() { t.raise_to(to) }
+                            else { t.call() }
+                            past.push(a)
+                        }
+                    }
+                }
+            }
+        }
+        base.learn_with(h.rec, idx, raw)
+        chal.learn_with(h.rec, idx, raw)
+    }
+
+    sort_f64(mut base_ms)
+    sort_f64(mut chal_ms)
+    rep.base_p50_ms = pct_sorted(base_ms.view_of(), 0.50)
+    rep.base_p95_ms = pct_sorted(base_ms.view_of(), 0.95)
+    rep.base_p99_ms = pct_sorted(base_ms.view_of(), 0.99)
+    rep.chal_p50_ms = pct_sorted(chal_ms.view_of(), 0.50)
+    rep.chal_p95_ms = pct_sorted(chal_ms.view_of(), 0.95)
+    rep.chal_p99_ms = pct_sorted(chal_ms.view_of(), 0.99)
+    rep
+}
+
+/// Formats `ShadowReport` as JSON.
+pub fn report_json(r: ShadowReport) -> str {
+    let agree = if r.turns > 0 { r.exact_same.to_f64() / r.turns.to_f64() } else { 1.0 }
+    let kind_agree = if r.turns > 0 { r.kind_same.to_f64() / r.turns.to_f64() } else { 1.0 }
+    let mean_trust = if r.opp_checks > 0 { r.trust_sum / r.opp_checks.to_f64() } else { 0.0 }
+    let mean_shift = if r.opp_checks > 0 { r.shift_sum / r.opp_checks.to_f64() } else { 0.0 }
+    "{\"kind\":\"shadow_replay\",\"hands_total\":${r.hands_total},\"warmup_hands\":${r.warmup_hands},\"eval_hands\":${r.eval_hands},\"turns\":${r.turns},\"exact_same\":${r.exact_same},\"kind_same\":${r.kind_same},\"exact_agree_rate\":$agree,\"kind_agree_rate\":$kind_agree,\"size_changed\":${r.size_changed},\"fold_to_continue\":${r.fold_to_continue},\"continue_to_fold\":${r.continue_to_fold},\"passive_to_raise\":${r.passive_to_raise},\"raise_to_passive\":${r.raise_to_passive},\"base_safe\":${r.base_safe},\"chal_safe\":${r.chal_safe},\"base_illegal\":${r.base_illegal},\"chal_illegal\":${r.chal_illegal},\"base_latency_ms\":{\"p50\":${r.base_p50_ms},\"p95\":${r.base_p95_ms},\"p99\":${r.base_p99_ms},\"max\":${r.base_max_ms}},\"chal_latency_ms\":{\"p50\":${r.chal_p50_ms},\"p95\":${r.chal_p95_ms},\"p99\":${r.chal_p99_ms},\"max\":${r.chal_max_ms}},\"opp_checks\":${r.opp_checks},\"shift_checks\":${r.shift_checks},\"trapper_turns\":${r.trapper_turns},\"trapper_diff\":${r.trapper_diff},\"mean_exploit_trust\":$mean_trust,\"max_exploit_trust\":${r.trust_max},\"mean_shift_score\":$mean_shift,\"max_shift_score\":${r.shift_max},\"archetypes\":{\"tight_reg\":${r.arch_counts[0]},\"loose_station\":${r.arch_counts[1]},\"maniac_lag\":${r.arch_counts[2]},\"nit_rock\":${r.arch_counts[3]},\"trapper\":${r.arch_counts[4]},\"short_shover\":${r.arch_counts[5]}}}\n"
+}
+
+priv fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out("usage: shadow HANDS.jsonl [EVAL_HANDS] [--bot NAME] [--atlas] [--json OUT.json]\n")?
+        return
+    }
+    let eval_hands: u64 = if args.len() > 1 && !args[1].starts_with("-") { std.num.parse_u64(args[1]) ?? 600 } else { 600 }
+    let bot_filter: str = ""
+    let use_atlas = false
+    let json_path: Option<str> = .None
+    for i in 1..args.len() {
+        if args[i] == "--bot" && i + 1 < args.len() { bot_filter = args[i + 1].clone() }
+        if args[i] == "--atlas" { use_atlas = true }
+        if args[i] == "--json" && i + 1 < args.len() { json_path = .Some(args[i + 1].clone()) }
+    }
+    let hands = load_shadow_hands(args[0])?
+    let (idx, map) = (if use_atlas { svan.engine.Atlas.keep(svan.engine.Combos.new(), "target/atlas.bin")? } else { svan.engine.Atlas.empty() }).into_parts()
+    defer { std.ReadMap.close(move map) ?? () }
+    let r = replay_shadow(hands.view_of(), eval_hands, bot_filter, idx, map.view_of())
+    let agree_pct = if r.turns > 0 { r.exact_same.to_f64() * 100.0 / r.turns.to_f64() } else { 100.0 }
+    let kind_pct = if r.turns > 0 { r.kind_same.to_f64() * 100.0 / r.turns.to_f64() } else { 100.0 }
+    let mean_trust = if r.opp_checks > 0 { r.trust_sum / r.opp_checks.to_f64() } else { 0.0 }
+    let mean_shift = if r.opp_checks > 0 { r.shift_sum / r.opp_checks.to_f64() } else { 0.0 }
+    std.sys.Stdio.write_out("shadow replay: hands=${r.hands_total} (warmup=${r.warmup_hands}, eval=${r.eval_hands}), turns=${r.turns}\n")?
+    std.sys.Stdio.write_out("  agreement: exact=${r.exact_same}/${r.turns} (${agree_pct.to_f32()}%), kind=${r.kind_same}/${r.turns} (${kind_pct.to_f32()}%)\n")?
+    std.sys.Stdio.write_out("  flips: size=${r.size_changed} fold->cont=${r.fold_to_continue} cont->fold=${r.continue_to_fold} pass->raise=${r.passive_to_raise} raise->pass=${r.raise_to_passive}\n")?
+    std.sys.Stdio.write_out("  safety: base_safe=${r.base_safe} chal_safe=${r.chal_safe} base_illegal=${r.base_illegal} chal_illegal=${r.chal_illegal}\n")?
+    std.sys.Stdio.write_out("  latency_ms base: p50=${r.base_p50_ms.to_f32()} p95=${r.base_p95_ms.to_f32()} p99=${r.base_p99_ms.to_f32()} max=${r.base_max_ms.to_f32()}\n")?
+    std.sys.Stdio.write_out("  latency_ms chal: p50=${r.chal_p50_ms.to_f32()} p95=${r.chal_p95_ms.to_f32()} p99=${r.chal_p99_ms.to_f32()} max=${r.chal_max_ms.to_f32()}\n")?
+    std.sys.Stdio.write_out("  beliefs: checks=${r.opp_checks} shifts=${r.shift_checks} mean_trust=${mean_trust.to_f32()} max_trust=${r.trust_max} mean_shift=${mean_shift.to_f32()} max_shift=${r.shift_max}\n")?
+    std.sys.Stdio.write_out("  trapper: turns=${r.trapper_turns} diff=${r.trapper_diff}\n")?
+    std.sys.Stdio.write_out("  archetypes: tight_reg=${r.arch_counts[0]} loose_station=${r.arch_counts[1]} maniac_lag=${r.arch_counts[2]} nit_rock=${r.arch_counts[3]} trapper=${r.arch_counts[4]} short_shover=${r.arch_counts[5]}\n")?
+    if json_path is .Some(out) {
+        std.sys.Fs.write(out, std.bytes.of_str(report_json(r)))?
+        std.sys.Stdio.write_out("  json: $out\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}

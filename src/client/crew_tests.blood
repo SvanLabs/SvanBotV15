@@ -50,9 +50,9 @@ test "the venue's season entry is read as documented" {
 test "out-of-order clocks do not trap in dial or closed" {
     let c = Crew { size: 1, pro: true }
     let d = Door {}
-    assert d.next(mut c, 0, false, false, 5_000) == Next.Dial
+    assert d.next(mut c, 0, Halt.Run, 5_000) == Next.Dial
     // A dial recorded at 5,000 ms followed by an earlier timestamp must not underflow.
-    assert d.next(mut c, 0, false, false, 4_000) == Next.Dial
+    assert d.next(mut c, 0, Halt.Run, 4_000) == Next.Dial
     let wait = d.closed(mut c, 0, End.Lost, 10_000, 9_000)
     assert wait == FIRST_BACKOFF_S
 }

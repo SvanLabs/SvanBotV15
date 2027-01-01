@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the SvanBot V15 candidate self-training feed periodically (disabled by default)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=false
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

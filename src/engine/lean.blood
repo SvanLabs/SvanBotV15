@@ -26,7 +26,6 @@ const LEAN_DECAY: f32 = 0.9
 /// Upper bound on effective evidence per cell, so learning never stalls.
 const LEAN_CAP: f32 = 64.0
 
-@derive(Copy)
 pub struct Lean {
     /// The push, its growth with strength, and its quadratic polarization.
     base: [f32; 110]
@@ -112,9 +111,18 @@ pub fn Lean.load(words: [str]) -> Option<Lean> {
     .Some(l)
 }
 
+/// Whether the spot was raised and whether a bet is faced.
+@derive(Copy, Eq, Show)
+pub struct Situation {
+    pub raised: bool
+    pub facing: bool
+}
+
 /// The kinds of spot a player is in: the general one, and that of the street (or `SPOTS`).
 @inline
-pub fn spot_kind(street: u64, raised: bool, facing: bool) -> (u64, u64) {
+pub fn spot_kind(street: u64, at: Situation) -> (u64, u64) {
+    let raised = at.raised
+    let facing = at.facing
     if street == 0 { return (if raised { 1 } else { 0 }, SPOTS) }
     if facing { (3, 6 + street) } else { (2, 3 + street) }
 }
@@ -143,7 +151,6 @@ fn Lean.push(l: Lean, mut curve: [f32; 192], spot: u64) {
 }
 
 /// What one action teaches, summed over the hands the player may have held.
-@derive(Copy)
 pub struct Lesson {
     /// Mean strength and its square, from -1 to 1.
     high: f32
@@ -204,7 +211,10 @@ fn Lean.move_on(mut l: Lean, spot: u64, did: u64, now: Lesson, firm: f32) {
 }
 
 /// Numbers in one player's table of pushes: a set of curves for each of eight kinds of spot.
-pub const PUSH: u64 = 1024
+pub const PUSH: u64 = 8 * 192
+/// Use the corrected 192-wide row layout for personal pushes (matches `Lean.table`, which always writes 8 * 192).
+pub const LEAN_PUSH_LAYOUT_FIX: bool = true
+const OLD_PUSH: u64 = 1024
 
 /// The pushes laid out as curves, so that the search only has to add a row.
 fn Lean.table(l: Lean, mut out: Vec<f32>) {
@@ -217,19 +227,31 @@ fn Lean.table(l: Lean, mut out: Vec<f32>) {
     }
 }
 
+/// Adds one row of `push` at an explicit stride, with a bounds guard.
+@inline
+fn lean_on_at(mut curve: [f32; 192], push: [f32], actor: u64, kind: u64, stride: u64, row_width: u64) {
+    if push.len == 0 { return }
+    let at = actor * stride + kind * row_width
+    if at + 128 > push.len { return }
+    axpy(mut curve, 0, 1.0, push, at, 128)
+}
+
 /// Adds the row of `push` for this player and spot. An empty `push` means nobody is known.
 @inline
-fn lean_on(mut curve: [f32; 192], push: [f32], t: svan.poker.Table) {
+fn lean_on(mut curve: [f32; 192], push: [f32], t: svan.poker.Table, lean_layout: bool) {
     if push.len == 0 { return }
     let kind = if t.street == 0 { if t.raises > 0 { 1u64 } else { 0 } } else if t.to_call() > 0 { 4 + t.street } else { 1 + t.street }
-    axpy(mut curve, 0, 1.0, push, t.actor * PUSH + kind * 128, 128)
+    if lean_layout {
+        lean_on_at(mut curve, push, t.actor, kind, PUSH, 192)
+    } else {
+        lean_on_at(mut curve, push, t.actor, kind, OLD_PUSH, 128)
+    }
 }
 
 /// The most actions of one player in one hand that we look at.
 pub const LONGEST: u64 = 12
 
 /// One action of a player: what the net saw, what they did, and where the board's places are.
-@derive(Copy)
 pub struct Deed {
     pub x: [f32; 64]
     pub did: u64
@@ -241,7 +263,6 @@ pub struct Deed {
 }
 
 /// What was said of each action before it was seen, for checks.
-@derive(Copy)
 pub struct Foreseen {
     /// Chance of what they did, of a fold, and of a raise.
     pub likely: [f32; 16]
@@ -263,7 +284,7 @@ pub fn Brain.meet(b: Brain, mut l: Lean, deeds: [Deed], place: [f32], dead: u64,
     for s in 0..n {
         let d = deeds[s]
         let curve = b.field(d.x)
-        l.bend(mut curve, spot_kind(d.street, d.x[34] == 0.0, d.can_fold))
+        l.bend(mut curve, spot_kind(d.street, Situation { raised: d.x[34] == 0.0, facing: d.can_fold }))
         let all: f32 = 1.0e-20
         let hit: f32 = 0.0
         let fold: f32 = 0.0
@@ -273,7 +294,7 @@ pub fn Brain.meet(b: Brain, mut l: Lean, deeds: [Deed], place: [f32], dead: u64,
             let w = weight[h]
             if w == 0.0 { continue }
             let at = d.row * COMBOS * 2 + h
-            let p = choose(curve, traits(d.street, place[at], place[at + COMBOS], b.combos.a[h], b.combos.b[h]), d.can_fold, d.can_raise)
+            let p = choose(curve, traits(d.street, place[at], place[at + COMBOS], b.combos.a[h], b.combos.b[h]), Allowed { can_fold: d.can_fold, can_raise: d.can_raise })
             chance[s * COMBOS + h] = p
             all += w
             weight[h] = w * std.f32.max(p[d.did], 1.0e-9)
@@ -299,7 +320,7 @@ pub fn Brain.meet(b: Brain, mut l: Lean, deeds: [Deed], place: [f32], dead: u64,
         for h in 0..COMBOS {
             if weight[h] > 0.0 { now.add(weight[h] / all, chance[s * COMBOS + h], place[d.row * COMBOS * 2 + h]) }
         }
-        l.learn(spot_kind(d.street, d.x[34] == 0.0, d.can_fold), d.did, now)
+        l.learn(spot_kind(d.street, Situation { raised: d.x[34] == 0.0, facing: d.can_fold }), d.did, now)
     }
 }
 
@@ -350,7 +371,7 @@ pub fn Brain.meet_all_with(b: Brain, mut book: Book, h: svan.api.Record, atlas: 
         let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
         if !a.forced {
             deeds[i].push(Deed {
-                x: inputs(g, view, looks[i]), street: g.t.street, row: place.len() / (COMBOS * 2) - 1,
+                x: inputs(g, view, looks[i], b.pos_fix), street: g.t.street, row: place.len() / (COMBOS * 2) - 1,
                 did: if a.kind is .Fold { 0 } else if raising { 2 + size_kind(g.t, to) } else { 1 },
                 can_fold: g.t.to_call() > 0, can_raise: g.t.can_raise(),
             })
@@ -366,9 +387,10 @@ pub fn Brain.meet_all_with(b: Brain, mut book: Book, h: svan.api.Record, atlas: 
         let stats = book.get(h.players[i].name)
         let l = book.lean(h.players[i].name)
         // On a detected style shift, decay the lean's evidence so the old regime fades.
-        // Gated by CHANGE_POINT so the default behavior is unchanged pending proof.
+        // Gated by CHANGE_POINT or opp_v2 so the default behavior is unchanged pending proof.
         let turned = CHANGE_POINT && stats_turned(stats)
         if turned { l.decay(stats.turn_fade) }
+        else if b.opp_v2 && shift_score(stats) >= SHIFT_THRESHOLD { l.decay(0.75) }
         let said = Foreseen.new()
         b.meet(mut l, deeds[i], place, dead, hand, mut said)
         book.know(h.players[i].name, l)

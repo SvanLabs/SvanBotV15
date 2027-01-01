@@ -31,6 +31,8 @@ const MINUTE: i64 = 60_000
 /// Wait this long for every bot to be between hands. After that we go anyway: the venue holds
 /// the seats and the bots pick up a running hand.
 const PATIENCE: i64 = 10 * MINUTE
+/// Once we asked the bots to rest, how long they get to finish a hand before we stop them anyway.
+const PAUSE_WAIT: i64 = 20 * 1000
 /// No restarts from this long before a season ends until this long after.
 const SEASON_BEFORE: i64 = 30 * MINUTE
 const SEASON_AFTER: i64 = 30 * MINUTE
@@ -49,6 +51,8 @@ const RETURN: i64 = 2 * MINUTE
 /// A picture of the table older than this comes from a bot that is gone.
 const FRESH: i64 = 20 * SECOND
 const HISTORY: u64 = 30
+/// The largest Unix millisecond time a status or live file can safely carry.
+const UPDATER_MOST_TIME_MS: i64 = 9_223_372_036_854
 
 pub struct Places {
     /// Holds `releases`, `current`, and the bots' data and keys.
@@ -134,6 +138,13 @@ pub struct Status {
     pub running_since: i64 = 0,
     /// True while an explicit `back` rollback is waiting or running, so `no-updates`/`no-trials` cannot deadlock it.
     pub rollback: bool = false,
+    /// We asked the bots to rest through `<data>/web/paused` to get a gap for this switch; remove
+    /// only a pause we set, never the owner's. `paused_at` is when we set it (Unix ms, 0 none) and
+    /// is the mark in that file, so it survives a clock jump. The wait gets its own clock:
+    /// `pause_wait_at` is reset on an away/clock jump so the 20 s wait cannot look over or stall.
+    pub resume_bots: bool = false,
+    pub paused_at: i64 = 0,
+    pub pause_wait_at: i64 = 0,
 }
 
 /// Fills the counters of an older file from its log.
@@ -162,7 +173,7 @@ priv fn Status.tally(mut s: Status, kind: str) {
 struct Live { at: i64, state: str }
 @derive(std.Json, Copy)
 struct Season { ends: i64 = 0 }
-@derive(std.Json)
+@derive(std.Json, Copy)
 struct Known { season: Option<Season> = .None }
 
 pub struct Updater {
@@ -174,6 +185,7 @@ pub struct Updater {
 /// Carries on from the journal. One we can't read now is no reason to begin a new one: that would forget
 /// which versions are bad. One that makes no sense is kept beside the new one.
 pub fn Updater.open(at: Places) -> Updater needs { std.sys.Fs } fails { std.sys.IoError } {
+    recover(at.home)
     let path = "${at.desk}/status.json"
     let s = Status {}
     if std.sys.Fs.exists(path)? {
@@ -185,13 +197,47 @@ pub fn Updater.open(at: Places) -> Updater needs { std.sys.Fs } fails { std.sys.
             },
         }
     }
+    // A damaged journal must not trap a later subtraction or build a path outside releases/.
+    s.since = clean_time(s.since)
+    s.looked = clean_time(s.looked)
+    s.seen_at = clean_time(s.seen_at)
+    s.updated = clean_time(s.updated)
+    s.running_since = clean_time(s.running_since)
+    s.paused_at = clean_time(s.paused_at)
+    s.pause_wait_at = clean_time(s.pause_wait_at)
+    // A status from before the wait had its own clock: keep the old pause start for it.
+    if s.resume_bots && s.pause_wait_at == 0 { s.pause_wait_at = s.paused_at }
+    for i in 0u64..s.log.len() { s.log[i].at = clean_time(s.log[i].at) }
+    if s.phase != "idle" && (id_of(s.to) != .Some(s.to.clone()) || !(s.from.is_empty() || id_of(s.from) == .Some(s.from.clone()))) {
+        s.phase = "idle"
+        s.from = ""
+        s.to = ""
+        s.since = 0
+        s.looked = 0
+        s.seen = 0
+        s.seen_at = 0
+        s.rollback = false
+    }
     s.count_old()
     Updater { at: at.clone(), s }
 }
 
-/// On disk for good before anything else happens.
+priv fn clean_time(at: i64) -> i64 { if at > 0 && at <= UPDATER_MOST_TIME_MS { at } else { 0 } }
+
+/// On disk for good before anything else happens: the file is synced, then renamed, then the folder.
 fn Updater.save(u: Updater) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic("${u.at.desk}/status.json", std.json.encode(u.s))?
+    let path = "${u.at.desk}/status.json"
+    let next = "$path.tmp"
+    errdefer { std.sys.Fs.remove(next) ?? () }
+    {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), std.sys.OpenHow.Truncate, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.of_str(std.json.encode(u.s))
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.rename(next, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(u.at.desk))?
 }
 
 fn Updater.note(mut u: Updater, now: i64, kind: str, text: str) needs { std.sys.Stdio } {
@@ -217,7 +263,7 @@ fn Updater.table(u: Updater, now: i64) -> (u64, u64) needs { std.sys.Fs } {
     for e in entries {
         if !e.name.ends_with(".json") { continue }
         let b = try { std.json.decode<Live>(std.sys.Fs.read_text("${u.at.data}/live/${e.name}")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => continue }
-        if now - b.at > FRESH || b.state == "offline" { continue }
+        if b.at <= 0 || b.at > UPDATER_MOST_TIME_MS || b.at > now + FRESH || now - b.at > FRESH || b.state == "offline" { continue }
         on += 1
         if b.state == "playing" { busy += 1 }
     }
@@ -230,11 +276,16 @@ fn Updater.season_change(u: Updater, now: i64) -> bool needs { std.sys.Fs } {
     season.ends > 0 && now > season.ends - SEASON_BEFORE && now < season.ends + SEASON_AFTER
 }
 
-/// Takes the owner's order off the desk.
-fn Updater.order(u: Updater) -> Option<Order> needs { std.sys.Fs } {
+/// Takes the owner's order off the desk. Rename first so a new order written concurrently is never deleted unread.
+fn Updater.order(u: Updater) -> Option<Order> needs { std.sys.Fs, std.sys.Stdio } {
     let path = "${u.at.desk}/order.json"
-    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
-    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return .None }
+    let taken = "${u.at.desk}/order.json.taken"
+    try { std.sys.Fs.rename(path, taken)? } catch { std.sys.IoError { .. } => return .None }
+    let text = try { std.sys.Fs.read_text(taken)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+        try { std.sys.Fs.remove(taken)? } catch { re => if re.kind != std.sys.IoKind.NotFound { std.sys.Stdio.eprintln("removing taken order: $re") } }
+        return .None
+    } }
+    try { std.sys.Fs.remove(taken)? } catch { std.sys.IoError { .. } => return .None }
     try { .Some(std.json.decode<Order>(text)?) } catch { std.json.Bad { .. } => .None }
 }
 
@@ -248,21 +299,37 @@ pub fn Updater.step(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio,
 /// Notes that we looked. After a time without the computer the phase starts over: nobody could play
 /// then, so it says nothing about a version.
 priv fn Updater.look(mut u: Updater, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    // A file from before we noted this has 0, and a clock can be set back.
-    let away = u.s.looked != 0 && now - u.s.looked > AWAY || now < u.s.looked
+    // A file from before we noted this has 0, and a clock can be set back. A wait timestamp
+    // still in the future is the same jump, even when it stays after `looked`.
+    let away = u.s.looked != 0 && (now < u.s.looked || now - u.s.looked > AWAY)
+        || u.s.pause_wait_at > now
+        || u.s.since > now
+        || u.s.seen_at > now
     if !away && now - u.s.looked < NOTED { return }
     if away {
         u.s.since = now
         u.s.seen = 0
         u.s.seen_at = now
+        // `paused_at` stays the mark in the pause file; only the wait restarts from now.
+        u.s.pause_wait_at = now
     }
     u.s.looked = now
     u.save()?
 }
 
 priv fn Updater.rest(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
+    // After a crash between verdict and resume, never leave our own pause behind.
+    if u.s.resume_bots { u.release_pause()? }
     let live = first_line("${u.at.home}/current/version")
+    let offer = id_of(first_line("${u.at.next}/version")) ?? ""
     let kept = kept(u.at.home)
+    // A version fetched by an update cut short before it was ever switched to is still an offer,
+    // not an old version to go back to: otherwise it would block its own install.
+    if !offer.is_empty() && offer != running(u.at.home) && !u.s.kept_id(offer) {
+        let left: Vec<str> = []
+        for line in kept { if id_of(line) != .Some(offer.clone()) { left.push(line.clone()) } }
+        kept = left
+    }
     // An updater from before we kept `bots` restarted them with every version.
     let bots = if u.s.bots.is_empty() { live.clone() } else { u.s.bots.clone() }
     if live != u.s.live || kept != u.s.kept || bots != u.s.bots {
@@ -271,27 +338,24 @@ priv fn Updater.rest(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio
         u.s.kept = kept
         u.save()?
     }
-    let offer = id_of(first_line("${u.at.next}/version")) ?? ""
     let no_updates = std.sys.Fs.exists("${u.at.data}/no-updates") ?? false
     if u.order() is .Some(o) {
         if o.act == "check" {
-            // Force an immediate look on the next step.
-            u.s.looked = 0
-            u.note(now, "note", "Update check requested by the owner.")
-            return u.save()?
-        }
-        if o.act == "auto" || o.act == "manual" {
+            // Re-evaluate the offer now; if auto is on, the normal path below may install at once.
+            u.note(now, "note", "Update check requested by the owner.");
+            u.save()?
+        } else if o.act == "auto" || o.act == "manual" {
             u.s.auto = o.act == "auto"
             return u.save()?
-        }
-        if o.act == "back" { return u.prepare(o.id, true, now)? }
-        if o.act == "install" && no_updates {
+        } else if o.act == "back" { return u.prepare(o.id, true, now)? }
+        else if o.act == "install" && no_updates {
             u.note(now, "note", "Updates are disabled: ${u.at.data}/no-updates is present.")
             return u.save()?
+        } else if o.act == "install" && !offer.is_empty() && o.id == offer { return u.prepare(o.id, false, now)? }
+        else {
+            u.note(now, "note", "Nothing was installed: that version is not offered any more.")
+            return u.save()?
         }
-        if o.act == "install" && !offer.is_empty() && o.id == offer { return u.prepare(o.id, false, now)? }
-        u.note(now, "note", "Nothing was installed: that version is not offered any more.")
-        return u.save()?
     }
     if !no_updates && u.s.auto && !offer.is_empty() && offer != running(u.at.home) && !u.s.bad.contains(offer) && !u.s.kept_id(offer) {
         u.prepare(offer, false, now)?
@@ -307,15 +371,22 @@ priv fn Status.kept_id(s: Status, id: str) -> bool {
 /// Gets a version ready beside the running one. Nothing live changes here.
 priv fn Updater.prepare(mut u: Updater, id: str, back: bool, now: i64) needs { std.sys.Fs, std.sys.Stdio, Machine } fails { std.sys.IoError } {
     let live = running(u.at.home)
+    if !live.is_empty() && id_of(live.clone()) != .Some(live.clone()) { live = "" }
     let exact = id_of(id) == .Some(id.clone())
+    let transient = false
     let why = if !exact { "it is not a valid version" }
         else if id == live { "it is running already" }
         else if intact(u.at.home, id) { "" }
         else if back { "it is not kept any more" }
-        else { try { let _ = fetch(u.at.next, u.at.home, id, u.at.signer)?; "" } catch { Refused { why } => why, std.sys.IoError { kind, path } => "$kind $path" } }
+        else {
+            try { let _ = fetch(Fetch { next: u.at.next.clone(), home: u.at.home.clone(), id: id.clone(), signer: u.at.signer.clone() })?; "" } catch {
+                Refused { why } => { if why == "another version was offered meanwhile" { transient = true }; why },
+                std.sys.IoError { kind, path } => { transient = true; "$kind $path" },
+            }
+        }
     if why.is_empty() { why = Machine.self_test("${u.at.home}/releases/$id") }
     if !why.is_empty() {
-        if exact && !u.s.bad.contains(id) && id != live { u.s.bad.push(id.clone()) }
+        if exact && !transient && !u.s.bad.contains(id) && id != live { u.s.bad.push(id.clone()) }
         u.note(now, "refused", "$id was not installed: $why.")
         return u.save()?
     }
@@ -332,6 +403,107 @@ priv fn Updater.prepare(mut u: Updater, id: str, back: bool, now: i64) needs { s
 /// Whether the bots don't play because the owner paused or stopped them. That says nothing about a version.
 priv fn Updater.owner_rests_bots(u: Updater) -> bool needs { std.sys.Fs, Machine } { svan.client.paused(u.at.data) || Machine.halted(BOTS) }
 
+/// Asks the bots to finish their hand and rest, so the switch lands between hands. Never takes over
+/// or claims an owner pause or a stopped service: those are already still.
+priv fn Updater.pause_bots(mut u: Updater, now: i64) needs { std.sys.Fs, Machine, std.sys.Stdio } fails { std.sys.IoError } {
+    if u.spares_bots() { return }
+    let path = "${u.at.data}/web/paused"
+    // A failure to look is not "no pause": let it reach the step, which retries, rather than
+    // claiming a pause we cannot see.
+    let there = std.sys.Fs.exists(path)?
+    if !u.s.resume_bots {
+        // Already paused or stopped by the owner: not ours to touch.
+        if there || u.owner_rests_bots() { return }
+        // Journal first: a power cut must never leave a pause file we cannot claim as ours.
+        u.s.resume_bots = true
+        u.s.paused_at = now
+        u.s.pause_wait_at = now
+        u.save()?
+    }
+    if there {
+        // Someone else may have written it after our check. Only our own mark may be there.
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => {
+            std.sys.Stdio.eprintln("reading the update pause: not readable")
+            return
+        } }
+        if text != "paused by updater ${u.s.paused_at}\n" { return }
+        return
+    }
+    std.sys.Fs.make_dir_all("${u.at.data}/web")?
+    // Write the full mark to a temp file, then hard-link it into place: atomic (never half-written
+    // on a power cut) and exclusive (an owner pause in the race window is never overwritten).
+    let mark = "paused by updater ${u.s.paused_at}\n"
+    let tmp = "${u.at.data}/web/.paused.updater"
+    std.sys.Fs.write(tmp, std.bytes.of_str(mark))?
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))?
+        true
+    } catch { e => {
+        try { std.sys.Fs.remove(tmp)? } catch { re => if re.kind != std.sys.IoKind.NotFound { std.sys.Stdio.eprintln("removing pause temp: $re") } }
+        if e.kind == std.sys.IoKind.Exists {
+            // It appeared while we were checking: if it is ours, fine; otherwise leave it alone.
+            let text = try { std.sys.Fs.read_text(path)? } catch { _ => {
+                std.sys.Stdio.eprintln("reading the update pause: not readable")
+                return
+            } }
+            if text == mark { return }
+            std.sys.Stdio.eprintln("the update pause is not ours; leaving it")
+            return
+        }
+        std.sys.Stdio.eprintln("creating the update pause: $e")
+        return
+    } }
+    if linked {
+        try { std.sys.Fs.remove(tmp)? } catch { re => if re.kind != std.sys.IoKind.NotFound { std.sys.Stdio.eprintln("removing pause temp: $re") } }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${u.at.data}/web"))?
+    }
+}
+
+/// Removes the pause we set (never the owner's), once the bots may play again.
+priv fn Updater.release_pause(mut u: Updater) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !u.s.resume_bots { return }
+    let pause_path = "${u.at.data}/web/paused"
+    // A missing pause file is gone; a failure to look is not. Keep the journal and try again
+    // instead of resuming bots that may still be paused.
+    let there = try { std.sys.Fs.exists(pause_path)? } catch { e => {
+        std.sys.Stdio.eprintln("checking the update pause: $e")
+        return
+    } }
+    if !there {
+        u.s.resume_bots = false
+        u.s.paused_at = 0
+        u.s.pause_wait_at = 0
+        return u.save()?
+    }
+    let text = try { std.sys.Fs.read_text(pause_path)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                // Gone between the check and the read: nothing of ours is left to remove.
+                u.s.resume_bots = false
+                u.s.paused_at = 0
+                u.s.pause_wait_at = 0
+                return u.save()?
+            }
+            std.sys.Stdio.eprintln("reading the update pause at $path: $kind")
+            return
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("reading the update pause: malformed")
+            return
+        },
+    }
+    if text == "paused by updater ${u.s.paused_at}\n" {
+        try { std.sys.Fs.remove(pause_path)? } catch { e => {
+            std.sys.Stdio.eprintln("removing the update pause: $e")
+            return
+        } }
+    }
+    u.s.resume_bots = false
+    u.s.paused_at = 0
+    u.s.pause_wait_at = 0
+    u.save()?
+}
+
 /// Whether the version going in leaves the bots as they are. The same on the way back.
 priv fn Updater.spares_bots(u: Updater) -> bool needs { std.sys.Fs } { same_bots(u.at.home, u.s.from, u.s.to) }
 
@@ -340,7 +512,8 @@ priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio
     let no_trials = std.sys.Fs.exists("${u.at.data}/no-trials") ?? false
     let no_updates = std.sys.Fs.exists("${u.at.data}/no-updates") ?? false
     if !u.s.rollback && (no_trials || no_updates) {
-        if u.pause_logged == 0 || now - u.pause_logged >= NOTED {
+        if u.s.resume_bots { u.release_pause()? }
+        if u.pause_logged == 0 || now < u.pause_logged || now - u.pause_logged >= NOTED {
             let reason = if no_updates { "no-updates" } else { "no-trials" }
             std.sys.Stdio.eprintln("trial paused: ${u.at.data}/$reason present")
             u.pause_logged = now
@@ -352,21 +525,34 @@ priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio
     u.pause_logged = 0
     let spared = u.spares_bots()
     if !spared && u.season_change(now) {
+        if u.s.resume_bots { u.release_pause()? }
         u.s.since = now
         u.s.seen_at = now
         return
+    }
+    // Ask the bots to finish their hand and rest; a switch then lands between hands.
+    if !spared {
+        if u.s.resume_bots { u.pause_bots(now)? }
+        else if u.s.paused_at == 0 { u.pause_bots(now)? }
     }
     let (on, busy) = if spared { (0u64, 0u64) } else { u.table(now) }
     if on >= u.s.before && now - u.s.seen_at >= NOTED {
         u.s.seen_at = now
         u.save()?
     }
-    if busy > 0 && now - u.s.since < PATIENCE { return }
+    let asked = !spared && u.s.resume_bots && u.s.paused_at > 0
+    // The wait has its own clock: `paused_at` is the mark in the pause file and must survive a
+    // clock jump, while `pause_wait_at` is the time the 20 s wait started from.
+    let since = if asked {
+        if u.s.pause_wait_at > 0 { u.s.pause_wait_at } else { u.s.paused_at }
+    } else { u.s.since }
+    let limit = if asked || (!spared && u.owner_rests_bots()) { PAUSE_WAIT } else { PATIENCE }
+    if busy > 0 && now - since < limit { return }
     // Made to sit out, they are not waited for. They may play again during the trial, and are counted then.
     let resting = !spared && u.owner_rests_bots()
     // Fewer than before, as after a power cut: too few to hold the new version against.
     if !resting && on < u.s.before && now - u.s.seen_at < RETURN { return }
-    if !resting { u.s.before = on }
+    if !resting { u.s.before = if spared { on } else { std.num.max(on, 1) } }
     u.s.reached = 0
     if !spared { u.keep_books() }
     u.switch(u.s.to.clone(), "trial", now)?
@@ -415,6 +601,8 @@ priv fn Updater.watch(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdi
         if age > 2 * STOP_TIME { return u.verdict(false, "the old programs would not stop", now)? }
         return
     }
+    // The new programs are up now: let the bots play again if we asked them to rest.
+    if u.s.resume_bots { u.release_pause()? }
     // Left alone, the bots can't be tried, only the site.
     let spared = u.spares_bots()
     let halted = !spared && Machine.halted(BOTS)
@@ -464,14 +652,18 @@ priv fn Updater.verdict(mut u: Updater, good: bool, why: str, now: i64) needs { 
         u.note(now, "note", "The version before has the same trouble, so it is not the update. Look at the venue or the account.")
     }
     u.s.live = first_line("${u.at.home}/current/version")
-    // What did not play is nothing to go back to.
+    // What did not play is nothing to go back to. Cleanup failures are noted, never a reason
+    // to stay in the trial phase and apply this verdict again and again.
     for id in u.s.bad {
         // An empty name would be the folder of all versions, and a path could lead anywhere.
-        if id_of(id) == .Some(id.clone()) && id != running(u.at.home) { std.sys.Fs.remove_tree("${u.at.home}/releases/$id")? }
+        if id_of(id) == .Some(id.clone()) && id != running(u.at.home) {
+            try { std.sys.Fs.remove_tree("${u.at.home}/releases/$id")? } catch { e => std.sys.Stdio.eprintln("removing bad version $id: $e") }
+        }
     }
-    prune(u.at.home, running(u.at.home), u.s.from)?
+    try { prune(u.at.home, running(u.at.home), u.s.from)? } catch { e => std.sys.Stdio.eprintln("pruning versions: $e") }
     u.s.kept = kept(u.at.home)
     u.s.rollback = false
+    if u.s.resume_bots { u.release_pause()? }
     u.enter("idle", now)
     u.save()?
 }

@@ -1,0 +1,110 @@
+namespace svan.web
+
+const OPS_NOW: i64 = 1_800_000_000_000
+
+priv fn oturn(at: i64, hand: str, ms: i64) -> str { "{\"at\":$at,\"v\":\"ab\",\"hand\":\"$hand\",\"street\":0,\"ms\":$ms}\n" }
+
+test "cusum stays quiet on noise and alarms on a sustained shift, after the minimum count" {
+    let c = Cusum {}
+    for i in 0..20u64 {
+        if i % 2 == 0 { c.add(0.3, 1.96) } else { c.add(-0.3, 1.96) }
+    }
+    assert c.plus == 0.0 && c.minus == 0.0 && !c.alarms()
+    // A shift of three standard errors a day: five reports to the alarm level, but the
+    // minimum count gates it: at four reports the sum is past the level and still quiet.
+    let d = Cusum {}
+    for _ in 0..4u64 { d.add(3.0, 1.96) }
+    assert d.n == 4 && d.plus > CUSUM_H && !d.alarms()
+    d.add(3.0, 1.96)
+    assert d.alarms()
+    // Reports that say what was said bring both sums back to nothing.
+    for _ in 0..30u64 { d.add(0.0, 1.96) }
+    assert d.plus == 0.0 && d.minus == 0.0 && !d.alarms()
+}
+
+test "cusum ignores a gap without a usable margin, and one wild report is clamped" {
+    let c = Cusum {}
+    c.add(5.0, 0.0)
+    c.add(5.0, -1.0)
+    c.add(std.f64.NAN, 1.96)
+    c.add(5.0, std.f64.INFINITY)
+    assert c.n == 0
+    c.add(1000.0, 1.96)
+    assert c.n == 1 && c.plus == 9.5 && !c.alarms()
+}
+
+test "fit habits feed the drift watch once per report, and damaged text changes nothing" {
+    let d = Drift {}
+    let fit = "{\"at\":1000,\"hands\":4000,\"habits\":[[\"raises a raise (3-bet)\",10.0,12.5,-2.5,1.96,500],[\"folds to a raise\",50.0,50.0,0.0,0.98,900]]}"
+    assert d.ingest_fit(fit)
+    let c = d.by.lookup("fit:raises a raise (3-bet)") ?? fail std.NotFound {}
+    assert c.n == 1 && c.minus == -2.0 && c.gap == -2.5 && c.ci == 1.96
+    // The same report again is not counted twice; a newer one is.
+    assert !d.ingest_fit(fit)
+    assert d.ingest_fit("{\"at\":2000,\"hands\":4100,\"habits\":[[\"raises a raise (3-bet)\",10.0,12.5,-2.5,1.96,500]]}")
+    let c2 = d.by.lookup("fit:raises a raise (3-bet)") ?? fail std.NotFound {}
+    assert c2.n == 2 && c2.minus == -4.0
+    assert !d.ingest_fit("{broken") && !d.ingest_fit("") && !d.ingest_fit("{\"at\":2000}")
+    assert (d.by.lookup("fit:raises a raise (3-bet)") ?? fail std.NotFound {}).n == 2
+}
+
+test "lab kinds feed the drift watch, folds skipped, once per report" {
+    let d = Drift {}
+    let lab = "{\"at\":5000,\"knowledge\":{\"rows\":[[\"turn, raises a bet\",100,90,20.0,18.0,4.0,1.96,1.0,\"\"],[\"river, bluff catch\",50,40,5.0,5.0,2.0,1.96,0.0,\"\"],[\"limp fold\",10,10,0.0,0.0,0.0,0.0,0.0,\"\"]]}}"
+    assert d.ingest_lab(lab)
+    let c = d.by.lookup("lab:turn, raises a bet") ?? fail std.NotFound {}
+    assert c.n == 1 && c.minus == -1.5 && c.gap == -2.0
+    assert d.by.lookup("lab:limp fold").is_none()
+    assert !d.ingest_lab(lab) && !d.ingest_lab("not json") && !d.ingest_lab("")
+}
+
+test "a drifted series opens one incident, and the same drift again opens no second" {
+    let d = Drift {}
+    for i in 0..6u64 {
+        let at = 1000 + i.to_i64() * 1000
+        assert d.ingest_fit("{\"at\":$at,\"habits\":[[\"raises a raise\",0,0,3.0,1.96,10]]}")
+    }
+    let w = d.wrong()
+    assert w.len() == 1 && w[0].0 == "drift:fit:raises a raise"
+    let s = Incidents {}
+    s.hear(w, 10)
+    s.hear(d.wrong(), 20)
+    assert s.list.len() == 1 && s.list[0].until == 0 && s.list[0].kind == "drift:fit:raises a raise"
+}
+
+test "the ops snapshot carries every named field and tolerates missing or damaged inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/decisions-Me.jsonl", "${oturn(OPS_NOW - 1000, "h1", 10)}${oturn(OPS_NOW - 60_000, "h2", 20)}{broken\n")?
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":${OPS_NOW - 900},\"id\":\"h1\"}\n{\"t\":${OPS_NOW - 60_000},\"id\":\"h2\"}\n")?
+        std.sys.write_text("${dir.path()}/decisions-Me.jsonl.1", "an older generation\n")?
+        let h = Health {}
+        h.catch_up(dir.path(), OPS_NOW)?
+        let ops = Map.new<str, Ops>()
+        ops.insert("me", Ops { decisions: 2, p50: .Some(10), p95: .Some(20), p99: .Some(20), last_at: OPS_NOW - 1000, version: "ab" })
+        let drift = Drift {}
+        drift.ingest_fit("{\"at\":42,\"hands\":4000,\"habits\":[[\"raises a raise\",0,0,-2.5,1.96,500]]}")
+        let machine = Machine { started: 123, used: 456, hwm: 789, free: 111, total: 222, ticks: 333, own: 44 }
+        let out = h.ops_json(machine, OPS_NOW, "{\"at\":1}", "{broken fit", "{\"phase\":\"trial\",\"since\":7,\"live\":\"aaaa Old\",\"auto\":true,\"installed\":3,\"refused\":1}", ops, drift, dir.path())
+        assert out.contains(r#""schema":1,"at":1800000000000"#)
+        assert out.contains(r#""rss_bytes":456,"hwm_bytes":789,"mem_free_bytes":111,"mem_total_bytes":222"#)
+        assert out.contains(r#""free_bytes":null"#) && out.contains(r#""saved":{"at":1,"lines":0,"missing":0,"late":true,"room":0}"#)
+        assert out.contains(r#""fit":null"#)
+        assert out.contains(r#""updater":{"phase":"trial","since":7,"live":"aaaa Old","auto":true,"installed":3,"refused":1}"#)
+        assert out.contains(r#""errors":null,"fsync_ms":null"#)
+        assert out.contains(r#""me":{"turns_day":2,"safe_day":0,"hands_day":2,"hands_last_hour":2,"hands_per_hour":2,"hands_per_hour_ci95":2.8"#)
+        assert out.contains(r#""last_hand_age_ms":900"#) && out.contains(r#""decisions_1h":2"#) && out.contains(r#""p50":10,"p95":20,"p99":20"#)
+        assert out.contains(r#""broken":1"#) && out.contains("decisions-Me.jsonl.1")
+        assert out.contains(r#""drift":{"k":0.5,"h":5.0,"min_n":5,"series":[["fit:raises a raise",1,0.0,-2.0,-2.5,2.0,"points"]],"alarms":[]}"#)
+        // Nothing there at all: still a whole snapshot, with nulls where the inputs are missing.
+        let empty = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move empty)
+        let eh = Health {}
+        eh.catch_up(empty.path(), OPS_NOW)?
+        let bare = eh.ops_json(Machine {}, OPS_NOW, "", "", "", Map.new<str, Ops>(), Drift {}, empty.path())
+        assert bare.contains(r#""bots":{}"#) && bare.contains(r#""saved":null"#) && bare.contains(r#""fit":null"#) && bare.contains(r#""updater":null"#) && bare.contains(r#""series":[]"#)
+        // A damaged saved note is null, not a crash.
+        assert eh.ops_json(Machine {}, OPS_NOW, "{broken", "", "", Map.new<str, Ops>(), Drift {}, empty.path()).contains(r#""saved":null"#)
+    }
+}

@@ -202,8 +202,10 @@ pub fn add_bot_key(keys_path: str, raw_name: str, raw_key: str) -> Option<str> n
     if key.len() > 512 {
         return .Some("Bot key is too long.")
     }
-    let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(keys_path)?) } catch {
-        std.sys.IoError { .. } => .None,
+    let existing_opt: Option<str> = try {
+        if std.sys.Fs.exists(keys_path)? { .Some(std.sys.Fs.read_text(keys_path)?) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => return .Some("Could not read existing keys file."),
         std.Malformed { .. } => return .Some("Could not read existing keys file."),
     }
     let existing: str = match existing_opt {

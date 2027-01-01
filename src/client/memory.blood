@@ -42,12 +42,12 @@ fn learn_logs_with(mut e: svan.engine.Engine, mut marks: Map<str, u64>, dir: str
     for f in std.sys.Fs.list(dir)? {
         if !is_log(f.name) { continue }
         let at = marks.lookup(f.name) ?? 0
-        let size = std.sys.Fs.stat("$dir/${f.name}")?.len
+        let fd: std.os.Fd = std.sys.Fs.open("$dir/${f.name}", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
         // Somebody shortened it. What is left was read before.
         if size < at { marks.insert(f.name.clone(), size) }
         if size <= at { continue }
-        let fd: std.os.Fd = std.sys.Fs.open("$dir/${f.name}", std.sys.OpenHow.Read)?
-        defer std.sys.Fs.close_quiet(move fd)
         loop {
             let buf = std.bytes.Bytes.new()
             if std.sys.Fs.read_at(fd, at, BITE, mut buf)? == 0 { break }
@@ -59,13 +59,14 @@ fn learn_logs_with(mut e: svan.engine.Engine, mut marks: Map<str, u64>, dir: str
                 from = i + 1
                 let hand = try svan.engine.read_hand(line)
                 if move hand is .Ok(h) {
-                    if f.name != own && sits(h, me) { continue }
-                    e.learn_with(h, atlas, raw)
-                    learned += 1
-                    if until > 0 && std.perf.now_ns() >= until {
-                        marks.insert(f.name.clone(), at + from)
-                        return (learned, false)
+                    if !(f.name != own && sits(h, me)) {
+                        e.learn_with(h, atlas, raw)
+                        learned += 1
                     }
+                }
+                if until > 0 && std.perf.now_ns() >= until {
+                    marks.insert(f.name.clone(), at + from)
+                    return (learned, false)
                 }
             }
             // A line without its end is still being written; past BITE bytes it is corrupt, so skip to the next newline.
@@ -73,6 +74,10 @@ fn learn_logs_with(mut e: svan.engine.Engine, mut marks: Map<str, u64>, dir: str
                 if b.len < BITE { break }
                 at += b.len
                 while at < size {
+                    if until > 0 && std.perf.now_ns() >= until {
+                        marks.insert(f.name.clone(), at)
+                        return (learned, false)
+                    }
                     let skip_buf = std.bytes.Bytes.new()
                     if std.sys.Fs.read_at(fd, at, BITE, mut skip_buf)? == 0 { break }
                     let sb = skip_buf.view_of()

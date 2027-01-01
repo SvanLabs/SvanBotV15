@@ -481,3 +481,27 @@ test "Player.finished skips appending a hand id already present in hands-<bot>.j
         }
     }
 }
+
+test "canary_active enables only the named bot and stays off when absent or naming another bot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-canary")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let flag = "${dir.path()}/canary-oppv2-xctrl"
+        assert !canary_active(flag, ["Svanism"])
+        std.sys.Fs.write(flag, std.bytes.of_str("# 24h canary\n  svanism  \n"))?
+        assert canary_active(flag, ["Svanism"])
+        assert canary_active(flag, ["bot1", "Svanism"])
+        assert canary_active(flag, ["bot1", "", "SVANISM"])
+        assert !canary_active(flag, ["SuraGunnar"])
+        assert !canary_active(flag, ["SvanBotV15"])
+        std.sys.Fs.remove(flag)?
+        assert !canary_active(flag, ["Svanism"])
+    }
+}
+
+test "format_ws_closed preserves close code and sanitized reason" {
+    assert format_ws_closed(http.WsClosed.Abnormal) == "closed by the venue"
+    assert format_ws_closed(http.WsClosed.Clean(http.WsClose.NoStatus)) == "closed by the venue"
+    assert format_ws_closed(http.WsClosed.Clean(http.WsClose.Status { code: 1001, reason: "" })) == "closed by the venue (1001)"
+    assert format_ws_closed(http.WsClosed.Clean(http.WsClose.Status { code: 1008, reason: "  rate\nlimit  " })) == "closed by the venue (1008: rate limit)"
+}

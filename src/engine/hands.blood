@@ -44,11 +44,18 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
         let kind = v.index(1)?.as_str_raw()?
         let seat = v.index(0)?.as_u64()?
         if seat > 15 { let _ = std.json.Cursor.new(b"").as_i64()? }
+        let kind_enum: svan.api.Kind = if kind == b"f" { .Fold }
+            else if kind == b"x" { .Check }
+            else if kind == b"c" { .Call }
+            else if kind == b"r" || kind == b"b" { .Raise }
+            else { let _ = std.json.Cursor.new(b"").as_i64()?; .Fold }
+        let added = v.index(2)?.as_i64()?
+        if added < 0 || added > 500_000_000 { let _ = std.json.Cursor.new(b"").as_i64()? }
         acts.push(svan.api.Act {
             seat: seat.to_u8(),
             street: street_of(cuts, i),
-            kind: if kind == b"f" { .Fold } else if kind == b"x" { .Check } else if kind == b"c" { .Call } else { .Raise },
-            added: v.index(2)?.as_i64()?,
+            kind: kind_enum,
+            added,
             forced: forced.contains(i),
         })
     }
@@ -57,9 +64,11 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
     while sd.next_field()? is .Some(f) {
         let cards = svan.poker.parse_cards(f.value.as_str_raw()?) ?? []
         if cards.len() == 2 {
-            // One digit: seats are 0 to 5.
-            if f.key_raw.len() == 1 && f.key_raw[0] >= '0' && f.key_raw[0] <= '9' {
-                shown.push(svan.api.Shown { seat: f.key_raw[0] - '0', cards })
+            let kr = f.key_raw
+            if kr.len() == 1 && kr[0] >= '0' && kr[0] <= '9' {
+                shown.push(svan.api.Shown { seat: kr[0] - '0', cards })
+            } else if kr.len() == 2 && kr[0] == '1' && kr[1] >= '0' && kr[1] <= '5' {
+                shown.push(svan.api.Shown { seat: 10 + (kr[1] - '0'), cards })
             }
         }
     }
@@ -75,17 +84,25 @@ pub fn read_hand(line: [u8]) -> svan.api.Record fails { std.json.Bad } {
     }
     let btn = deal.field("btn")?.as_u64()?
     if btn > 255 { let _ = std.json.Cursor.new(b"").as_i64()? }
+    let parsed = svan.poker.parse_cards(root.field("b")?.as_str_raw()?)
+    if parsed is .None { let _ = std.json.Cursor.new(b"").as_i64()? }
+    let board: Vec<u8> = parsed ?? []
+    if board.len() == 1 || board.len() == 2 || board.len() > 5 { let _ = std.json.Cursor.new(b"").as_i64()? }
+    let bm: u64 = 0
+    for c in board {
+        let m = svan.poker.card_bit(c)
+        if bm & m != 0 { let _ = std.json.Cursor.new(b"").as_i64()? }
+        bm |= m
+    }
     svan.api.Record {
         button: btn.to_u8(),
         big_blind: root.i64_or("bb", 20)?,
-        players,
-        board: svan.poker.parse_cards(root.field("b")?.as_str_raw()?) ?? [],
+        players, board,
         acts, shown, winners,
     }
 }
 
 /// A hand being replayed: the table, and which player sits in which seat.
-@derive(Copy)
 pub struct Replay {
     pub t: svan.poker.Table
     /// Seat number to player number, 9 for nobody.

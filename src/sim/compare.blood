@@ -61,13 +61,31 @@ pub fn passed(v: Verdict) -> bool { v.outcome == Outcome.Better }
 /// unclear answer says nothing about gains below it: play more tables, or judge by `regret`.
 pub fn sees(v: Verdict) -> f64 { (1.96 + 0.84) * v.error }
 
+/// Which builds have a shared board table: build `a`, build `b`, and the field stand-ins.
+@derive(Copy, Eq, Show)
+pub struct Atlases {
+    pub a: bool
+    pub b: bool
+    pub f: bool
+}
+
+/// Which comparison controls are on: exact AIVAT weights and rotated duplicate deals.
+@derive(Copy, Eq, Show)
+pub struct Controls {
+    pub aivat: bool
+    pub dup: bool
+}
+
 /// Chips build `a` won at this table, minus what build `b` won, with the same cards and dice.
 pub fn difference(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64) -> f32 {
     svan.sim.arena.play(a, field, s, .Mind, crowd, more, seed) - svan.sim.arena.play(b, field, s, .Mind, crowd, effort, seed)
 }
 
 /// `difference` using borrowed atlases for build `a`, build `b`, and the field stand-ins.
-pub fn difference_on(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64, a_atlas: bool, b_atlas: bool, f_atlas: bool, shared_idx: svan.engine.AtlasIndex, shared_raw: [u8]) -> f32 {
+pub fn difference_on(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64, atlases: Atlases, shared_idx: svan.engine.AtlasIndex, shared_raw: [u8]) -> f32 {
+    let a_atlas = atlases.a
+    let b_atlas = atlases.b
+    let f_atlas = atlases.f
     let empty = svan.engine.AtlasIndex.empty()
     let af_idx = if f_atlas { shared_idx } else { empty }
     let af_raw = if f_atlas { shared_raw } else { b"" }
@@ -116,9 +134,14 @@ pub fn parse_mode(arg: str) -> Mode {
 
 /// Chips build `a` won minus build `b`, with optional exact unit-weight AIVAT control variates
 /// and full-table rotated duplicate deals (`rot in 0..s.t.n`).
-pub fn difference_aivat_on(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64, a_atlas: bool, b_atlas: bool, f_atlas: bool, shared_idx: svan.engine.AtlasIndex, shared_raw: [u8], aivat: bool, dup: bool) -> f32 {
+pub fn difference_aivat_on(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, s: svan.sim.arena.Setup, crowd: svan.sim.arena.Crowd, more: svan.engine.Effort, effort: svan.engine.Effort, seed: u64, atlases: Atlases, shared_idx: svan.engine.AtlasIndex, shared_raw: [u8], controls: Controls) -> f32 {
+    let a_atlas = atlases.a
+    let b_atlas = atlases.b
+    let f_atlas = atlases.f
+    let aivat = controls.aivat
+    let dup = controls.dup
     if !aivat && !dup {
-        return difference_on(a, b, field, s, crowd, more, effort, seed, a_atlas, b_atlas, f_atlas, shared_idx, shared_raw)
+        return difference_on(a, b, field, s, crowd, more, effort, seed, atlases, shared_idx, shared_raw)
     }
     let af_idx = if f_atlas { shared_idx } else { svan.engine.AtlasIndex.empty() }
     let af_raw = if f_atlas { shared_raw } else { b"" }
@@ -142,18 +165,53 @@ pub fn wants_atlas(spec: str) -> bool {
     false
 }
 
-/// A build from a folder, and after commas what is switched on: `models/a,atlas,apart,doubt=0.5,reach=250`.
-pub fn build(spec: str) -> svan.engine.Brain needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Applies one comma-separated build switch to `b`. False if the switch is unknown.
+pub fn switch_on(mut b: svan.engine.Brain, tok: str) -> bool {
+    if tok == "apart" { b.apart = true }
+    else if tok == "atlas" { () }
+    else if tok.starts_with("doubt=") { b.doubt = (std.num.parse_f64(tok[6..]) ?? 0.0).to_f32() }
+    else if tok.starts_with("reach=") { b.reach = (std.num.parse_f64(tok[6..]) ?? 0.0).to_i32() }
+    else if tok.starts_with("solve=") { b.solve_river = tok[6..] == "1" }
+    else if tok.starts_with("count=") { b.count = tok[6..] == "1" }
+    else if tok.starts_with("dev=") { b.deviation = tok[4..] == "1" }
+    else if tok.starts_with("exp=") { b.safe_exploit = tok[4..] == "1" }
+    else if tok.starts_with("value=") { b.use_value_head = tok[6..] == "1" }
+    else if tok.starts_with("ev=") { b.ev_size_adjust = tok[3..] == "1" }
+    else if tok.starts_with("dyn=") { b.dynamic_size = tok[4..] == "1" }
+    else if tok.starts_with("rshrink=") { b.rshrink = tok[8..] == "1" }
+    else if tok.starts_with("drshrink=") { b.deep_rshrink = tok[9..] == "1" }
+    else if tok.starts_with("oppv2=") { b.opp_v2 = tok[6..] == "1" }
+    else if tok.starts_with("xctrl=") { b.exploit_ctrl = tok[6..] == "1" }
+    else if tok.starts_with("bdamp=") {
+        let raw = tok[6..]
+        if raw == "0" { b.bluff_damp = 0.0 }
+        else if raw == "1" { b.bluff_damp = svan.engine.BLUFF_DAMP_DEFAULT }
+        else {
+            let v = std.num.parse_f64(raw) ?? -1.0
+            if !std.f64.is_finite(v) || v < 0.0 || v > 0.30 { return false }
+            b.bluff_damp = v.to_f32()
+        }
+    }
+    else if tok.starts_with("regime=") { b.regime = tok[7..] == "1" }
+    else if tok.starts_with("lean=") { b.lean_layout = tok[5..] == "1" }
+    else if tok.starts_with("sure=") { if tok == "sure=1" { b.sure_fold = true } }
+    else if tok.starts_with("pos=") { if tok == "pos=1" { b.pos_fix = true } }
+    else if tok.starts_with("clamp=") { if tok == "clamp=1" { b.clamp_min = true } }
+    else { return false }
+    true
+}
+
+/// A build from a folder, and after commas what is switched on:
+/// `models/a,atlas,apart,doubt=0.5,reach=250,solve=1,count=1,dev=1,exp=1,value=1,ev=1,dyn=1,rshrink=1,drshrink=1,lean=1,sure=1,pos=1,clamp=1`.
+pub fn build(spec: str) -> svan.engine.Brain needs { std.sys.Fs } fails { std.sys.IoError } {
     let parts = spec.split(",")
     let b = svan.sim.arena.load_brain("${parts[0]}/policy.net")?
     for i in 1..parts.len() {
-        if parts[i] == "apart" { b.apart = true }
-        else if parts[i] == "atlas" { () }
-        else if parts[i].starts_with("doubt=") { b.doubt = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_f32() }
-        else if parts[i].starts_with("reach=") { b.reach = (std.num.parse_f64(parts[i][6..]) ?? 0.0).to_i32() }
-        else if parts[i].starts_with("solve=") { b.solve_river = parts[i][6..] == "1" }
-        else if parts[i].starts_with("ev=") { b.ev_size_adjust = parts[i][3..] == "1" }
-        else { fail std.sys.io(std.sys.IoKind.Invalid, spec) }
+        if parts[i].starts_with("p72=") {
+            svan.sim.arena.load_p72_dir(mut b, parts[i][4..])?
+        } else if !switch_on(mut b, parts[i]) {
+            fail std.sys.io(std.sys.IoKind.Invalid, spec)
+        }
     }
     b
 }
@@ -167,7 +225,11 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    if args.len() < 5 {
+        std.sys.Stdio.write_out("Usage: compare <hands.jsonl> <dir-a> <dir-b> <rival.net> <tables> [mode]\n")?
+        return
+    }
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let a = build(args[1])?
     let b = build(args[2])?
     // The bots always play with their own net. A folder without one would measure another engine.
@@ -220,8 +282,10 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let first = if args.len() > 6 { std.num.parse_u64(args[6]) ?? 0 } else { 0 }
     for i in first..first + count { jobs.push(i) }
     let t0 = std.perf.now_ns()
+    let atlases = Atlases { a: a_atlas, b: b_atlas, f: f_atlas }
+    let controls = Controls { aivat: mode.aivat, dup: mode.dup }
     let diffs = std.tasks.par_map_dynamic(jobs, 8, { i =>
-        difference_aivat_on(a, b, field, all[i * 7919 % all.len()], crowd, more, effort, i, a_atlas, b_atlas, f_atlas, shared_idx, shared_raw, mode.aivat, mode.dup)
+        difference_aivat_on(a, b, field, all[i * 7919 % all.len()], crowd, more, effort, i, atlases, shared_idx, shared_raw, controls)
     })
     let v = judge(diffs)
     std.sys.Stdio.write_out("A minus B over ${v.tables} tables: ${v.mean} chips a table, 95% interval ${v.low} to ${v.high} (error ${v.error})\n")?

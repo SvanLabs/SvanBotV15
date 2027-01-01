@@ -11,7 +11,7 @@ const BEFORE: u64 = 12
 /// A point with fewer thought turns says too little about speed.
 const FEW: i64 = 10
 
-@derive(std.Json, Copy, Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct Point {
     /// Unix milliseconds.
     pub at: i64 = 0,
@@ -43,11 +43,20 @@ pub struct Trend {
 /// Reads what was kept. A file that makes no sense is set aside, not written over.
 pub fn Trend.open(data: str) -> Trend needs { std.sys.Fs, std.sys.Stdio } {
     let path = "$data/web/trend.json"
-    if !(std.sys.Fs.exists(path) ?? false) { return Trend {} }
-    std.json.decode<Trend>(std.sys.Fs.read_text(path) ?? "") ?? {
-        std.sys.Stdio.eprintln("trend.json is damaged: kept as trend.json.damaged")
-        std.sys.Fs.rename(path, "$path.damaged") ?? ()
-        Trend {}
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return Trend {},
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("trend.json is damaged: kept as trend.json.damaged")
+            std.sys.Fs.rename(path, "$path.damaged") ?? ()
+            return Trend {}
+        },
+    }
+    try { std.json.decode<Trend>(text)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("trend.json is damaged: kept as trend.json.damaged")
+            std.sys.Fs.rename(path, "$path.damaged") ?? ()
+            Trend {}
+        },
     }
 }
 
@@ -85,7 +94,7 @@ pub fn Trend.add(mut t: Trend, h: Health, m: Machine, was: Machine, now: i64, st
     let extra: u64 = if t.points.len() > POINTS { t.points.len() - POINTS } else { 0 }
     if extra > 0 {
         let kept: Vec<Point> = []
-        for i in extra..t.points.len() { kept.push(t.points[i]) }
+        for i in extra..t.points.len() { kept.push(t.points[i].clone()) }
         t.points = kept
     }
     true
@@ -101,7 +110,7 @@ priv fn middle(points: Vec<Point>, from: u64, to: u64, of: fn(Point) -> i64) -> 
 /// Thinking that got slower: half as many deals in a second, or answers that take twice as long.
 priv fn Trend.slower(t: Trend) -> Option<(str, str)> {
     let p: Vec<Point> = []
-    for x in t.points { if x.turns - x.safe >= FEW { p.push(x) } }
+    for x in t.points { if x.turns - x.safe >= FEW { p.push(x.clone()) } }
     if p.len() < LATEST + BEFORE { return .None }
     if p.len() < LATEST { return .None }
     let cut = p.len() - LATEST
@@ -116,7 +125,7 @@ priv fn Trend.slower(t: Trend) -> Option<(str, str)> {
 /// Memory of one run of the bots that keeps growing. The first hour, in which they read their logs, does not count.
 priv fn Trend.leaking(t: Trend) -> Option<(str, str)> {
     let p: Vec<Point> = []
-    for x in t.points { if x.used > 0 && !t.points.is_empty() && x.since == t.points[t.points.len() - 1].since { p.push(x) } }
+    for x in t.points { if x.used > 0 && !t.points.is_empty() && x.since == t.points[t.points.len() - 1].since { p.push(x.clone()) } }
     // An hour to warm up, an hour to hold against, an hour in between and the last hour.
     if p.len() < 4 * LATEST { return .None }
     let was = middle(p, LATEST, 2 * LATEST, |x| x.used)

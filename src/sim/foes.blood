@@ -20,7 +20,6 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 }
 
 /// What one opponent brought us, in big blinds, and how they play.
-@derive(Copy)
 pub struct Foe {
     pub hands: u64 = 0,
     pub won: f64 = 0.0,

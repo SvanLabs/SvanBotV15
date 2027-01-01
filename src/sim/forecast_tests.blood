@@ -18,3 +18,29 @@ test "the lead counts a hand once with all its players" {
     assert std.f32.max(lead[0], lead[1]) == 2.0
     for x in ahead(a, a) { assert x == 0.0 }
 }
+
+test "calibration is zero for perfectly calibrated choices and catches overconfidence" {
+    let good = svan.sim.people.People { before: [], after: Map.new<str, svan.engine.Lean>() }
+    let choices: Vec<svan.sim.people.Choice> = []
+    for k in 0..10u64 {
+        let did: u64 = if k < 5 { 0 } else if k < 8 { 1 } else { 2 }
+        choices.push(svan.sim.people.Choice { street: 1, facing: true, raises: 1, led: false, did, fold: 0.5, raise: 0.2 })
+    }
+    good.before.push(svan.sim.people.Before { who: 8, lean: svan.engine.Lean.new(), log: [0.0f64; 4], count: [0.0f64; 4], answers: [], choices })
+    let cg = calibration(good)
+    assert cg.decisions == 10
+    assert cg.ece < 1.0e-6
+    assert cg.street_ece[1] < 1.0e-6
+
+    let bad = svan.sim.people.People { before: [], after: Map.new<str, svan.engine.Lean>() }
+    let bc: Vec<svan.sim.people.Choice> = []
+    for k in 0..10u64 {
+        let did: u64 = if k < 5 { 0 } else { 1 }
+        bc.push(svan.sim.people.Choice { street: 2, facing: true, raises: 1, led: false, did, fold: 0.9, raise: 0.0 })
+    }
+    bad.before.push(svan.sim.people.Before { who: 8, lean: svan.engine.Lean.new(), log: [0.0f64; 4], count: [0.0f64; 4], answers: [], choices: bc })
+    let cb = calibration(bad)
+    assert std.f64.abs(cb.action_ece[0] - 0.4) < 1.0e-5
+    assert std.f64.abs(cb.action_ece[1] - 0.4) < 1.0e-5
+    assert cb.action_ece[2] < 1.0e-6
+}

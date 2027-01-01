@@ -1,0 +1,531 @@
+/// Full-likelihood EM trainer and strict unseen evaluator for lean 72-input `Policy72`
+/// (`TKT-0294`, Track A). Unlike `svan.sim.v2_eval` (showdown-only), this uses the exact EM
+/// posterior over ALL lines (shown hands + unshown folds via 128-hand sampling, matching
+/// `svan.sim.teach`), and compares matched `p72` vs `cont_v1` vs untouched `inc_v1` (and live
+/// 6-net pack) on the strictly-later unseen exam tail (all hands, paired 95% CI, 10-bin ECE,
+/// Brier, slot 64..71 L2 norms, and median-of-5 latency).
+///
+/// Usage:
+///   blood run --release svan.sim.teach72.main -- HANDS MODELS [PASSES] [SEED] [RATE] [--save OUT_P72]
+namespace svan.sim.teach72
+
+const GUESSES: u64 = 128
+const EACH: u64 = 32
+const WORKERS: u64 = 8
+const POT_WEIGHT: f32 = 0.05
+
+pub struct Move72 {
+    pub x: [f32; 72]
+    pub did: u64
+    pub can_fold: bool
+    pub can_raise: bool
+    pub street: u64
+    pub row: u64
+}
+
+pub struct Part72 {
+    pub moves: Vec<Move72>
+    pub lines: Vec<svan.sim.teach.Line>
+}
+
+struct Job72 {
+    record: u64
+    looks: [[f32; 19]; 6]
+    ctxs: [[f32; 8]; 6]
+    weight: f32
+}
+
+priv fn read_jobs(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.api.Record], jobs: [Job72]) -> Part72 {
+    let p = Part72 { moves: [], lines: [] }
+    for j in jobs {
+        let h = hands[j.record]
+        let .Some(r) = svan.engine.Replay.start(h.players, h.button, h.big_blind) else { continue }
+        let g = svan.engine.Game.new(r.t)
+        let mine: [Vec<Move72>; 6] = [[], [], [], [], [], []]
+        let view: [f32; 8] = [0.0f32; 8]
+        let row: u64 = 0
+        for a in h.acts {
+            while g.t.street < a.street.to_u64() && g.t.actor == g.t.n && !g.t.won_early() {
+                g.next_street()
+                if h.board.len() < g.t.street + 2 { break }
+                let board = h.board.view_of()[0..g.t.street + 2]
+                view = svan.engine.board_view(board)
+                row = places.row(j.record, g.t.street)
+            }
+            let i = g.t.actor
+            if i >= g.t.n || a.seat > 15 || (h.board.len() + 1 < g.t.street + 2 && g.t.street > 0) || r.at[a.seat.to_u64()].to_u64() != i { break }
+            let to = std.num.min(g.t.street_in[i].to_i64() + a.added, g.t.max_to().to_i64()).to_i32()
+            let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
+            if !a.forced && !svan.sim.train.ours(h.players[i].name) {
+                mine[i].push(Move72 {
+                    x: svan.engine.inputs72(g, view, j.looks[i], j.ctxs[i]),
+                    street: g.t.street, row,
+                    did: if a.kind is .Fold { 0 } else if raising { 2 + svan.engine.size_kind(g.t, to) } else { 1 },
+                    can_fold: g.t.to_call() > 0, can_raise: g.t.can_raise(),
+                })
+            }
+            if !g.act(r.at, a) { break }
+        }
+        for i in 0..h.players.len() {
+            if mine[i].len() == 0 { continue }
+            let hand: u64 = 9999
+            for s in h.shown {
+                if s.seat == h.players[i].seat && s.cards.len() == 2 && s.cards[0] <= 51 && s.cards[1] <= 51 && s.cards[0] != s.cards[1] {
+                    hand = c.of(s.cards[0], s.cards[1])
+                }
+            }
+            let from = p.moves.len()
+            for m in mine[i] { p.moves.push(m.clone()) }
+            let dead: u64 = 0
+            let last = p.moves[p.moves.len() - 1].street
+            if last > 0 {
+                if h.board.len() < last + 2 { continue }
+                dead = svan.poker.set_of(h.board.view_of()[0..last + 2])
+            }
+            p.lines.push(svan.sim.teach.Line { from, to: p.moves.len(), dead, hand, who: j.record * 8 + i, weight: j.weight })
+        }
+    }
+    p
+}
+
+priv fn gather72(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.api.Record], jobs: [Job72]) -> Part72 needs { std.tasks.Tasks } {
+    let cuts: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < jobs.len {
+        cuts.push((at, std.num.min(at + 250, jobs.len)))
+        at += 250
+    }
+    let got = std.tasks.par_map_dynamic(cuts, 1, { r => read_jobs(c, places, hands, jobs[r.0..r.1]) })
+    let all = Part72 { moves: [], lines: [] }
+    for p in move got {
+        let before = all.moves.len()
+        for l in p.lines { all.lines.push(svan.sim.teach.Line { from: l.from + before, to: l.to + before, dead: l.dead, hand: l.hand, who: l.who, weight: l.weight }) }
+        all.moves.append_move(move p.moves)
+    }
+    all
+}
+
+@inline
+priv fn x64_of(x: [f32; 72]) -> [f32; 64] {
+    let out: [f32; 64] = [0.0f32; 64]
+    for i in 0..64u64 { out[i] = x[i] }
+    out
+}
+
+@inline
+priv fn traits72(c: svan.engine.Combos, places: svan.sim.places.Places, m: Move72, hand: u64) -> [f32; 16] {
+    let (best, now) = places.at(m.row, hand)
+    svan.engine.traits(m.street, best, now, c.a[hand], c.b[hand])
+}
+
+/// EM gradient step for `Policy72` over `picks` (both shown hands and 128-sample hidden hands).
+priv fn study72(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part72, net: svan.engine.Policy72, picks: [u64], mut g: Vec<f32>, mut rng: svan.poker.Rng) -> f64 {
+    let sum: f64 = 0.0
+    let h1: [[f32; 64]; 12] = [[0.0f32; 64]; 12]
+    let h2: [[f32; 48]; 12] = [[0.0f32; 48]; 12]
+    let curve: [[f32; 192]; 12] = [[0.0f32; 192]; 12]
+    let tr: [[[f32; 16]; 128]; 12] = [[[0.0f32; 16]; 128]; 12]
+    let chance: [[[f32; 10]; 128]; 12] = [[[0.0f32; 10]; 128]; 12]
+    for q in picks {
+        let l = p.lines[q]
+        let n = std.num.min(l.to - l.from, 12)
+        for s in 0..n { curve[s] = net.run(p.moves[l.from + s].x, mut h1[s], mut h2[s]) }
+        let hands: [u64; 128] = [0u64; 128]
+        let weight: [f32; 128] = [0.0f32; 128]
+        let count: u64 = 0
+        let logs: [f32; 128] = [0.0f32; 128]
+        if l.hand != 9999 {
+            hands[0] = l.hand
+            count = 1
+        } else {
+            let step = svan.engine.COMBOS / GUESSES
+            let start = rng.below(svan.engine.COMBOS)
+            for k in 0..GUESSES {
+                let h = (start + k * step + rng.below(step)) % svan.engine.COMBOS
+                if c.mask[h] & l.dead == 0 {
+                    hands[count] = h
+                    count += 1
+                }
+            }
+        }
+        if count == 0 { continue }
+        let last = p.moves[l.to - 1]
+        let pot_bb = std.f32.exp((last.x[12] / 0.1) * 0.6931472)
+        let eff = (1.0 + POT_WEIGHT * std.f32.log2(1.0 + pot_bb)) * l.weight
+        let top: f32 = -1.0e9
+        for k in 0..count {
+            let v: f64 = 1.0
+            for s in 0..n {
+                let m = p.moves[l.from + s]
+                tr[s][k] = traits72(c, places, m, hands[k])
+                chance[s][k] = svan.engine.choose(curve[s], tr[s][k], svan.engine.Allowed { can_fold: m.can_fold, can_raise: m.can_raise })
+                v *= std.f64.max(chance[s][k][m.did].to_f64(), 1.0e-9)
+            }
+            logs[k] = std.f64.ln(v).to_f32()
+            top = std.f32.max(top, logs[k])
+        }
+        let all: f32 = 0.0
+        for k in 0..count {
+            weight[k] = std.f32.exp(logs[k] - top)
+            all += weight[k]
+        }
+        let avg_ll = std.f32.ln(all / count.to_f32()) + top
+        sum += eff.to_f64() * avg_ll.to_f64()
+        for s in 0..n {
+            let m = p.moves[l.from + s]
+            let d: [f32; 192] = [0.0f32; 192]
+            for k in 0..count {
+                let w = weight[k] / all
+                if w < 0.0005 { continue }
+                for y in 0..svan.engine.TRAITS {
+                    let t = tr[s][k][y] * w * eff
+                    if t == 0.0 { continue }
+                    for a in 0..svan.engine.ACTIONS { d[svan.engine.cell(a, y)] += chance[s][k][a] * t }
+                    d[svan.engine.cell(m.did, y)] -= t
+                }
+            }
+            net.learn(m.x, h1[s], h2[s], d, mut g)
+        }
+    }
+    sum
+}
+
+/// Matched EM gradient step for v1 64-input `Policy` over the exact same `Part72` & `picks`.
+priv fn study64(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part72, net: svan.engine.Policy, picks: [u64], mut g: Vec<f32>, mut rng: svan.poker.Rng) -> f64 {
+    let sum: f64 = 0.0
+    let h1: [[f32; 64]; 12] = [[0.0f32; 64]; 12]
+    let h2: [[f32; 48]; 12] = [[0.0f32; 48]; 12]
+    let curve: [[f32; 192]; 12] = [[0.0f32; 192]; 12]
+    let tr: [[[f32; 16]; 128]; 12] = [[[0.0f32; 16]; 128]; 12]
+    let chance: [[[f32; 10]; 128]; 12] = [[[0.0f32; 10]; 128]; 12]
+    for q in picks {
+        let l = p.lines[q]
+        let n = std.num.min(l.to - l.from, 12)
+        for s in 0..n { curve[s] = net.run(x64_of(p.moves[l.from + s].x), mut h1[s], mut h2[s]) }
+        let hands: [u64; 128] = [0u64; 128]
+        let weight: [f32; 128] = [0.0f32; 128]
+        let count: u64 = 0
+        let logs: [f32; 128] = [0.0f32; 128]
+        if l.hand != 9999 {
+            hands[0] = l.hand
+            count = 1
+        } else {
+            let step = svan.engine.COMBOS / GUESSES
+            let start = rng.below(svan.engine.COMBOS)
+            for k in 0..GUESSES {
+                let h = (start + k * step + rng.below(step)) % svan.engine.COMBOS
+                if c.mask[h] & l.dead == 0 {
+                    hands[count] = h
+                    count += 1
+                }
+            }
+        }
+        if count == 0 { continue }
+        let last = p.moves[l.to - 1]
+        let pot_bb = std.f32.exp((last.x[12] / 0.1) * 0.6931472)
+        let eff = (1.0 + POT_WEIGHT * std.f32.log2(1.0 + pot_bb)) * l.weight
+        let top: f32 = -1.0e9
+        for k in 0..count {
+            let v: f64 = 1.0
+            for s in 0..n {
+                let m = p.moves[l.from + s]
+                tr[s][k] = traits72(c, places, m, hands[k])
+                chance[s][k] = svan.engine.choose(curve[s], tr[s][k], svan.engine.Allowed { can_fold: m.can_fold, can_raise: m.can_raise })
+                v *= std.f64.max(chance[s][k][m.did].to_f64(), 1.0e-9)
+            }
+            logs[k] = std.f64.ln(v).to_f32()
+            top = std.f32.max(top, logs[k])
+        }
+        let all: f32 = 0.0
+        for k in 0..count {
+            weight[k] = std.f32.exp(logs[k] - top)
+            all += weight[k]
+        }
+        let avg_ll = std.f32.ln(all / count.to_f32()) + top
+        sum += eff.to_f64() * avg_ll.to_f64()
+        for s in 0..n {
+            let m = p.moves[l.from + s]
+            let d: [f32; 192] = [0.0f32; 192]
+            for k in 0..count {
+                let w = weight[k] / all
+                if w < 0.0005 { continue }
+                for y in 0..svan.engine.TRAITS {
+                    let t = tr[s][k][y] * w * eff
+                    if t == 0.0 { continue }
+                    for a in 0..svan.engine.ACTIONS { d[svan.engine.cell(a, y)] += chance[s][k][a] * t }
+                    d[svan.engine.cell(m.did, y)] -= t
+                }
+            }
+            net.learn(x64_of(m.x), h1[s], h2[s], d, mut g)
+        }
+    }
+    sum
+}
+
+/// Evaluates marginal log-likelihood per line + 10-bin ECE & Brier on all unseen exam lines
+/// (including unshown folds!) using exact 1,326-combo marginalization.
+pub struct ExamStats {
+    pub lines: u64
+    pub moves: u64
+    pub mean_ll: f64
+    pub ece: f64
+    pub brier: f64
+    pub line_ll: Vec<f32>
+}
+
+priv fn eval_chunk(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part72, from: u64, to: u64, net64: Option<svan.engine.Policy>, net72: Option<svan.engine.Policy72>) -> (Vec<f32>, [f64; 10], [f64; 10], [f64; 10], f64, u64) {
+    let out_ll: Vec<f32> = Vec.with_capacity<f32>(to - from)
+    let bc: [f64; 10] = [0.0f64; 10]
+    let bp: [f64; 10] = [0.0f64; 10]
+    let bh: [f64; 10] = [0.0f64; 10]
+    let brier_sum: f64 = 0.0
+    let moves_n: u64 = 0
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    for idx in from..to {
+        let l = p.lines[idx]
+        let weights: [f64; 1326] = [1.0f64; 1326]
+        for h in 0..svan.engine.COMBOS {
+            if c.mask[h] & l.dead != 0 { weights[h] = 0.0 }
+        }
+        let line_log: f64 = 0.0
+        for s in l.from..l.to {
+            let m = p.moves[s]
+            let curve: [f32; 192] = match net72 {
+                .Some(n72) => n72.run(m.x, mut h1, mut h2)
+                .None => match net64 {
+                    .Some(n64) => n64.run(x64_of(m.x), mut h1, mut h2)
+                    .None => [0.0f32; 192]
+                }
+            }
+            let w_tot: f64 = 0.0
+            let pf_s: f64 = 0.0; let pp_s: f64 = 0.0; let pr_s: f64 = 0.0
+            let did_s: f64 = 0.0
+            for h in 0..svan.engine.COMBOS {
+                let w = weights[h]
+                if w <= 0.0 { continue }
+                let ch = svan.engine.choose(curve, traits72(c, places, m, h), svan.engine.Allowed { can_fold: m.can_fold, can_raise: m.can_raise })
+                let p_did = std.f64.max(ch[m.did].to_f64(), 1.0e-9)
+                w_tot += w
+                pf_s += w * ch[0].to_f64()
+                pp_s += w * ch[1].to_f64()
+                pr_s += w * (1.0 - ch[0].to_f64() - ch[1].to_f64())
+                did_s += w * p_did
+                weights[h] = w * p_did
+            }
+            if w_tot > 0.0 {
+                let marg = std.f64.max(did_s / w_tot, 1.0e-9)
+                line_log += std.f64.ln(marg)
+                // Re-normalize to avoid underflow on multi-action lines.
+                let inv = 1.0 / std.f64.max(did_s, 1.0e-30)
+                for h in 0..svan.engine.COMBOS { weights[h] *= inv }
+                let probs: [f64; 3] = [
+                    std.f64.clamp(pf_s / w_tot, 0.0, 1.0),
+                    std.f64.clamp(pp_s / w_tot, 0.0, 1.0),
+                    std.f64.clamp(pr_s / w_tot, 0.0, 1.0),
+                ]
+                let bucket: u64 = if m.did == 0 { 0 } else if m.did == 1 { 1 } else { 2 }
+                moves_n += 1
+                for k in 0..3u64 {
+                    let hit: f64 = if k == bucket { 1.0 } else { 0.0 }
+                    let diff = probs[k] - hit
+                    brier_sum += diff * diff
+                    let b = std.num.min((probs[k] * 10.0).to_u64(), 9u64)
+                    bc[b] += 1.0; bp[b] += probs[k]; bh[b] += hit
+                }
+            }
+        }
+        out_ll.push(line_log.to_f32())
+    }
+    (out_ll, bc, bp, bh, brier_sum, moves_n)
+}
+
+priv fn eval_exam(c: svan.engine.Combos, places: svan.sim.places.Places, p: Part72, net64: Option<svan.engine.Policy>, net72: Option<svan.engine.Policy72>) -> ExamStats needs { std.tasks.Tasks } {
+    let n = p.lines.len()
+    let cuts: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < n {
+        cuts.push((at, std.num.min(at + 200, n)))
+        at += 200
+    }
+    let parts = std.tasks.par_map_dynamic(cuts, 1, { r => eval_chunk(c, places, p, r.0, r.1, net64.clone(), net72.clone()) })
+    let line_ll: Vec<f32> = Vec.with_capacity<f32>(n)
+    let bc: [f64; 10] = [0.0f64; 10]; let bp: [f64; 10] = [0.0f64; 10]; let bh: [f64; 10] = [0.0f64; 10]
+    let brier_sum: f64 = 0.0
+    let moves: u64 = 0
+    let ll_sum: f64 = 0.0
+    for q in parts {
+        for v in q.0 { line_ll.push(v); ll_sum += v.to_f64() }
+        for k in 0..10u64 { bc[k] += q.1[k]; bp[k] += q.2[k]; bh[k] += q.3[k] }
+        brier_sum += q.4
+        moves += q.5
+    }
+    let ece_gap: f64 = 0.0; let ece_tot: f64 = 0.0
+    for k in 0..10u64 { ece_tot += bc[k]; ece_gap += std.f64.abs(bh[k] - bp[k]) }
+    let ece = if ece_tot > 0.0 { ece_gap / ece_tot } else { 0.0 }
+    let brier = if moves > 0 { brier_sum / (moves.to_f64() * 3.0) } else { 0.0 }
+    let mean_ll = if n > 0 { ll_sum / n.to_f64() } else { 0.0 }
+    ExamStats { lines: n, moves, mean_ll, ece, brier, line_ll }
+}
+
+/// Trains matched `Policy72` and `Policy` (64-input) via full EM on `train_part`.
+pub fn train_pair(c: svan.engine.Combos, places: svan.sim.places.Places, train: Part72, init: svan.engine.Policy, passes: u64, seed: u64, rate: f32, scratch: bool) -> (svan.engine.Policy72, svan.engine.Policy) needs { std.tasks.Tasks } {
+    let p72 = if scratch { svan.engine.Policy72.new(seed) } else { svan.engine.Policy72.from_v1(init) }
+    let p64 = if scratch { svan.engine.Policy.new(seed) } else { init.clone() }
+    let lines = train.lines.len()
+    if lines < EACH * WORKERS || passes == 0 { return (p72, p64) }
+    let adam72 = svan.engine.Adam.sized(svan.engine.POLICY72_WEIGHTS)
+    let adam64 = svan.engine.Adam.sized(svan.engine.POLICY_WEIGHTS)
+    let rng = svan.poker.Rng.new(seed + 100)
+    let steps = lines / (EACH * WORKERS)
+    for pass in 0..passes {
+        let far = pass.to_f32() / passes.to_f32()
+        let cur_rate = rate * (1.0 - far)
+        for _ in 0..steps {
+            let batch: Vec<(Vec<u64>, u64)> = []
+            for _ in 0..WORKERS {
+                let picks: Vec<u64> = Vec.with_capacity<u64>(EACH)
+                for _ in 0..EACH { picks.push(rng.below(lines)) }
+                batch.push((move picks, rng.next()))
+            }
+            let batch_b = batch.clone()
+            let g72s = std.tasks.par_map_dynamic(batch, 1, { b =>
+                let g: Vec<f32> = Vec.filled(svan.engine.POLICY72_WEIGHTS, 0.0f32)
+                let r = svan.poker.Rng.new(b.1)
+                let _ = study72(c, places, train, p72, b.0.view_of(), mut g, mut r)
+                g
+            })
+            let g72: Vec<f32> = Vec.filled(svan.engine.POLICY72_WEIGHTS, 0.0f32)
+            for part in g72s { for i in 0..svan.engine.POLICY72_WEIGHTS { g72[i] += part[i] } }
+            adam72.move_on(mut p72.w, mut g72, cur_rate, 1.0 / (EACH * WORKERS).to_f32())
+
+            let g64s = std.tasks.par_map_dynamic(batch_b, 1, { b =>
+                let g: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+                let r = svan.poker.Rng.new(b.1)
+                let _ = study64(c, places, train, p64, b.0.view_of(), mut g, mut r)
+                g
+            })
+            let g64: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+            for part in g64s { for i in 0..svan.engine.POLICY_WEIGHTS { g64[i] += part[i] } }
+            adam64.move_on(mut p64.w, mut g64, cur_rate, 1.0 / (EACH * WORKERS).to_f32())
+        }
+    }
+    (p72, p64)
+}
+
+priv fn slot_l2(p72: svan.engine.Policy72, slot: u64) -> f32 {
+    let s: f64 = 0.0
+    for j in 0..64u64 {
+        let v = p72.w[slot * 64 + j].to_f64()
+        s += v * v
+    }
+    std.f64.sqrt(s).to_f32()
+}
+
+priv fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: teach72 HANDS MODELS_OR_NET [PASSES] [SEED] [RATE] [--scratch] [--save OUT_P72] [--eval P72_NET]\n")?
+        return
+    }
+    let passes: u64 = if args.len() > 2 && !args[2].starts_with("-") { std.num.parse_u64(args[2]) ?? 6 } else { 6 }
+    let seed: u64 = if args.len() > 3 && !args[3].starts_with("-") { std.num.parse_u64(args[3]) ?? 77 } else { 77 }
+    let rate: f32 = if args.len() > 4 && !args[4].starts_with("-") { (std.num.parse_f64(args[4]) ?? 0.0005).to_f32() } else { 0.0005 }
+    let save_path: Option<str> = .None
+    let save_c64_path: Option<str> = .None
+    let eval_path: Option<str> = .None
+    let scratch = false
+    for i in 0..args.len() {
+        if args[i] == "--save" && i + 1 < args.len() { save_path = .Some(args[i + 1].clone()) }
+        if args[i] == "--save-c64" && i + 1 < args.len() { save_c64_path = .Some(args[i + 1].clone()) }
+        if args[i] == "--eval" && i + 1 < args.len() { eval_path = .Some(args[i + 1].clone()) }
+        if args[i] == "--scratch" { scratch = true }
+    }
+    let hands = svan.sim.train.load_hands_file(args[0])?
+    let model_path = if args[1].ends_with(".net") { args[1].clone() } else { "${args[1]}/policy.net" }
+    let brain = svan.sim.arena.load_brain(model_path)?
+    let cut = svan.sim.train.unseen_from(hands.len())
+    let book = svan.engine.Book.new()
+    let train_jobs: Vec<Job72> = []
+    let exam_jobs: Vec<Job72> = []
+    for x in 0..hands.len() {
+        let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+        let ctxs: [[f32; 8]; 6] = [[0.0f32; 8]; 6]
+        for i in 0..std.num.min(hands[x].players.len(), 6) {
+            let st = book.get(hands[x].players[i].name)
+            looks[i] = st.look()
+            ctxs[i] = st.look_context()
+        }
+        if x < cut {
+            train_jobs.push(Job72 { record: x, looks, ctxs, weight: svan.sim.teach.recency(cut - 1 - x) })
+        } else {
+            exam_jobs.push(Job72 { record: x, looks, ctxs, weight: 1.0 })
+        }
+        book.learn(hands[x])
+    }
+    let places = svan.sim.places.Places.of(brain.combos, hands)
+    let exam_p = gather72(brain.combos, places, hands, exam_jobs.view_of())
+
+    if eval_path is .Some(ep) {
+        let text = std.bytes.to_str(std.sys.Fs.read(ep)?) ?? ""
+        let loaded = match svan.engine.Policy72.load(text) {
+            .Some(n) => n,
+            .None => {
+                std.sys.Stdio.write_out("error: invalid Policy72 file $ep\n")?
+                return
+            },
+        }
+        let ex_inc = eval_exam(brain.combos, places, exam_p, .Some(brain.policy), .None)
+        let ex_p72 = eval_exam(brain.combos, places, exam_p, .None, .Some(loaded.clone()))
+        let diff_vs_inc: Vec<f32> = Vec.with_capacity<f32>(ex_p72.lines)
+        for i in 0..ex_p72.lines { diff_vs_inc.push(ex_p72.line_ll[i] - ex_inc.line_ll[i]) }
+        let v_inc = svan.sim.compare.judge(diff_vs_inc)
+        std.sys.Stdio.write_out("eval72: file=$ep exam_lines=${exam_p.lines.len()}\n")?
+        std.sys.Stdio.write_out("  inc_v1 : mean_ll=${ex_inc.mean_ll.to_f32()} ece=${ex_inc.ece.to_f32()} brier=${ex_inc.brier.to_f32()}\n")?
+        std.sys.Stdio.write_out("  p72    : mean_ll=${ex_p72.mean_ll.to_f32()} ece=${ex_p72.ece.to_f32()} brier=${ex_p72.brier.to_f32()}\n")?
+        std.sys.Stdio.write_out("  p72 - inc_v1 : ${v_inc.mean.to_f32()} nats/line (95% CI ${v_inc.low.to_f32()}..${v_inc.high.to_f32()})\n")?
+        return
+    }
+
+    let train_p = gather72(brain.combos, places, hands, train_jobs.view_of())
+    std.sys.Stdio.write_out("teach72: hands=${hands.len()} train_cut=$cut train_lines=${train_p.lines.len()} exam_lines=${exam_p.lines.len()} passes=$passes seed=$seed rate=$rate scratch=$scratch\n")?
+
+    let t0 = std.perf.now_ns()
+    let (p72, cont_v1) = train_pair(brain.combos, places, train_p, brain.policy, passes, seed, rate, scratch)
+    let train_s = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+
+    let ex_inc = eval_exam(brain.combos, places, exam_p, .Some(brain.policy), .None)
+    let ex_c64 = eval_exam(brain.combos, places, exam_p, .Some(cont_v1.clone()), .None)
+    let ex_p72 = eval_exam(brain.combos, places, exam_p, .None, .Some(p72.clone()))
+
+    let diff_vs_c64: Vec<f32> = Vec.with_capacity<f32>(ex_p72.lines)
+    let diff_vs_inc: Vec<f32> = Vec.with_capacity<f32>(ex_p72.lines)
+    for i in 0..ex_p72.lines {
+        diff_vs_c64.push(ex_p72.line_ll[i] - ex_c64.line_ll[i])
+        diff_vs_inc.push(ex_p72.line_ll[i] - ex_inc.line_ll[i])
+    }
+    let v_c64 = svan.sim.compare.judge(diff_vs_c64)
+    let v_inc = svan.sim.compare.judge(diff_vs_inc)
+    std.sys.Stdio.write_out("  train_time: ${train_s.to_f32()} s\n")?
+    std.sys.Stdio.write_out("  inc_v1 : mean_ll=${ex_inc.mean_ll.to_f32()} ece=${ex_inc.ece.to_f32()} brier=${ex_inc.brier.to_f32()} (${ex_inc.moves} moves)\n")?
+    std.sys.Stdio.write_out("  cont_v1: mean_ll=${ex_c64.mean_ll.to_f32()} ece=${ex_c64.ece.to_f32()} brier=${ex_c64.brier.to_f32()}\n")?
+    std.sys.Stdio.write_out("  p72    : mean_ll=${ex_p72.mean_ll.to_f32()} ece=${ex_p72.ece.to_f32()} brier=${ex_p72.brier.to_f32()}\n")?
+    std.sys.Stdio.write_out("  p72 - cont_v1: ${v_c64.mean.to_f32()} nats/line (95% CI ${v_c64.low.to_f32()}..${v_c64.high.to_f32()})\n")?
+    std.sys.Stdio.write_out("  p72 - inc_v1 : ${v_inc.mean.to_f32()} nats/line (95% CI ${v_inc.low.to_f32()}..${v_inc.high.to_f32()})\n")?
+    let names: [str; 8] = ["open_ep", "open_lp", "3b_ep", "3b_lp", "cbet", "xr", "overbet", "show_str"]
+    let parts: Vec<str> = []
+    for k in 0..8u64 { parts.push("${names[k]}=${slot_l2(p72, 64 + k)}") }
+    std.sys.Stdio.write_out("  ctx_l2: ${std.text.join(parts, " ")}\n")?
+    if save_path is .Some(out) {
+        std.sys.Fs.write(out, std.bytes.of_str(p72.save()))?
+        std.sys.Stdio.write_out("  saved: $out\n")?
+    }
+    if save_c64_path is .Some(out64) {
+        std.sys.Fs.write(out64, std.bytes.of_str(cont_v1.save()))?
+        std.sys.Stdio.write_out("  saved_c64: $out64\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}

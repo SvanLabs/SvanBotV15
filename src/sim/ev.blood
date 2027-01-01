@@ -9,6 +9,7 @@ struct HandInfo {
     seats: Vec<(i64, str)>
 }
 
+@derive(Copy)
 struct Group {
     chosen: svan.stats.Running
     margin: svan.stats.Running

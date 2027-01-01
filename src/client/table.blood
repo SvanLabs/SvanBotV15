@@ -405,7 +405,14 @@ priv fn Hand.deal(mut h: Hand, cards: Vec<u8>) {
 pub fn Table.community_cards(mut t: Table, m: std.json.Value) {
     let .Some(h0) = t.hand else { return }
     let h = h0.clone()
-    h.deal(cards_of(m, "cards"))
+    let raw = list_of(m, "cards")
+    let cards = cards_of(m, "cards")
+    if !raw.is_empty() && cards.len() != raw.len() {
+        h.broken = true
+        t.hand = .Some(h)
+        return
+    }
+    h.deal(cards)
     t.hand = .Some(h)
 }
 
@@ -437,8 +444,6 @@ pub fn Table.seed_roster(mut t: Table, m: std.json.Value) {
 
 /// A table state, or the table part of a resync.
 pub fn Table.state(mut t: Table, m: std.json.Value, hand_id: str) {
-    let seats = list_of(m, "seats")
-    if seats.is_empty() { return }
     if m.get_view("hero") is .Some(hero) {
         if seat_of(hero, "seat") is .Some(seat) { t.hero = .Some(seat) }
     }
@@ -446,10 +451,36 @@ pub fn Table.state(mut t: Table, m: std.json.Value, hand_id: str) {
     if chips_of(m, "big_blind") is .Some(bb) {
         if bb > 0 { t.big_blind = bb }
     }
+    let seats = list_of(m, "seats")
     let street = str_of(m, "street")
-    let between = street == "idle" || street.is_empty()
+    let idle = street == "idle" || (street.is_empty() && hand_id.is_empty())
+    if idle {
+        // An idle snapshot with no seats means we are not at a table: drop any phantom hand.
+        if seats.is_empty() {
+            t.hand = .None
+            return
+        }
+        // Never erase a hand we saw start on a late or repeated idle snapshot: the next
+        // hand_start replaces it. Only clear a phantom hand adopted from a table state.
+        let keep = if t.hand is .Some(h) { h.from_start } else { true }
+        if !keep { t.hand = .None }
+        t.seed_roster(m)
+        return
+    }
+    if hand_id.is_empty() {
+        if !seats.is_empty() { t.seed_roster(m) }
+        return
+    }
+    if hand_id == t.done {
+        // A snapshot of the hand that just ended must not erase a newer live hand.
+        if t.hand is .Some(h) {
+            if h.id == t.done { t.hand = .None }
+        }
+        if !seats.is_empty() { t.seed_roster(m) }
+        return
+    }
+    if seats.is_empty() { return }
     t.seed_roster(m)
-    if between || hand_id.is_empty() || hand_id == t.done { return }
     let same = if t.hand is .Some(h) { h.id == hand_id } else { false }
     if !same { t.adopt(hand_id) }
     t.apply_state(m, seats)
@@ -504,7 +535,13 @@ priv fn Table.apply_state(mut t: Table, m: std.json.Value, seats: Vec<std.json.V
 pub fn Table.over(t: Table, m: std.json.Value) -> bool {
     let .Some(h) = t.hand else { return false }
     if str_of(m, "hand_id") != h.id { return str_of(m, "hand_id") == t.done }
-    m.get_view("community_cards").is_some() && cards_of(m, "community_cards").len() < h.board.len()
+    if !m.get_view("community_cards").is_some() { return false }
+    let raw = list_of(m, "community_cards")
+    let cards = cards_of(m, "community_cards")
+    // A malformed non-empty list is not evidence that the board shrank; the turn is answered
+    // safe from the broken hand instead of being dropped unanswered.
+    if !raw.is_empty() && cards.is_empty() { return false }
+    cards.len() < h.board.len()
 }
 
 /// The turn message carries the freshest stacks, board and pot.
@@ -513,7 +550,9 @@ pub fn Table.your_turn(mut t: Table, m: std.json.Value) {
     // An old turn can come again, late: its cards and stacks are not this hand's.
     if str_of(m, "hand_id") != h0.id { return }
     let h = h0.clone()
-    h.deal(cards_of(m, "community_cards"))
+    let raw = list_of(m, "community_cards")
+    let cards = cards_of(m, "community_cards")
+    if !raw.is_empty() && cards.len() != raw.len() { h.broken = true } else { h.deal(cards) }
     for p in list_of(m, "players") {
         let .Some(seat) = seat_of(p, "seat") else { continue }
         if h.find(seat) is .Some(i) {

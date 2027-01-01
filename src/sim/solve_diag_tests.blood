@@ -1,0 +1,10 @@
+namespace svan.sim.solve_diag
+
+test "xctrl compare switch defaults off and toggles cleanly" {
+    let b = svan.engine.Brain { policy: svan.engine.Policy.new(1), more: [], own: .None, combos: svan.engine.Combos.new() }
+    assert !b.exploit_ctrl
+    assert svan.sim.compare.switch_on(mut b, "xctrl=1")
+    assert b.exploit_ctrl
+    assert svan.sim.compare.switch_on(mut b, "xctrl=0")
+    assert !b.exploit_ctrl
+}

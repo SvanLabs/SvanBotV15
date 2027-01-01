@@ -1,0 +1,341 @@
+/// Versioned binary model pack format (`SVANNET1`) with provenance and SHA-256 verification.
+/// Layout (little-endian, 64-byte header):
+///   0..8   magic "SVANNET1"
+///   8..10  version (u16 = 1)
+///  10..12  dtype (u16 = 1, IEEE-754 f32 LE)
+///  12..14  in_dim (u16 = IN = 64)
+///  14..16  h1 (u16 = P1 = 64)
+///  16..18  h2 (u16 = P2 = 48)
+///  18..20  actions (u16 = ACTIONS = 10)
+///  20..22  traits (u16 = TRAITS = 16)
+///  22..24  aux_dim (u16 = 0)
+///  24..28  flags (u32 = 0)
+///  28..32  meta_len (u32, <= PACK_MAX_META)
+///  32..64  sha256 digest of payload bytes[64..]
+/// Payload:
+///  64 .. 64+meta_len   UTF-8 `key=value\n` provenance (no NUL, no secrets/paths/player names)
+///  64+meta_len ..      POLICY_WEIGHTS (15120) LE f32 weights in canonical action-major order
+namespace svan.engine
+
+pub const PACK_MAGIC: [u8; 8] = [83u8, 86, 65, 78, 78, 69, 84, 49]
+pub const PACK_PREFIX: str = "SVANNET1\n"
+pub const PACK_HEADER_BYTES: u64 = 64
+pub const PACK_VERSION: u16 = 1
+pub const PACK_DTYPE_F32: u16 = 1
+pub const PACK_MAX_META: u64 = 8192
+pub const PACK_MAX_BYTES: u64 = PACK_HEADER_BYTES + PACK_MAX_META + POLICY_WEIGHTS * 4
+pub const PACK_NAMES: [str; 7] = [
+    "policy.bnet", "policy-2.bnet", "policy-3.bnet", "policy-4.bnet",
+    "policy-5.bnet", "policy-6.bnet", "own.bnet",
+]
+
+pub struct PackError {
+    pub reason: str,
+}
+
+pub struct NetMeta {
+    pub version: u16,
+    pub sha256: str,
+    pub meta: str,
+}
+
+pub struct LoadedNet {
+    pub policy: Policy,
+    pub meta: NetMeta,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PackSource {
+    Disk,
+    Embedded,
+    Fallback,
+}
+
+pub struct PackReport {
+    pub source: PackSource,
+    pub ok: bool,
+    pub count: u64,
+    pub detail: str,
+}
+
+pub struct LoadedPack {
+    pub policy: Policy,
+    pub more: Vec<Policy>,
+    pub own: Option<Policy>,
+    pub metas: Vec<NetMeta>,
+    pub report: PackReport,
+}
+
+fn has_pack_magic(bytes: [u8]) -> bool {
+    if bytes.len < 8 { return false }
+    for i in 0..8u64 {
+        if bytes[i] != PACK_MAGIC[i] { return false }
+    }
+    true
+}
+
+fn bytes_eq_at(bytes: [u8], at: u64, want: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if bytes[at + i] != want[i] { return false }
+    }
+    true
+}
+
+fn stem_of(file: str) -> str {
+    if file.ends_with(".bnet") { file[0..file.len() - 5].clone() } else { file.clone() }
+}
+
+/// Returns the value of `key=...` from newline-separated provenance metadata.
+pub fn meta_field(meta: str, key: str) -> Option<str> {
+    let want = "$key="
+    for line in meta.lines() {
+        if line.starts_with(want) {
+            return .Some(line[want.len()..line.len()].clone())
+        }
+    }
+    .None
+}
+
+fn check_header(bytes: [u8]) -> (u16, u64) fails { PackError } {
+    if bytes.len < PACK_HEADER_BYTES { fail PackError { reason: "truncated header" } }
+    if !has_pack_magic(bytes) { fail PackError { reason: "bad magic" } }
+    let version = std.bytes.load_u16_le(bytes, 8)
+    if version != PACK_VERSION { fail PackError { reason: "unsupported version $version" } }
+    let dtype = std.bytes.load_u16_le(bytes, 10)
+    if dtype != PACK_DTYPE_F32 { fail PackError { reason: "unsupported dtype $dtype" } }
+    let in_dim = std.bytes.load_u16_le(bytes, 12)
+    let h1 = std.bytes.load_u16_le(bytes, 14)
+    let h2 = std.bytes.load_u16_le(bytes, 16)
+    let actions = std.bytes.load_u16_le(bytes, 18)
+    let traits_dim = std.bytes.load_u16_le(bytes, 20)
+    let aux_dim = std.bytes.load_u16_le(bytes, 22)
+    let flags = std.bytes.load_u32_le(bytes, 24)
+    if in_dim != IN.to_u16() || h1 != P1.to_u16() || h2 != P2.to_u16()
+        || actions != ACTIONS.to_u16() || traits_dim != TRAITS.to_u16() || aux_dim != 0u16 || flags != 0u32 {
+        fail PackError { reason: "shape mismatch" }
+    }
+    let meta_len = std.bytes.load_u32_le(bytes, 28).to_u64()
+    if meta_len > PACK_MAX_META { fail PackError { reason: "meta too large" } }
+    let want = PACK_HEADER_BYTES + meta_len + POLICY_WEIGHTS * 4
+    if bytes.len != want { fail PackError { reason: "length ${bytes.len}, expected $want" } }
+    (version, meta_len)
+}
+
+/// Decodes and strictly validates a `SVANNET1` binary blob.
+/// Checks header dimensions, bounds before adding `meta_len`, SHA-256, UTF-8 metadata without NUL,
+/// required expected role name (when non-empty), and finiteness of every weight.
+pub fn parse_pack_bin(bytes: [u8], expected_name: str) -> LoadedNet fails { PackError } {
+    let (version, meta_len) = check_header(bytes)?
+    let digest = std.crypto.sha256(bytes[PACK_HEADER_BYTES..bytes.len])
+    if !bytes_eq_at(bytes, 32, digest) { fail PackError { reason: "sha256 mismatch" } }
+    let meta_bytes = bytes[PACK_HEADER_BYTES..PACK_HEADER_BYTES + meta_len]
+    for b in meta_bytes { if b == 0 { fail PackError { reason: "NUL in metadata" } } }
+    let meta = try { std.text.from_utf8_slice(meta_bytes)? } catch {
+        std.Malformed { .. } => fail PackError { reason: "invalid utf-8 metadata" },
+    }
+    if !expected_name.is_empty() {
+        let .Some(n) = meta_field(meta, "name") else { fail PackError { reason: "missing role name" } }
+        if n != expected_name { fail PackError { reason: "role mismatch: expected $expected_name" } }
+    }
+    let w_off = PACK_HEADER_BYTES + meta_len
+    let raw: Vec<f32> = Vec.with_capacity<f32>(POLICY_WEIGHTS)
+    for i in 0..POLICY_WEIGHTS {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(bytes, w_off + i * 4))
+        if !std.f32.is_finite(v) { fail PackError { reason: "non-finite weight at $i" } }
+        raw.push(v)
+    }
+    LoadedNet {
+        policy: Policy { w: turned(raw, false) },
+        meta: NetMeta { version, sha256: std.enc.hex_32(digest), meta },
+    }
+}
+
+/// Option wrapper around `parse_pack_bin`.
+pub fn Policy.load_bin(bytes: [u8], expected_name: str) -> Option<LoadedNet> {
+    try { .Some(parse_pack_bin(bytes, expected_name)?) } catch { PackError { .. } => .None }
+}
+
+/// Encodes `net` and sanitized UTF-8 provenance `meta` into a `SVANNET1` binary blob, as
+/// `tools/build_nets.py` and `svan.sim.nets` write them: 64-byte header, digest over the payload
+/// (metadata, then canonical action-major f32 weights). `None` when the metadata is too large or
+/// holds a NUL, or a weight is not finite.
+pub fn encode_pack(net: Policy, meta: str) -> Option<Vec<u8>> {
+    let meta_bytes = std.bytes.of_str(meta)
+    if meta_bytes.len() > PACK_MAX_META { return .None }
+    for b in meta_bytes.view_of() { if b == 0 { return .None } }
+    let weights = turned(net.w, true)
+    if weights.len() != POLICY_WEIGHTS { return .None }
+    let payload_len = meta_bytes.len() + POLICY_WEIGHTS * 4
+    let out: Vec<u8> = Vec.filled(PACK_HEADER_BYTES + payload_len, 0u8)
+    for i in 0..8u64 { out[i] = PACK_MAGIC[i] }
+    std.bytes.store_u16_le_slice(mut out, 8, PACK_VERSION)
+    std.bytes.store_u16_le_slice(mut out, 10, PACK_DTYPE_F32)
+    std.bytes.store_u16_le_slice(mut out, 12, IN.to_u16())
+    std.bytes.store_u16_le_slice(mut out, 14, P1.to_u16())
+    std.bytes.store_u16_le_slice(mut out, 16, P2.to_u16())
+    std.bytes.store_u16_le_slice(mut out, 18, ACTIONS.to_u16())
+    std.bytes.store_u16_le_slice(mut out, 20, TRAITS.to_u16())
+    std.bytes.store_u16_le_slice(mut out, 22, 0u16)
+    std.bytes.store_u32_le_slice(mut out, 24, 0u32)
+    std.bytes.store_u32_le_slice(mut out, 28, meta_bytes.len().to_u32())
+    for i in 0..meta_bytes.len() { out[PACK_HEADER_BYTES + i] = meta_bytes[i] }
+    let w_off = PACK_HEADER_BYTES + meta_bytes.len()
+    for i in 0..POLICY_WEIGHTS {
+        let v = weights[i]
+        if !std.f32.is_finite(v) { return .None }
+        std.bytes.store_u32_le_slice(mut out, w_off + i * 4, std.f32.to_bits(v))
+    }
+    let digest = std.crypto.sha256(out.view_of()[PACK_HEADER_BYTES..out.len()])
+    for i in 0..32u64 { out[32 + i] = digest[i] }
+    .Some(out)
+}
+
+/// Parses an embedded `SVANNET1\n<base64>` string and validates the underlying binary pack.
+pub fn parse_pack_str(text: str, expected_name: str) -> LoadedNet fails { PackError } {
+    if !text.starts_with(PACK_PREFIX) { fail PackError { reason: "missing pack prefix" } }
+    let body = text[PACK_PREFIX.len()..text.len()].trim()
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(body).view_of(), std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => fail PackError { reason: "invalid base64" },
+    }
+    parse_pack_bin(raw.view_of(), expected_name)?
+}
+
+/// Loads an embedded `SVANNET1\n<base64>` string into a `Policy`.
+pub fn Policy.load_pack_str(text: str) -> Option<Policy> {
+    try { .Some(parse_pack_str(text, "")?.policy) } catch { PackError { .. } => .None }
+}
+
+/// Loads either a `SVANNET1` binary pack or any supported text format (embedded pack or legacy `.net`).
+pub fn Policy.load_bytes(bytes: [u8]) -> Option<Policy> {
+    if has_pack_magic(bytes) {
+        return if Policy.load_bin(bytes, "") is .Some(loaded) { .Some(loaded.policy) } else { .None }
+    }
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return .None }
+    Policy.load(text)
+}
+
+fn load_embedded_one(text: str, name: str, mut metas: Vec<NetMeta>, mut issues: Vec<str>) -> (Option<Policy>, bool) {
+    try {
+        let l = parse_pack_str(text, name)?
+        metas.push(l.meta)
+        (.Some(l.policy), true)
+    } catch {
+        e => {
+            issues.push("$name: ${e.reason}")
+            (Policy.load(text), false)
+        },
+    }
+}
+
+/// Loads the compiled-in embedded model pack (all 7 nets).
+pub fn embedded_pack() -> LoadedPack {
+    let metas: Vec<NetMeta> = []
+    let issues: Vec<str> = []
+    let (p0, ok0) = load_embedded_one(FIELD_POLICY, "policy", mut metas, mut issues)
+    let policy = p0 ?? Policy.new(0)
+    let ok = ok0
+    let more: Vec<Policy> = []
+    for i in 0..MORE_POLICIES.len {
+        let (pm, okm) = load_embedded_one(MORE_POLICIES[i], "policy-${i + 2}", mut metas, mut issues)
+        if !okm { ok = false }
+        if pm is .Some(p) { more.push(p) }
+    }
+    let (own, oko) = load_embedded_one(OWN_POLICY, "own", mut metas, mut issues)
+    if !oko { ok = false }
+    let count = 1 + more.len() + (if own.is_some() { 1u64 } else { 0u64 })
+    let detail = if ok { "embedded ($count/7)" } else { "embedded invalid: ${std.text.join(issues, "; ")}" }
+    LoadedPack {
+        policy: move policy,
+        more: move more,
+        own: move own,
+        metas,
+        report: PackReport { source: if ok { .Embedded } else { .Fallback }, ok, count, detail },
+    }
+}
+
+/// Reads at most `PACK_MAX_BYTES + 1` bytes without calling `Fs.stat`, so symlinked model folders
+/// work and oversized files or special streams cannot exhaust memory.
+fn read_one_pack(dir: str, name: str) -> (bool, Option<LoadedNet>, str) needs { std.sys.Fs } {
+    let path = "$dir/$name"
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    let fd: std.os.Fd = match move opened {
+        .Ok(f) => move f,
+        .Err(std.sys.IoError { kind, .. }) => {
+            return (kind != std.sys.IoKind.NotFound, .None, "$name missing or unreadable")
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let got: Option<u64> = try {
+        .Some(std.sys.Fs.read_at(fd, 0, PACK_MAX_BYTES + 1, mut buf)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(n) = got else { return (true, .None, "$name unreadable") }
+    if n > PACK_MAX_BYTES { return (true, .None, "$name exceeds max size") }
+    try {
+        (true, .Some(parse_pack_bin(buf.view_of(), stem_of(name))?), "")
+    } catch {
+        e => (true, .None, "$name invalid: ${e.reason}"),
+    }
+}
+
+/// Attempts to load all 7 `.bnet` files from `dir` atomically. Scans all 7 names so a missing
+/// `policy.bnet` in a partial directory reports Fallback instead of an absent folder.
+fn try_load_dir(dir: str) -> (Option<LoadedPack>, u64, str) needs { std.sys.Fs } {
+    let loaded: Vec<LoadedNet> = []
+    let present: u64 = 0
+    let first_err: str = ""
+    for name in PACK_NAMES {
+        let (seen, parsed, err) = read_one_pack(dir, name)
+        if seen { present += 1 }
+        if !err.is_empty() && first_err.is_empty() { first_err = err }
+        if first_err.is_empty() {
+            if parsed is .Some(net) { loaded.push(net) }
+        }
+    }
+    if !first_err.is_empty() || loaded.len() != PACK_NAMES.len {
+        return (.None, present, first_err)
+    }
+    let policy = Policy.new(0)
+    let more: Vec<Policy> = []
+    let own: Option<Policy> = .None
+    let metas: Vec<NetMeta> = []
+    let idx: u64 = 0
+    for item in move loaded {
+        metas.push(item.meta)
+        if idx == 0 { policy = item.policy }
+        else if idx < 6 { more.push(item.policy) }
+        else { own = .Some(item.policy) }
+        idx += 1
+    }
+    let count = 1 + more.len() + (if own.is_some() { 1u64 } else { 0u64 })
+    (.Some(LoadedPack {
+        policy: move policy,
+        more: move more,
+        own: move own,
+        metas,
+        report: PackReport { source: .Disk, ok: true, count, detail: "disk ($count/7)" },
+    }), present, "")
+}
+
+/// Loads all 7 nets from `dir` atomically, falling back to embedded nets on any failure.
+/// When `explicit` is false and no `.bnet` exists in `dir`, uses embedded nets with `ok: true`.
+pub fn load_pack_dir(dir: str, explicit: bool) -> LoadedPack needs { std.sys.Fs } {
+    let (got, present, why) = try_load_dir(dir)
+    if got is .Some(pack) { return pack }
+    let fb = embedded_pack()
+    if !explicit && present == 0 {
+        fb.report.detail = "${fb.report.detail} (models absent)"
+        return fb
+    }
+    fb.report.source = .Fallback
+    fb.report.ok = false
+    fb.report.detail = "fallback to embedded: $why"
+    fb
+}
+
+/// Verifies `dir` for `--doctor` without mutating engine state or leaking paths/secrets/names.
+pub fn verify_pack_dir(dir: str, explicit: bool) -> PackReport needs { std.sys.Fs } {
+    load_pack_dir(dir, explicit).report
+}

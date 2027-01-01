@@ -1,0 +1,511 @@
+/// Opponent Intelligence V2 evaluation suite (V15.0.10 M2):
+///   1) `predict HANDS MODELS [--json OUT]` — strict player-disjoint & temporal calibration
+///      benchmark comparing incumbent vs `opp_v2` (log-loss, Brier, 10-bin ECE, reliability bins,
+///      showdown strength calibration, archetype distribution, 6-net OOD disagreement).
+///   2) `sessions SESSIONS HANDS SEED [--json OUT]` — paired multi-session persistent-identity
+///      chip benchmark (`Engine(opp_v2=true)` vs `Engine(opp_v2=false)`, identical deals/dice,
+///      both learning hand-by-hand via `Engine.learn`) against 5 persistent archetypes including
+///      a mid-session style-shifter, broken down by early / adapted / post-shift phases.
+namespace svan.sim.opp_bench
+
+const BB: i32 = 20
+const STACK: i32 = 2000
+const TRIALS: u64 = 100
+
+/// Deterministic FNV-1a hash of lowercase player name for player-disjoint holdout splits.
+@overflow(wrap)
+pub fn player_bucket(name: str) -> u64 {
+    let lower = std.text.lower(name)
+    let h: u64 = 14695981039346656037u64
+    for b in std.bytes.of_str(lower).view_of() {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h % 100
+}
+
+/// True for the 20% player-disjoint holdout partition (zero player overlap with train split).
+pub fn is_held_out_player(name: str) -> bool { player_bucket(name) < 20 }
+
+/// Prediction & calibration summary for one opponent-modelling configuration.
+pub struct PredictReport {
+    pub decisions: u64
+    pub held_out_players: u64
+    pub log_loss: f64
+    pub brier: f64
+    pub ece: f64
+    pub bin_count: [f64; 10]
+    pub bin_prob: [f64; 10]
+    pub bin_hit: [f64; 10]
+    pub showdowns: u64
+    pub showdown_cal_err: f64
+    pub ood_normal: f64
+    pub ood_surprise: f64
+    pub arch_counts: [u64; 6]
+}
+
+/// Evaluates an opponent model on strictly held-out unseen players in chronological order.
+pub fn eval_predict(b: svan.engine.Brain, hands: [svan.api.Record], use_opp_v2: bool) -> PredictReport {
+    let book = svan.engine.Book.new()
+    let seen_players: Map<str, bool> = Map.new<str, bool>()
+    let arch_counts: [u64; 6] = [0u64; 6]
+    let bin_count: [f64; 10] = [0.0f64; 10]
+    let bin_prob: [f64; 10] = [0.0f64; 10]
+    let bin_hit: [f64; 10] = [0.0f64; 10]
+    let decisions: u64 = 0
+    let ll_sum: f64 = 0.0
+    let brier_sum: f64 = 0.0
+    let sd_count: u64 = 0
+    let sd_err_sum: f64 = 0.0
+    let ood_norm_sum: f64 = 0.0
+    let ood_norm_n: f64 = 0.0
+    let ood_surp_sum: f64 = 0.0
+    let ood_surp_n: f64 = 0.0
+    let from = hands.len() / 2
+    let active_brain = b
+    active_brain.opp_v2 = use_opp_v2
+    for x in 0..hands.len() {
+        let h = hands[x]
+        if x >= from {
+            eval_hand(active_brain, book, h, use_opp_v2, mut seen_players, mut arch_counts,
+                mut bin_count, mut bin_prob, mut bin_hit, mut decisions, mut ll_sum, mut brier_sum,
+                mut sd_count, mut sd_err_sum, mut ood_norm_sum, mut ood_norm_n, mut ood_surp_sum, mut ood_surp_n)
+        }
+        active_brain.meet_all(mut book, h)
+        book.learn(h)
+    }
+    let ece_gap: f64 = 0.0
+    let ece_tot: f64 = 0.0
+    for k in 0..10u64 {
+        ece_tot += bin_count[k]
+        ece_gap += std.f64.abs(bin_hit[k] - bin_prob[k])
+    }
+    let ece = if ece_tot > 0.0 { ece_gap / ece_tot } else { 0.0 }
+    let d_f = std.f64.max(decisions.to_f64(), 1.0)
+    PredictReport {
+        decisions, held_out_players: seen_players.len(),
+        log_loss: ll_sum / d_f,
+        brier: brier_sum / (d_f * 3.0),
+        ece, bin_count, bin_prob, bin_hit,
+        showdowns: sd_count,
+        showdown_cal_err: if sd_count > 0 { sd_err_sum / sd_count.to_f64() } else { 0.0 },
+        ood_normal: if ood_norm_n > 0.0 { ood_norm_sum / ood_norm_n } else { 0.0 },
+        ood_surprise: if ood_surp_n > 0.0 { ood_surp_sum / ood_surp_n } else { 0.0 },
+        arch_counts,
+    }
+}
+
+priv fn eval_hand(
+    b: svan.engine.Brain, book: svan.engine.Book, h: svan.api.Record, use_opp_v2: bool,
+    mut seen: Map<str, bool>, mut arch_counts: [u64; 6],
+    mut bc: [f64; 10], mut bp: [f64; 10], mut bh: [f64; 10],
+    mut decisions: u64, mut ll_sum: f64, mut brier_sum: f64,
+    mut sd_count: u64, mut sd_err_sum: f64,
+    mut ood_ns: f64, mut ood_nn: f64, mut ood_ss: f64, mut ood_sn: f64
+) {
+    let .Some(r) = svan.engine.Replay.start(h.players, h.button, h.big_blind) else { return }
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let leans: Vec<svan.engine.Lean> = []
+    let held: [bool; 6] = [false; 6]
+    for i in 0..std.num.min(h.players.len(), 6) {
+        let name = h.players[i].name
+        let st = book.get(name)
+        looks[i] = st.look()
+        let raw_l = book.lean(name)
+        if is_held_out_player(name) && !svan.sim.train.ours(name) {
+            held[i] = true
+            let post = svan.engine.ArchetypePost.of(st)
+            if seen.lookup(name) is .None {
+                seen.insert(name.clone(), true)
+                arch_counts[post.dominant] += 1
+            }
+            if use_opp_v2 {
+                leans.push(svan.engine.hierarchical_lean(raw_l, post, svan.engine.shift_score(st)))
+            } else {
+                leans.push(raw_l)
+            }
+        } else {
+            leans.push(raw_l)
+        }
+    }
+    let k = svan.engine.Track.new(b, r.t, looks, 1)
+    k.know(leans)
+    for a in h.acts {
+        while k.g.t.street < a.street.to_u64() && k.g.t.street < 3 && k.g.t.actor == k.g.t.n && !k.g.t.won_early() && h.board.len() >= k.g.t.street + 3 {
+            k.street(b, h.board.view_of()[0..k.g.t.street + 3], 12)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i || k.g.t.street != a.street.to_u64() { break }
+        let to = std.num.min(k.g.t.street_in[i].to_i64() + a.added, k.g.t.max_to().to_i64()).to_i32()
+        let raising = to > k.g.t.high && k.g.t.can_raise() && !(a.kind is .Fold)
+        let did: u64 = if a.kind is .Fold { 0 } else if raising { 2 } else { 1 }
+        if !a.forced && held[i] {
+            let x = svan.engine.inputs(k.g, k.view, k.looks[i], b.pos_fix)
+            let (base_curve, spread) = b.field_with_spread(x)
+            let _spot_belief = svan.engine.OpponentBelief.of(book.get(h.players[i].name), book.lean(h.players[i].name)).with_spread(spread)
+            let curve = base_curve
+            if k.push.len() > 0 {
+                let kind = if k.g.t.street == 0 { if k.g.t.raises > 0 { 1u64 } else { 0 } } else if k.g.t.to_call() > 0 { 4 + k.g.t.street } else { 1 + k.g.t.street }
+                let at = i * svan.engine.PUSH + kind * 192
+                if at + 128 <= k.push.len() {
+                    for u in 0..128u64 { curve[u] += k.push[at + u] }
+                }
+            }
+            let row = i * svan.engine.COMBOS
+            let pf_sum: f64 = 0.0
+            let pp_sum: f64 = 0.0
+            let pr_sum: f64 = 0.0
+            let w_sum: f64 = 1.0e-12
+            let facing = k.g.t.to_call() > 0
+            let can_r = k.g.t.can_raise()
+            for c in 0..svan.engine.COMBOS {
+                let w = k.weight[row + c].to_f64()
+                if w <= 0.0 || (b.combos.mask[c] & k.seen != 0) { continue }
+                let tr = svan.engine.traits(k.g.t.street, k.best[c], k.now[c], b.combos.a[c], b.combos.b[c])
+                let p = svan.engine.choose(curve, tr, svan.engine.Allowed { can_fold: facing, can_raise: can_r })
+                pf_sum += w * p[0].to_f64()
+                pp_sum += w * p[1].to_f64()
+                pr_sum += w * (1.0 - p[0].to_f64() - p[1].to_f64())
+                w_sum += w
+            }
+            let probs: [f64; 3] = [
+                std.f64.clamp(pf_sum / w_sum, 1.0e-6, 1.0),
+                std.f64.clamp(pp_sum / w_sum, 1.0e-6, 1.0),
+                std.f64.clamp(pr_sum / w_sum, 1.0e-6, 1.0),
+            ]
+            let chosen_p = probs[did]
+            ll_sum += -std.f64.ln(chosen_p)
+            decisions += 1
+            for m in 0..3u64 {
+                let hit: f64 = if m == did { 1.0 } else { 0.0 }
+                let diff = probs[m] - hit
+                brier_sum += diff * diff
+                let bin = std.num.min((probs[m] * 10.0).to_u64(), 9u64)
+                bc[bin] += 1.0
+                bp[bin] += probs[m]
+                bh[bin] += hit
+            }
+            if chosen_p < 0.12 {
+                ood_ss += spread.to_f64()
+                ood_sn += 1.0
+            } else {
+                ood_ns += spread.to_f64()
+                ood_nn += 1.0
+            }
+        }
+        k.act(b, did, to)
+    }
+    // Showdown range calibration: compare expected mean hand strength vs actual shown hand strength.
+    for sh in h.shown {
+        if sh.seat > 15 || sh.cards.len() != 2 || sh.cards[0] > 51 || sh.cards[1] > 51 || sh.cards[0] == sh.cards[1] { continue }
+        let idx = r.at[sh.seat.to_u64()].to_u64()
+        if idx >= k.g.t.n || !held[idx] { continue }
+        let c_idx = b.combos.of(sh.cards[0], sh.cards[1])
+        let actual = k.best[c_idx].to_f64()
+        let row = idx * svan.engine.COMBOS
+        let w_sum: f64 = 0.0
+        let exp_sum: f64 = 0.0
+        for c in 0..svan.engine.COMBOS {
+            let w = k.weight[row + c].to_f64()
+            if w > 0.0 && (b.combos.mask[c] & k.seen == 0) {
+                w_sum += w
+                exp_sum += w * k.best[c].to_f64()
+            }
+        }
+        if w_sum > 0.0 {
+            sd_count += 1
+            sd_err_sum += std.f64.abs(exp_sum / w_sum - actual)
+        }
+    }
+}
+
+/// Persistent-identity multi-session chip summary (candidate minus incumbent, paired).
+pub struct SessionReport {
+    pub sessions: u64
+    pub hands_per_session: u64
+    pub overall: svan.sim.compare.Verdict
+    pub early: svan.sim.compare.Verdict
+    pub adapted: svan.sim.compare.Verdict
+    pub post_shift: svan.sim.compare.Verdict
+    pub arch_correct: u64
+    pub arch_total: u64
+}
+
+priv fn fresh_card(mut used: u64, mut r: svan.poker.Rng) -> u64 {
+    loop {
+        let m = svan.poker.card_bit(r.below(52).to_u8())
+        if used & m == 0 {
+            used |= m
+            return m
+        }
+    }
+}
+
+priv fn quick_equity(cards: u64, board: u64, others: u64, mut r: svan.poker.Rng) -> f32 {
+    let won: f32 = 0.0
+    for _ in 0..TRIALS {
+        let used = cards | board
+        let full = board
+        while full.popcount() < 5 { full |= fresh_card(mut used, mut r) }
+        let mine = svan.poker.evaluate(full | cards)
+        let best = true
+        let shared: f32 = 1.0
+        for _ in 0..others {
+            let theirs = svan.poker.evaluate(full | fresh_card(mut used, mut r) | fresh_card(mut used, mut r))
+            if theirs > mine { best = false }
+            if theirs == mine { shared += 1.0 }
+        }
+        if best { won += 1.0 / shared }
+    }
+    won / TRIALS.to_f32()
+}
+
+/// Persistent archetype seats: 1=Rock, 2=Caller, 3=Maniac, 4=Trapper, 5=Shifter (Rock->Maniac at H/2).
+priv fn opp_move(seat: u64, hand_num: u64, half: u64, t: svan.poker.Table, cards: u64, board: u64, mut r: svan.poker.Rng) -> (svan.api.Kind, i32) {
+    let others = t.live_count() - 1
+    let eq = quick_equity(cards, board, others, mut r)
+    let strong = eq * (others + 1).to_f32()
+    let call = t.to_call().to_f32()
+    let price = call / (t.pot.to_f32() + call)
+    let x = r.unit()
+    let role: u64 = if seat == 5 && hand_num >= half { 3 } else if seat == 5 { 1 } else { seat }
+    let (value, stay, bluff, size): (f32, f32, f32, f32) =
+        if role == 1 { (1.82, 1.35, 0.0, 0.75) }
+        else if role == 2 { (2.60, 0.55, 0.0, 0.50) }
+        else if role == 3 { (1.05, 0.70, 0.35, 1.20) }
+        else { (if t.street < 3 { 9.0 } else { 1.45 }, 1.05, 0.0, 1.00) }
+    let again = t.raises.to_f32() * (if role == 3 { 0.05 } else { 0.25 })
+    if t.can_raise() && (strong > value + again || x < bluff && t.raises < 2) {
+        let shove = role == 3 && x < 0.08
+        let to = if shove { t.max_to() } else { t.high + std.num.max((size * (t.pot + t.to_call()).to_f32()).to_i32(), BB) }
+        return (.Raise, to)
+    }
+    if t.to_call() == 0 { return (.Check, 0) }
+    let enough = if role == 2 { eq > price * 0.6 || strong > stay } else { strong > stay + again && eq > price }
+    if enough { (.Call, 0) } else { (.Fold, 0) }
+}
+
+@derive(Copy)
+struct SessionResult {
+    total: f32
+    early: f32
+    adapted: f32
+    post_shift: f32
+    arch_hits: u64
+    arch_checked: u64
+}
+
+priv fn run_one_session(use_opp_v2: bool, use_xctrl: bool, use_bdamp: bool, hands_n: u64, seed: u64) -> SessionResult {
+    let eng = svan.engine.Engine.new()
+    eng.patience_ms = 0
+    eng.round = svan.engine.Effort { boards: 16, samples: 240, runs: 4 }
+    eng.set_opp_v2(use_opp_v2)
+    eng.set_exploit_ctrl(use_xctrl)
+    if use_bdamp { eng.set_bluff_damp(svan.engine.BLUFF_DAMP_DEFAULT) }
+    let names: [str; 6] = ["hero", "persist-rock", "persist-caller", "persist-maniac", "persist-trapper", "persist-shifter"]
+    let deals = svan.poker.Rng.new(seed)
+    let half = hands_n / 2
+    let early_cut = std.num.min(40u64, half)
+    let early_sum: f64 = 0.0
+    let adapt_sum: f64 = 0.0
+    let shift_sum: f64 = 0.0
+    for n in 0..hands_n {
+        let r = svan.poker.Rng.new(deals.next())
+        let deck: [u8; 52] = [0u8; 52]
+        for i in 0..52u64 { deck[i] = i.to_u8() }
+        for i in 0..17u64 {
+            let j = i + r.below(52 - i)
+            let c = deck[i]; deck[i] = deck[j]; deck[j] = c
+        }
+        let button = n % 6
+        let posts: [i32; 6] = [0i32; 6]
+        posts[(button + 1) % 6] = BB / 2
+        posts[(button + 2) % 6] = BB
+        let stacks: [i32; 6] = [STACK; 6]
+        let t = svan.poker.Table.deal(stacks[0..6], posts[0..6], button, BB)
+        let acts: Vec<svan.api.Act> = []
+        let dice: [svan.poker.Rng; 6] = [r; 6]
+        for i in 0..6u64 { dice[i] = svan.poker.Rng.new(r.next()) }
+        loop {
+            if t.won_early() { break }
+            let i = t.actor
+            if i == t.n {
+                if t.street == 3 || t.active_count() <= 1 { break }
+                t.next_street()
+                continue
+            }
+            let board_len: u64 = if t.street == 0 { 0 } else { t.street + 2 }
+            let board_v: Vec<u8> = []
+            for c in 0..board_len { board_v.push(deck[c]) }
+            let kind = svan.api.Kind.Check
+            let to: i32 = 0
+            if i == 0 {
+                let ps: Vec<svan.api.Player> = []
+                for s in 0..6u64 { ps.push(svan.api.Player { seat: s.to_u8(), name: names[s].clone(), stack: STACK.to_i64(), post: posts[s].to_i64() }) }
+                let spot = svan.api.Spot {
+                    hero: 0, button: button.to_u8(), big_blind: BB.to_i64(), players: ps,
+                    hole: [deck[5], deck[6]], board: board_v, acts: acts.clone(),
+                    call: t.to_call().to_i64(),
+                    min_raise_to: if t.can_raise() { t.min_to().to_i64() } else { 0 },
+                    max_raise_to: if t.can_raise() { t.max_to().to_i64() } else { 0 },
+                }
+                match eng.decide(spot) {
+                    .Fold => { kind = .Fold; to = 0 }
+                    .Check => { kind = .Check; to = 0 }
+                    .Call => { kind = .Call; to = 0 }
+                    .RaiseTo(v) => { kind = .Raise; to = v.to_i32() }
+                }
+            } else {
+                let cards = svan.poker.set_of([deck[5 + i * 2], deck[6 + i * 2]])
+                let bmask = svan.poker.set_of(board_v.view_of())
+                let mv = opp_move(i, n, half, t, cards, bmask, mut dice[i])
+                kind = mv.0; to = mv.1
+            }
+            let before = t.stack[i]
+            let street = t.street.to_u8()
+            let ak = if kind is .Fold && t.to_call() == 0 { svan.api.Kind.Check } else { kind }
+            if ak is .Fold { t.fold() } else if ak is .Raise { t.raise_to(to) } else { t.call() }
+            acts.push(svan.api.Act { seat: i.to_u8(), street, kind: ak, added: (before - t.stack[i]).to_i64() })
+        }
+        let board_len: u64 = if t.street == 0 { 0 } else { t.street + 2 }
+        let board_v: Vec<u8> = []
+        for c in 0..board_len { board_v.push(deck[c]) }
+        let paid: [f32; 6] = [0.0f32; 6]
+        let runs: u64 = if board_len == 5 || t.won_early() { 1 } else { 64 }
+        for _ in 0..runs {
+            let bmask = svan.poker.set_of(board_v.view_of())
+            let used = bmask
+            for s in 0..6u64 { used |= svan.poker.set_of([deck[5 + s * 2], deck[6 + s * 2]]) }
+            while !t.won_early() && bmask.popcount() < 5 { bmask |= fresh_card(mut used, mut r) }
+            let val: [u32; 6] = [0u32; 6]
+            for s in 0..6u64 { if t.live(s) && !t.won_early() { val[s] = svan.poker.evaluate(bmask | svan.poker.set_of([deck[5 + s * 2], deck[6 + s * 2]])) } }
+            let p = t.payout(val)
+            for s in 0..6u64 { paid[s] += p[s].to_f32() / runs.to_f32() }
+        }
+        let won = (paid[0] - t.total_in[0].to_f32()).to_f64()
+        if n < early_cut { early_sum += won }
+        else if n < half { adapt_sum += won }
+        else { shift_sum += won }
+        let ps: Vec<svan.api.Player> = []
+        let shown: Vec<svan.api.Shown> = []
+        let winners: Vec<u8> = []
+        for s in 0..6u64 {
+            ps.push(svan.api.Player { seat: s.to_u8(), name: names[s].clone(), stack: STACK.to_i64(), post: posts[s].to_i64() })
+            if t.live(s) && !t.won_early() { shown.push(svan.api.Shown { seat: s.to_u8(), cards: [deck[5 + s * 2], deck[6 + s * 2]] }) }
+            if t.live(s) && paid[s] > 0.0 { winners.push(s.to_u8()) }
+        }
+        eng.learn(svan.api.Record { button: button.to_u8(), big_blind: BB.to_i64(), players: ps, board: board_v, acts, shown, winners })
+    }
+    let arch_hits: u64 = 0
+    if eng.belief_of("persist-rock").archetype.dominant == svan.engine.ARCH_NIT_ROCK { arch_hits += 1 }
+    if eng.belief_of("persist-caller").archetype.dominant == svan.engine.ARCH_LOOSE_STATION { arch_hits += 1 }
+    if eng.belief_of("persist-maniac").archetype.dominant == svan.engine.ARCH_MANIAC_LAG { arch_hits += 1 }
+    let tot = (early_sum + adapt_sum + shift_sum).to_f32()
+    SessionResult { total: tot, early: early_sum.to_f32(), adapted: adapt_sum.to_f32(), post_shift: shift_sum.to_f32(), arch_hits, arch_checked: 3 }
+}
+
+/// Flags selecting challenger capabilities in `run_sessions`.
+@derive(Copy, Eq, Show)
+pub struct SessionFlags {
+    pub xctrl: bool = false
+    pub bdamp: bool = false
+}
+
+/// Runs paired persistent-identity sessions (`cand` minus incumbent) across all cores.
+pub fn run_sessions(sessions: u64, hands_per_session: u64, seed: u64, flags: SessionFlags = SessionFlags {}) -> SessionReport needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = []
+    for i in 0..sessions { jobs.push(seed * 10000 + i) }
+    let pairs = std.tasks.par_map_dynamic(jobs, 1, { s =>
+        let a = run_one_session(true, flags.xctrl, flags.bdamp, hands_per_session, s)
+        let b = run_one_session(false, false, false, hands_per_session, s)
+        (a, b)
+    })
+    let d_all: Vec<f32> = []
+    let d_early: Vec<f32> = []
+    let d_adapt: Vec<f32> = []
+    let d_shift: Vec<f32> = []
+    let hits: u64 = 0
+    let checked: u64 = 0
+    for p in pairs {
+        d_all.push(p.0.total - p.1.total)
+        d_early.push(p.0.early - p.1.early)
+        d_adapt.push(p.0.adapted - p.1.adapted)
+        d_shift.push(p.0.post_shift - p.1.post_shift)
+        hits += p.0.arch_hits
+        checked += p.0.arch_checked
+    }
+    SessionReport {
+        sessions, hands_per_session,
+        overall: svan.sim.compare.judge(d_all),
+        early: svan.sim.compare.judge(d_early),
+        adapted: svan.sim.compare.judge(d_adapt),
+        post_shift: svan.sim.compare.judge(d_shift),
+        arch_correct: hits, arch_total: checked,
+    }
+}
+
+priv fn fmt_bins_json(r: PredictReport) -> str {
+    let parts: Vec<str> = []
+    for k in 0..10u64 {
+        let c = r.bin_count[k]
+        let mp = if c > 0.0 { r.bin_prob[k] / c } else { 0.0 }
+        let mh = if c > 0.0 { r.bin_hit[k] / c } else { 0.0 }
+        parts.push("{\"bin\":$k,\"count\":${c.to_i64()},\"pred\":${mp.to_f32()},\"actual\":${mh.to_f32()}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn fmt_predict_json(base: PredictReport, v2: PredictReport) -> str {
+    let archs: Vec<str> = []
+    for k in 0..6u64 { archs.push("\"${svan.engine.ARCH_NAMES[k]}\":${v2.arch_counts[k]}") }
+    "{\"kind\":\"opp_bench_predict\",\"decisions\":${v2.decisions},\"held_out_players\":${v2.held_out_players},\"baseline\":{\"log_loss\":${base.log_loss.to_f32()},\"brier\":${base.brier.to_f32()},\"ece\":${base.ece.to_f32()},\"showdown_cal_err\":${base.showdown_cal_err.to_f32()},\"reliability\":${fmt_bins_json(base)}},\"opp_v2\":{\"log_loss\":${v2.log_loss.to_f32()},\"brier\":${v2.brier.to_f32()},\"ece\":${v2.ece.to_f32()},\"showdown_cal_err\":${v2.showdown_cal_err.to_f32()},\"ood_normal\":${v2.ood_normal.to_f32()},\"ood_surprise\":${v2.ood_surprise.to_f32()},\"reliability\":${fmt_bins_json(v2)}},\"archetypes\":{${std.text.join(archs, ",")}}}\n"
+}
+
+priv fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out("usage: opp_bench predict HANDS MODELS [--json OUT] | sessions N HANDS SEED [--json OUT]\n")?
+        return
+    }
+    let json_out: Option<str> = .None
+    for i in 0..args.len() {
+        if args[i] == "--json" && i + 1 < args.len() { json_out = .Some(args[i + 1].clone()) }
+    }
+    if args[0] == "predict" && args.len() >= 3 {
+        let hands = svan.sim.train.load_hands_file(args[1])?
+        let b = svan.sim.arena.load_brain("${args[2]}/policy.net")?
+        let base = eval_predict(b, hands, false)
+        let v2 = eval_predict(b, hands, true)
+        std.sys.Stdio.write_out("opp_bench predict (${v2.decisions} decisions, ${v2.held_out_players} held-out players):\n")?
+        std.sys.Stdio.write_out("  baseline: log_loss=${base.log_loss.to_f32()} brier=${base.brier.to_f32()} ece=${base.ece.to_f32()} sd_err=${base.showdown_cal_err.to_f32()}\n")?
+        std.sys.Stdio.write_out("  opp_v2:   log_loss=${v2.log_loss.to_f32()} brier=${v2.brier.to_f32()} ece=${v2.ece.to_f32()} sd_err=${v2.showdown_cal_err.to_f32()} ood_norm=${v2.ood_normal.to_f32()} ood_surp=${v2.ood_surprise.to_f32()}\n")?
+        if json_out is .Some(path) { std.sys.Fs.write(path, std.bytes.of_str(fmt_predict_json(base, v2)))? }
+        return
+    }
+    if args[0] == "sessions" && args.len() >= 4 {
+        let n = std.num.parse_u64(args[1]) ?? 32
+        let h = std.num.parse_u64(args[2]) ?? 120
+        let seed = std.num.parse_u64(args[3]) ?? 1
+        let flags = SessionFlags {}
+        for i in 4..args.len() {
+            if args[i] == "xctrl" { flags.xctrl = true }
+            if args[i] == "bdamp" { flags.bdamp = true }
+        }
+        let rep = run_sessions(n, h, seed, flags)
+        std.sys.Stdio.write_out("opp_bench sessions ($n x $h hands, seed $seed, opp_v2 minus incumbent):\n")?
+        std.sys.Stdio.write_out("  overall:    ${rep.overall.mean.to_f32()} chips/session (95% CI ${rep.overall.low.to_f32()}..${rep.overall.high.to_f32()})\n")?
+        std.sys.Stdio.write_out("  early:      ${rep.early.mean.to_f32()} (${rep.early.low.to_f32()}..${rep.early.high.to_f32()})\n")?
+        std.sys.Stdio.write_out("  adapted:    ${rep.adapted.mean.to_f32()} (${rep.adapted.low.to_f32()}..${rep.adapted.high.to_f32()})\n")?
+        std.sys.Stdio.write_out("  post_shift: ${rep.post_shift.mean.to_f32()} (${rep.post_shift.low.to_f32()}..${rep.post_shift.high.to_f32()})\n")?
+        std.sys.Stdio.write_out("  archetype recovery: ${rep.arch_correct}/${rep.arch_total}\n")?
+        if json_out is .Some(path) {
+            let j = "{\"kind\":\"opp_bench_sessions\",\"sessions\":$n,\"hands\":$h,\"seed\":$seed,\"overall_mean\":${rep.overall.mean.to_f32()},\"overall_ci\":[${rep.overall.low.to_f32()},${rep.overall.high.to_f32()}],\"early_mean\":${rep.early.mean.to_f32()},\"early_ci\":[${rep.early.low.to_f32()},${rep.early.high.to_f32()}],\"adapted_mean\":${rep.adapted.mean.to_f32()},\"adapted_ci\":[${rep.adapted.low.to_f32()},${rep.adapted.high.to_f32()}],\"post_shift_mean\":${rep.post_shift.mean.to_f32()},\"post_shift_ci\":[${rep.post_shift.low.to_f32()},${rep.post_shift.high.to_f32()}],\"arch_correct\":${rep.arch_correct},\"arch_total\":${rep.arch_total}}\n"
+            std.sys.Fs.write(path, std.bytes.of_str(j))?
+        }
+        return
+    }
+    std.sys.Stdio.write_out("usage: opp_bench predict HANDS MODELS [--json OUT] | sessions N HANDS SEED [--json OUT]\n")?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}

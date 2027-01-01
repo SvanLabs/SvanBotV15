@@ -31,6 +31,8 @@ address without a row here, or a row without an address, fails the check.
 | GET | `/api/doors` | Owner | Who came in, what the buttons did, and the incidents | | `doors, since, incidents` |
 | GET | `/api/lab` | Owner | Nets, experiments and gates, as a job on the server left them; `null` without one | | `at, nets, experiments, gates` |
 | GET | `/api/incident-report` | Owner | Plain-text summary of open incidents, machine headroom and health for analysis | | text |
+| GET | `/api/fixes` | Owner | Copyable fix prompts built deterministically from health, incidents and the lab report | | `at, prompts` |
+| GET | `/api/experiments` | Owner | Pre-registered experiments with status, chip delta, 95% CI and evidence links (written atomically by the daily job from the ledger); `[]` before the first write | | array of experiment rows |
 | GET | `/api/setup` | Owner | Detected CPU/RAM, Gentle & Dedicated tuning recommendations, saved `setup.env`, configured bot names (never keys), data file sizes, network endpoints, telemetry status, and `svanbot-paths.txt` location | | `specs, gentle, dedicated, saved, bots, data_dir, keys_path, paths_file, data_files, endpoints, telemetry, preserved_note` |
 | POST | `/setup` | Owner | Saves auto-tuning settings to `<data>/setup.env`, ensures `svanbot-paths.txt` exists, and optionally appends a bot key | form `profile, workers, atlas, buy_in, bot_name, bot_key` | 200 with updated setup JSON; 400 on invalid input |
 | POST | `/update` | Owner | Updates | form `act` = `install`, `back`, `auto` or `manual`; `id` of a version | 202; 409 when it can't be done now |

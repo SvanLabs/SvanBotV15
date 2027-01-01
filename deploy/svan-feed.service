@@ -1,0 +1,12 @@
+[Unit]
+Description=SvanBot V15 Blood-native candidate self-training feed (disabled by default)
+
+[Service]
+Type=oneshot
+Nice=10
+# Reads ONLY copied live hand logs into target/candidates/<stamp>/. Never edits models/ or bots.
+# Adjust LIVE_DIR and UNTIL_EPOCH before enabling.
+ExecStart=/bin/sh -c 'cd "%h/svan-offer" && export PATH="%h/.blood/bin:$$PATH" && stamp=$$(date -u +%%Y%%m%%dT%%H%%M%%SZ) && blood run --release svan.sim.feed.main -- --live "%h/work/live-hands" --old "data/hands.jsonl" --models models --out "target/candidates/$$stamp" --until "$$(cat target/candidates/.until 2>/dev/null || echo 0)" --min-new 2000'
+
+[Install]
+WantedBy=default.target

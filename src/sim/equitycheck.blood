@@ -85,7 +85,7 @@ fn run_choose(b: svan.engine.Brain) -> str {
                 let tr = svan.engine.traits(street, best, now, 48u8, 44u8)
                 for facing in [false, true] {
                     for can_raise in [false, true] {
-                        let p = svan.engine.choose(curve, tr, facing, can_raise)
+                        let p = svan.engine.choose(curve, tr, svan.engine.Allowed { can_fold: facing, can_raise })
                         let f: u64 = if facing { 1 } else { 0 }
                         let cr: u64 = if can_raise { 1 } else { 0 }
                         out.push("P $idx $f $cr")
@@ -106,7 +106,7 @@ fn run_choose(b: svan.engine.Brain) -> str {
     tr_ex[0] = 1.0
     for facing in [false, true] {
         for can_raise in [false, true] {
-            let p = svan.engine.choose(extreme, tr_ex, facing, can_raise)
+            let p = svan.engine.choose(extreme, tr_ex, svan.engine.Allowed { can_fold: facing, can_raise })
             let f: u64 = if facing { 1 } else { 0 }
             let cr: u64 = if can_raise { 1 } else { 0 }
             out.push("P $idx $f $cr")

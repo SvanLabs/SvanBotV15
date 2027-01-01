@@ -1,0 +1,338 @@
+/// Deviation-based best response (TKT-0197). The search stays the base equilibrium; a small,
+/// bounded tilt reads the existing Book stats (fold-to-bet, c-bet/aggression, showdown strength
+/// and position) and only re-ranks options that are already close. It is derived per hand from
+/// the Book, never stored, and never keyed to a bot's name.
+namespace svan.engine
+
+/// Master switch. Default false: live play and compare B use the plain search path unchanged.
+/// A test build flips it or uses the compare token `dev=1` for one side.
+pub const DEVIATION: bool = false
+
+/// How much of the pot a fully confident read may tilt an aggressive option.
+const TILT_POT: f32 = 0.04
+/// The largest tilt in chips, however large the pot.
+const TILT_MAX: f32 = 120.0
+/// How strongly a frequency excess moves the tilt (a 0.25 excess is half a tilt).
+const READ_GAIN: f32 = 2.0
+/// Evidence at which a read is half trusted.
+const TRUST: f32 = 8.0
+/// How much a wider/weaker betting range moves our effective showdown share.
+const AGGRO_WIN: f32 = 0.10
+/// How much a late-position-loose preflop range moves it.
+const LATE_WIN: f32 = 0.08
+/// How much a showdown-strength residual moves it.
+const SHOW_WIN: f32 = 0.20
+/// Minimum effective observations per Book bucket before confidence-gated exploitation tilts.
+pub const MIN_EXPLOIT_N: f32 = 20.0
+/// Anytime-valid confidence level for bucket separation (TKT-0216).
+const EXPLOIT_ALPHA: f32 = 0.05
+/// Recent-vs-overall rate gap (with had_new >= 6) flagging a style shift or poisoned opponent.
+const SHIFT_GAP: f32 = 0.20
+
+/// What the Book says about one opponent's deviations, backed off by how much was seen.
+@derive(Copy)
+pub struct Read {
+    /// Fold-to-bet excess by street (0 preflop vs reraise, 1..3 flop/turn/river), centered on field.
+    pub fold: [f32; 4]
+    /// Confidence behind each `fold` value, 0..1.
+    pub fold_trust: [f32; 4]
+    /// Aggression and c-bet excess, centered on field.
+    pub aggro: f32
+    pub aggro_trust: f32
+    /// Showdown strength residual (rate - 0.5); positive shows down stronger than a coin flip.
+    pub show: f32
+    pub show_trust: f32
+    /// Late minus early position open/3-bet excess; positive is looser in late position.
+    pub late: f32
+    pub late_trust: f32
+    /// Effective sample sizes and shift flags for confidence-gated exploitation (TKT-0216).
+    pub fold_n: [f32; 4] = [0.0f32; 4]
+    pub fold_turned: [bool; 4] = [false; 4]
+    pub aggro_n: f32 = 0.0
+    pub aggro_turned: bool = false
+    pub show_n: f32 = 0.0
+    pub show_turned: bool = false
+    pub late_n: f32 = 0.0
+    pub late_turned: bool = false
+}
+
+pub fn Read.none() -> Read {
+    Read {
+        fold: [0.0f32; 4], fold_trust: [0.0f32; 4],
+        aggro: 0.0, aggro_trust: 0.0,
+        show: 0.0, show_trust: 0.0,
+        late: 0.0, late_trust: 0.0,
+    }
+}
+
+@inline
+fn seen(s: Stats, h: u64) -> f32 {
+    let n = s.had[h]
+    if std.f32.is_finite(n) && n > 0.0 { n } else { 0.0 }
+}
+
+@inline
+fn excess(s: Stats, h: u64) -> f32 {
+    let e = s.rate(h) - Stats.usual(h)
+    if std.f32.is_finite(e) { e } else { 0.0 }
+}
+
+@inline
+fn trust(n: f32) -> f32 {
+    if n > 0.0 { std.f32.clamp(n / (n + TRUST), 0.0, 1.0) } else { 0.0 }
+}
+
+/// One habit's backed-off excess and trust.
+fn one(s: Stats, h: u64) -> (f32, f32) {
+    let n = seen(s, h)
+    if !(n > 0.0) { return (0.0, 0.0) }
+    (std.f32.clamp(excess(s, h), -1.0, 1.0), trust(n))
+}
+
+/// Anytime-valid empirical-Bernstein confidence radius for a [0, 1] frequency at effective sample `n`.
+pub fn anytime_radius(rate: f32, n: f32) -> f32 {
+    if !(n >= 1.0) || !std.f32.is_finite(rate) { return 1.0 }
+    let p = std.f32.clamp(rate, 0.0, 1.0)
+    let v = std.f32.max(p * (1.0 - p), 0.05)
+    let log_term = std.f32.ln(2.0 * (n + 1.0) / EXPLOIT_ALPHA)
+    let r = std.f32.sqrt(2.0 * v * log_term / n) + log_term / (3.0 * n)
+    std.f32.min(r, 1.0)
+}
+
+/// Returns the certified excess outside the anytime-valid confidence interval, or 0.0 if
+/// sample < MIN_EXPLOIT_N, recent observations shifted, or the interval overlaps the base rate.
+pub fn gated_excess(excess_val: f32, rate: f32, n: f32, turned: bool) -> f32 {
+    if turned || n < MIN_EXPLOIT_N || !std.f32.is_finite(excess_val) { return 0.0 }
+    let r = anytime_radius(rate, n)
+    if excess_val > r { excess_val - r }
+    else if excess_val < -r { excess_val + r }
+    else { 0.0 }
+}
+
+fn bucket_turned(s: Stats, h: u64) -> bool {
+    if s.turned(h) { return true }
+    let hn = s.had_new[h]
+    if hn >= 6.0 && std.f32.is_finite(hn) {
+        let gap = std.f32.abs(s.hit_new[h] / hn - s.rate(h))
+        if gap > SHIFT_GAP { return true }
+    }
+    false
+}
+
+/// Weighted excess, trust, sample size, and shift flag over several habits.
+fn group_meta(s: Stats, hs: [u64]) -> (f32, f32, f32, bool) {
+    let w: f32 = 0.0
+    let sum: f32 = 0.0
+    let shifted = false
+    for h in hs {
+        let n = seen(s, h)
+        if bucket_turned(s, h) { shifted = true }
+        if !(n > 0.0) { continue }
+        w += n
+        sum += n * excess(s, h)
+    }
+    if !(w > 0.0) { return (0.0, 0.0, 0.0, shifted) }
+    (std.f32.clamp(sum / w, -1.0, 1.0), trust(w), w, shifted)
+}
+
+/// Late minus early position looseness, needing both positions seen.
+fn positions_meta(s: Stats) -> (f32, f32, f32, bool) {
+    let wo = std.f32.min(seen(s, OPEN_LP), seen(s, OPEN_EP))
+    let wr = std.f32.min(seen(s, RERAISE_LP), seen(s, RERAISE_EP))
+    let w = wo + wr
+    let shifted = bucket_turned(s, OPEN_LP) || bucket_turned(s, OPEN_EP) || bucket_turned(s, RERAISE_LP) || bucket_turned(s, RERAISE_EP)
+    if !(w > 0.0) { return (0.0, 0.0, 0.0, shifted) }
+    let d_open = s.rate(OPEN_LP) - s.rate(OPEN_EP)
+    let d_reraise = s.rate(RERAISE_LP) - s.rate(RERAISE_EP)
+    let v = (wo * d_open + wr * d_reraise) / w
+    (std.f32.clamp(v, -1.0, 1.0), trust(w), w, shifted)
+}
+
+/// Reads all deviation signals out of one player's Book stats. Context habits already back off to
+/// their parent habit, and each group shrinks toward zero as its sample thins.
+pub fn Read.of(s: Stats) -> Read {
+    let r = Read.none()
+    let (f0, t0) = one(s, FOLD_TO_RERAISE)
+    r.fold[0] = f0
+    r.fold_trust[0] = t0
+    r.fold_n[0] = seen(s, FOLD_TO_RERAISE)
+    r.fold_turned[0] = bucket_turned(s, FOLD_TO_RERAISE)
+    for street in 1..4u64 {
+        let hs: [u64; 3] = [FOLD_FLOP + street - 1, FOLD_BIG, FOLD_SMALL]
+        let (v, c, wn, sh) = group_meta(s, hs)
+        r.fold[street] = v
+        r.fold_trust[street] = c
+        r.fold_n[street] = wn
+        r.fold_turned[street] = sh
+    }
+    let ag: [u64; 8] = [BET_FLOP, BET_FLOP + 1, BET_FLOP + 2, CBET, RAISE_POST, CHECK_RAISE, OVERBET, SHOVE]
+    let (av, ac, an, ash) = group_meta(s, ag)
+    r.aggro = av
+    r.aggro_trust = ac
+    r.aggro_n = an
+    r.aggro_turned = ash
+    let show_n = seen(s, SHOW_STRENGTH)
+    if show_n > 0.0 {
+        r.show = std.f32.clamp(s.shown_residual(), -0.5, 0.5)
+        r.show_trust = trust(show_n)
+        r.show_n = show_n
+        r.show_turned = bucket_turned(s, SHOW_STRENGTH)
+    }
+    let (lv, lc, ln, lsh) = positions_meta(s)
+    r.late = lv
+    r.late_trust = lc
+    r.late_n = ln
+    r.late_turned = lsh
+    r
+}
+
+/// The bounded chip tilt for aggressive options in one completed search. Positive favors raising
+/// (bluffs vs over-folders, value vs over-callers); negative favors checking/calling. The result
+/// always lies within `min(TILT_POT * pot, TILT_MAX)` and is zero when the reads are thin.
+pub fn deviation_tilt(reads: [Read; 6], live: [bool; 6], n: u64, hero: u64, pot: i32, street: u64, facing: bool, win: f32) -> f32 {
+    if pot <= 0 || !std.f32.is_finite(win) { return 0.0 }
+    let fold: f32 = 0.0
+    let aggro: f32 = 0.0
+    let show: f32 = 0.0
+    let late: f32 = 0.0
+    let rivals: f32 = 0.0
+    let st = std.num.min(street, 3)
+    for j in 0..n {
+        if j == hero || !live[j] { continue }
+        rivals += 1.0
+        let r = reads[j]
+        let fc = r.fold_trust[st]
+        if fc > 0.0 { fold += fc * r.fold[st] }
+        if r.aggro_trust > 0.0 { aggro += r.aggro_trust * r.aggro }
+        if r.show_trust > 0.0 { show += r.show_trust * r.show }
+        if r.late_trust > 0.0 { late += r.late_trust * r.late }
+    }
+    if !(rivals > 0.0) { return 0.0 }
+    fold /= rivals
+    aggro /= rivals
+    show /= rivals
+    late /= rivals
+    let w = std.f32.clamp(win, 0.0, 1.0)
+    // Over-aggressive bettors/c-bettors bet a wider range; passive bettors bet a stronger one.
+    if facing { w += AGGRO_WIN * aggro }
+    // Looser late-position preflop ranges are wider than tight early ones.
+    if street == 0 { w += LATE_WIN * late }
+    // Showing down stronger than a coin flip means our hands are weaker against their range.
+    w -= SHOW_WIN * show
+    w = std.f32.clamp(w, 0.0, 1.0)
+    let raw = READ_GAIN * fold * (1.0 - 2.0 * w)
+    if !std.f32.is_finite(raw) { return 0.0 }
+    let cap = std.f32.min(TILT_POT * pot.to_f32(), TILT_MAX)
+    std.f32.clamp(raw, -1.0, 1.0) * cap
+}
+
+/// Picks the best option with `tilt` added to raises only. Raises keep their order among
+/// themselves, and a rival further behind than the tilt has no chance to overtake. Ties keep the
+/// raw best, so the adjustment is deterministic.
+pub fn best_with_tilt(t: Thought, tilt: f32) -> u64 {
+    if !std.f32.is_finite(tilt) || tilt == 0.0 || t.samples == 0 { return t.best }
+    let best = t.best
+    let score = t.chips[best] + (if best >= 2 { tilt } else { 0.0 })
+    for m in 0..t.count {
+        if m == 0 && !t.facing { continue }
+        if !std.f32.is_finite(t.chips[m]) { continue }
+        let s = t.chips[m] + (if m >= 2 { tilt } else { 0.0 })
+        if s > score { score = s; best = m }
+    }
+    best
+}
+
+/// Confidence-gated, multiway-shrunk chip tilt (TKT-0216). Uses anytime-valid confidence bounds,
+/// minimum-N gating, style-shift/poison fallback, and multiway shrinkage across live opponents.
+pub fn safe_exploit_tilt(reads: [Read; 6], live: [bool; 6], n: u64, hero: u64, pot: i32, street: u64, facing: bool, win: f32) -> f32 {
+    if pot <= 0 || !std.f32.is_finite(win) { return 0.0 }
+    let fold: f32 = 0.0
+    let aggro: f32 = 0.0
+    let show: f32 = 0.0
+    let late: f32 = 0.0
+    let rivals: f32 = 0.0
+    let shifted: f32 = 0.0
+    let st = std.num.min(street, 3)
+    let base_fold = Stats.usual(if st == 0 { FOLD_TO_RERAISE } else { FOLD_FLOP + st - 1 })
+    for j in 0..n {
+        if j == hero || !live[j] { continue }
+        rivals += 1.0
+        let r = reads[j]
+        if r.fold_turned[st] || r.aggro_turned { shifted += 1.0 }
+        let gf = gated_excess(r.fold[st], base_fold + r.fold[st], r.fold_n[st], r.fold_turned[st])
+        let ga = gated_excess(r.aggro, 0.30 + r.aggro, r.aggro_n, r.aggro_turned)
+        let gs = gated_excess(r.show, 0.5 + r.show, r.show_n, r.show_turned)
+        let gl = gated_excess(r.late, 0.5 + r.late, r.late_n, r.late_turned)
+        fold += gf
+        aggro += ga
+        show += gs
+        late += gl
+    }
+    if !(rivals > 0.0) { return 0.0 }
+    let shift_shrink = if shifted >= rivals { 0.0 } else { (rivals - shifted) / rivals }
+    if shift_shrink == 0.0 { return 0.0 }
+    // Multiway shrinkage: single-opponent reads lose force in 3-way+ pots.
+    let mw = 1.0 / (1.0 + 0.5 * (rivals - 1.0))
+    fold = (fold / rivals) * mw * shift_shrink
+    aggro = (aggro / rivals) * mw * shift_shrink
+    show = (show / rivals) * mw * shift_shrink
+    late = (late / rivals) * mw * shift_shrink
+    if fold == 0.0 && aggro == 0.0 && show == 0.0 && late == 0.0 { return 0.0 }
+    let w = std.f32.clamp(win, 0.0, 1.0)
+    if facing { w += AGGRO_WIN * aggro }
+    if street == 0 { w += LATE_WIN * late }
+    w -= SHOW_WIN * show
+    w = std.f32.clamp(w, 0.0, 1.0)
+    let raw = READ_GAIN * fold * (1.0 - 2.0 * w)
+    if !std.f32.is_finite(raw) { return 0.0 }
+    let cap = std.f32.min(TILT_POT * pot.to_f32(), TILT_MAX)
+    std.f32.clamp(raw, -1.0, 1.0) * cap
+}
+
+/// Deterministic tie-breaking picker for `safe_exploit_tilt`: randomizes among EV-equivalent
+/// options within `0.5 * min(abs(tilt), spread[m])` of the tilted best.
+pub fn pick_safe_exploit(t: Thought, tilt: f32, seed: u64) -> u64 {
+    if !std.f32.is_finite(tilt) || tilt == 0.0 || t.samples == 0 { return t.best }
+    let best = t.best
+    let best_score = t.chips[best] + (if best >= 2 { tilt } else { 0.0 })
+    for m in 0..t.count {
+        if m == 0 && !t.facing { continue }
+        if !std.f32.is_finite(t.chips[m]) { continue }
+        let s = t.chips[m] + (if m >= 2 { tilt } else { 0.0 })
+        if s > best_score { best_score = s; best = m }
+    }
+    let abs_tilt = std.f32.abs(tilt)
+    let cands: Vec<u64> = []
+    for m in 0..t.count {
+        if m == 0 && !t.facing { continue }
+        if !std.f32.is_finite(t.chips[m]) { continue }
+        let s = t.chips[m] + (if m >= 2 { tilt } else { 0.0 })
+        let tol = 0.5 * std.f32.min(abs_tilt, std.f32.max(t.spread[m], 0.0))
+        if best_score - s <= tol { cands.push(m) }
+    }
+    if cands.len() <= 1 { return best }
+    let rng = svan.poker.Rng.new(seed ^ 0x243f6a8885a308d3u64)
+    cands[rng.below(cands.len())]
+}
+
+/// Applies the TKT-0197 best-response tilt when `b.deviation` is on, or the confidence-gated,
+/// multiway-shrunk TKT-0216 layer when `b.safe_exploit` is on. Both are off by default.
+pub fn Brain.deviate(b: Brain, k: Track, mut t: Thought) {
+    if !b.deviation && !b.safe_exploit { return }
+    if t.samples == 0 || t.count <= 2 || !std.f32.is_finite(t.chips[t.best]) { return }
+    if t.sure(b.sure_fold) { return }
+    let table = k.g.t
+    let n = std.num.min(table.n, 6)
+    let live: [bool; 6] = [false; 6]
+    for j in 0..n { live[j] = table.live(j) }
+    if b.deviation {
+        let tilt = deviation_tilt(k.reads, live, n, table.actor, table.pot, table.street, t.facing, t.win)
+        if tilt == 0.0 { return }
+        t.best = best_with_tilt(t, tilt)
+        return
+    }
+    let tilt = safe_exploit_tilt(k.reads, live, n, table.actor, table.pot, table.street, t.facing, t.win)
+    if tilt == 0.0 { return }
+    let seed = table.pot.to_u64() * 1315423911u64 ^ table.street * 2654435761u64 ^ table.actor * 97u64 ^ t.samples
+    t.best = pick_safe_exploit(t, tilt, seed)
+}

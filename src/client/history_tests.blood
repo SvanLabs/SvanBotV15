@@ -54,6 +54,20 @@ test "a line cut short by a power cut costs no other line" {
     }
 }
 
+test "history_append skips the tail scan when the caller proved the hand unseen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hands-me.jsonl"
+        let r = svan.api.Record { button: 0, big_blind: 20, players: [], board: [], acts: [], shown: [], winners: [] }
+        history_append(path, r, Source { id: "h1" }, true)?
+        history_append(path, r, Source { id: "h2" }, true)?
+        let lines = std.sys.Fs.read_text(path)?.lines()
+        assert lines.len() == 2 && lines[0].contains("\"h1\"") && lines[1].contains("\"h2\"")
+        assert saved_hand_ids(path, 10) == ["h1", "h2"]
+    }
+}
+
 test "saved_hand_ids reads unique tail ids, skips corrupt lines, handles missing file and tail cutoff" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("svan")?
@@ -67,9 +81,11 @@ test "saved_hand_ids reads unique tail ids, skips corrupt lines, handles missing
         history_append(path, r, Source { id: "h1" })?
         assert saved_hand_ids(path, 10) == ["h1", "h2"]
         assert saved_hand_ids(path, 1) == ["h2"]
-        let with_noise = "${std.sys.Fs.read_text(path)?}not json\n{\"id\":\"h3\"}\n"
-        std.sys.write_text(path, with_noise)?
-        assert saved_hand_ids(path, 10) == ["h1", "h2", "h3"]
+        // A hand written again counts as newest, so a small limit keeps it.
+        std.sys.write_text(path, "{\"id\":\"h1\"}\n{\"id\":\"h2\"}\n{\"id\":\"h1\"}\n")?
+        assert saved_hand_ids(path, 10) == ["h2", "h1"] && saved_hand_ids(path, 1) == ["h1"]
+        std.sys.write_text(path, "${std.sys.Fs.read_text(path)?}not json\n{\"id\":\"h3\"}\n")?
+        assert saved_hand_ids(path, 10) == ["h2", "h1", "h3"]
         // Exceed 256 KiB tail window so the read starts mid-line; first partial line is skipped.
         let big = "${dir.path()}/big.jsonl"
         let pad = std.bytes.Bytes.new()
@@ -79,5 +95,41 @@ test "saved_hand_ids reads unique tail ids, skips corrupt lines, handles missing
         pad.push_str("\"}\n{\"id\":\"keep-a\"}\n{\"id\":\"keep-b\"}\n")
         std.sys.write_text(big, pad.to_str()?)?
         assert saved_hand_ids(big, 10) == ["keep-a", "keep-b"]
+    }
+}
+
+test "saved ids ignore corrupt lines with an id and accept a whole trailing line" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hands-me.jsonl"
+        // A cut-off line still spells its id; it must not count as saved.
+        std.sys.write_text(path, "{\"id\":\"cut\",\"deal\":{\"btn\":\n{\"id\":\"whole\"}\n")?
+        assert saved_hand_ids(path, 10) == ["whole"]
+        let r = svan.api.Record { button: 0, big_blind: 20, players: [], board: [], acts: [], shown: [], winners: [] }
+        history_append(path, r, Source { id: "cut" })?
+        assert saved_hand_ids(path, 10) == ["whole", "cut"]
+        // A whole last line without its newline is a saved hand, not a reason to write it again.
+        let trailing = "${dir.path()}/trailing.jsonl"
+        std.sys.write_text(trailing, history_line(r, Source { id: "h1" }))?
+        history_append(trailing, r, Source { id: "h1" })?
+        assert std.sys.Fs.read_text(trailing)?.lines().len() == 1
+        history_append(trailing, r, Source { id: "h2" })?
+        let lines = std.sys.Fs.read_text(trailing)?.lines()
+        assert lines.len() == 2 && lines[0].contains("\"h1\"") && lines[1].contains("\"h2\"")
+    }
+}
+
+test "saved hand ids reach past a small tail window when the limit asks for more" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/big-ids.jsonl"
+        let pad = "x".repeat(900)
+        let text = ""
+        for i in 0..600u64 { text.push("{\"id\":\"h${i}\",\"pad\":\"$pad\"}\n") }
+        std.sys.write_text(path, text)?
+        let ids = saved_hand_ids(path, 512)
+        assert ids.len() == 512 && ids[0] == "h88" && ids[511] == "h599"
     }
 }

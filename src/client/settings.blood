@@ -20,7 +20,7 @@ priv fn words(line: str) -> Vec<str> {
 
 /// A bot's name is part of its file names across Linux, macOS and Windows.
 pub fn valid_bot_name(name: str) -> bool {
-    if name.is_empty() || name == "." || name == ".." { return false }
+    if name.is_empty() || name == "." || name == ".." || name.starts_with("#") || name.len() > 128 { return false }
     for b in std.bytes.of_str(name).view_of() {
         if b <= 32 || b == 127 || b == 47 || b == 92 || b == 58 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124 {
             return false
@@ -79,6 +79,7 @@ pub struct Typed {
     pub workers: str = "",
     pub atlas: str = "",
     pub data_dir: str = "",
+    pub models_dir: str = "",
     pub season: str = "",
     pub local: bool = false,
     pub wire: bool = false,
@@ -149,6 +150,9 @@ pub fn check_settings(t: Typed) -> Checked {
         }
     }
     let data_dir = or_default(t.data_dir, d.data_dir)
+    let models_trimmed = t.models_dir.trim()
+    let models_explicit = !models_trimmed.is_empty()
+    let models_dir = or_default(models_trimmed, d.models_dir)
     let season: u64 = if t.season.trim().is_empty() { 0 } else {
         try { std.num.parse_u64(t.season.trim())? } catch {
             std.Overflow { .. } | std.Malformed { .. } => {
@@ -157,5 +161,5 @@ pub fn check_settings(t: Typed) -> Checked {
             },
         }
     }
-    Checked { cfg: .Some(Settings { url, api, buy_in: chips, data_dir, local: t.local, wire: t.wire, workers: cores, atlas, season }), notes }
+    Checked { cfg: .Some(Settings { url, api, buy_in: chips, data_dir, models_dir, models_explicit, local: t.local, wire: t.wire, workers: cores, atlas, season }), notes }
 }

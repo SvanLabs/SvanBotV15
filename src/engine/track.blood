@@ -8,6 +8,10 @@ pub struct Brain {
     /// More opponent nets, each trained from another start. Each makes its own mistakes, so the
     /// mean of what they say is closer to the truth than any one of them.
     pub more: Vec<Policy> = []
+    /// Optional 72-input Policy72 opponent ensemble (default off; v1 64-input core + 8 Book v2
+    /// context habits). When `.None`, all paths use `policy`/`more` bit-identically.
+    pub p72: Option<Policy72> = .None
+    pub more72: Vec<Policy72> = []
     /// How we play the rest of an imagined hand. Learned by `svan.sim.improve`. Without it we
     /// weigh each of our later moves one step ahead, which is slower and plays worse.
     pub own: Option<Policy>
@@ -20,9 +24,52 @@ pub struct Brain {
     /// Solve the river with the CFR solver instead of the rollout (`solved.blood`). The live
     /// default follows SOLVE_RIVER; the simulator can switch it per side for a paired gate.
     pub solve_river: bool = SOLVE_RIVER
+    /// Tilt close options with the bounded Book deviation layer (`deviation.blood`). The live
+    /// default follows DEVIATION (off); the simulator's `dev=1` token turns it on for one side.
+    pub deviation: bool = DEVIATION
+    /// Confidence-gated, multiway-shrunk Book exploitation (`deviation.blood`, TKT-0216).
+    /// Default off; compare build token `exp=1` turns it on for one side only.
+    pub safe_exploit: bool = false
+    /// Shared-trunk scalar value head challenger (`value_head.blood`, TKT-0211).
+    /// Default off; compare build token `value=1` toggles it per side.
+    pub use_value_head: bool = false
+    /// Use the corrected 192-wide personal Lean push layout (`lean.blood`). Default follows
+    /// `LEAN_PUSH_LAYOUT_FIX`; compare build token `lean=1` turns it on for one side.
+    pub lean_layout: bool = LEAN_PUSH_LAYOUT_FIX
+    /// Compare fold with passive using the passive spread in `Thought.sure` (`search.blood`).
+    /// Default follows `SURE_FOLD_SPREAD`; compare build token `sure=1` turns it on for one side.
+    pub sure_fold: bool = SURE_FOLD_SPREAD
+    /// Use the corrected postflop IP/OOP feature order in `inputs` (`game.blood`). Default follows
+    /// `POSITION_FLAG_FIX`; compare build token `pos=1` turns it on for one side.
+    pub pos_fix: bool = POSITION_FLAG_FIX
+    /// Clamp sizing candidates up to the minimum legal raise in `Thought.open` (`search.blood`).
+    /// Default follows `CLAMP_RAISE_MIN`; compare build token `clamp=1` turns it on for one side.
+    pub clamp_min: bool = CLAMP_RAISE_MIN
     /// Use the gated EV/sizing candidate (`game.blood`). Default off; the simulator's `ev=1`
     /// token turns it on for one side only.
     pub ev_size_adjust: bool = false
+    /// Refine the best non-all-in raise with a local candidate-size search (`search.blood`).
+    /// Default off; the simulator's `dyn=1` token turns it on for one side only.
+    pub dynamic_size: bool = false
+    /// Shrink positive raise option worth by per-street IDEA-0044 calibration factors (`search.blood`).
+    /// Default off; compare build token `rshrink=1` turns it on for one side only.
+    pub rshrink: bool = false
+    /// TKT-0338: shrink positive raise option worth by the targeted 300bb+ deep factors
+    /// (`DEEP_RSHRINK_STREET` in `search.blood`). Default off; compare token `drshrink=1`.
+    pub deep_rshrink: bool = false
+    /// V15.0.10 M2: Opponent Intelligence V2 (hierarchical archetype prior + shift-aware Lean).
+    /// Default off; compare token `oppv2=1` enables it per side.
+    pub opp_v2: bool = false
+    /// V15.0.10 M3: Uncertainty-aware exploitative strategy controller (`exploit.blood`).
+    /// Default off; compare token `xctrl=1` enables it per side.
+    pub exploit_ctrl: bool = false
+    /// TKT-0294: Equity-gated fold-equity overestimation dampener on low-equity bluff raises
+    /// (`search.blood:apply_bluff_damp`). Extra opponent call rate `df` in `[0.0, 0.30]`; `0.0`
+    /// default off (0-ULP bit-identical). Compare token `bdamp=1` (`0.08`) or `bdamp=<f32>`.
+    pub bluff_damp: f32 = 0.0
+    /// Risk- and pace-adjusted table-worth/leave decision from `regime.blood` (TKT-0235).
+    /// Default off; the simulator's `regime=1` token turns it on for one side only.
+    pub regime: bool = REGIME
     /// With `more` nets: every imagined deal is played against one of them, in turn, instead of
     /// against their mean. An option then has to work against each.
     pub apart: bool = false
@@ -47,8 +94,14 @@ pub struct Track {
     /// A row of 1326 weights per player.
     pub weight: Vec<f32>
     pub looks: [[f32; 19]; 6]
+    /// Per-seat Book v2 context habits (`Stats.look_context()`), used when `Brain.p72` is set.
+    pub ctxs: [[f32; 8]; 6] = [[0.0f32; 8]; 6]
     /// Everyone's pushes, a `PUSH` each, or empty. See `lean.blood`.
     pub push: Vec<f32> = []
+    /// Deviation reads from the Book stats, one per seat. See `deviation.blood`.
+    pub reads: [Read; 6]
+    /// Unified Opponent Intelligence V2 beliefs per seat. See `opp_belief.blood`.
+    pub beliefs: [OpponentBelief; 6]
     /// How likely the last action was under the player's range. 0 until an action is seen.
     pub surprise: f32 = 0.0
     pub rng: svan.poker.Rng
@@ -58,15 +111,31 @@ pub fn Track.new(brain: Brain, t: svan.poker.Table, looks: [[f32; 19]; 6], seed:
     let best: Vec<f32> = Vec.filled(COMBOS, 0.0f32)
     brain.combos.before.shares(mut best)
     let now = best.clone()
+    let blank = Read.none()
     Track {
         g: Game.new(t), board: [], seen: 0, view: [0.0f32; 8], best: move best, now: move now,
-        weight: Vec.filled(COMBOS * t.n, 1.0f32), looks, rng: svan.poker.Rng.new(seed),
+        weight: Vec.filled(COMBOS * t.n, 1.0f32), looks, reads: [blank; 6], beliefs: unknown_beliefs(), rng: svan.poker.Rng.new(seed),
     }
 }
 
 /// Brings in what we know of the people at the table, one `Lean` each.
 pub fn Track.know(mut k: Track, leans: [Lean]) {
     k.push = pushes(leans)
+}
+
+/// Brings in the deviation reads of the people at the table (see `deviation.blood`).
+pub fn Track.know_reads(mut k: Track, reads: [Read; 6]) {
+    k.reads = reads
+}
+
+/// Brings in unified Opponent Intelligence V2 beliefs per seat (see `opp_belief.blood`).
+pub fn Track.know_beliefs(mut k: Track, move beliefs: [OpponentBelief; 6]) {
+    k.beliefs = move beliefs
+}
+
+/// Brings in per-seat Book v2 context habits (`Stats.look_context()`) for `Policy72`.
+pub fn Track.know_ctxs(mut k: Track, ctxs: [[f32; 8]; 6]) {
+    k.ctxs = ctxs
 }
 
 pub fn pushes(leans: [Lean]) -> Vec<f32> {
@@ -79,15 +148,80 @@ pub fn pushes(leans: [Lean]) -> Vec<f32> {
 @inline
 pub fn Brain.voices(b: Brain) -> u64 { 1 + b.more.len() }
 
+/// `curve` by one net alone, or by the mean for `ALL`, using `Policy72` when configured.
+@inline
+fn Brain.heard_ctx(b: Brain, voice: u64, g: Game, view: [f32; 8], look: [f32; 19], ctx: [f32; 8], push: [f32]) -> [f32; 192] {
+    if b.p72 is .Some(p0) {
+        if voice == ALL { return b.curve_ctx(g, view, look, ctx, push) }
+        let h1: [f32; 64] = [0.0f32; 64]
+        let h2: [f32; 48] = [0.0f32; 48]
+        let x72 = inputs72(g, view, look, ctx, b.pos_fix)
+        let curve = if voice == 0 || voice - 1 >= b.more72.len() { p0.run(x72, mut h1, mut h2) } else { b.more72[voice - 1].run(x72, mut h1, mut h2) }
+        lean_on(mut curve, push, g.t, b.lean_layout)
+        return curve
+    }
+    b.heard(voice, g, view, look, push)
+}
+
+/// The curves for the actor, using `Policy72` with `ctx` when `b.p72` is set.
+@inline
+pub fn Brain.curve_ctx(b: Brain, g: Game, view: [f32; 8], look: [f32; 19], ctx: [f32; 8], push: [f32]) -> [f32; 192] {
+    if b.p72.is_none() { return b.curve(g, view, look, push) }
+    let curve = b.field72(inputs(g, view, look, b.pos_fix), ctx)
+    lean_on(mut curve, push, g.t, b.lean_layout)
+    curve
+}
+
+/// What the nets for the field say, using `Policy72` + `ctx` when configured, else v1 `field`.
+@inline
+pub fn Brain.field72(b: Brain, x: [f32; 64], ctx: [f32; 8]) -> [f32; 192] {
+    let .Some(p0) = b.p72 else { return b.field(x) }
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let x72 = inputs72_of(x, ctx)
+    let out = p0.run(x72, mut h1, mut h2)
+    if b.more72.len() == 0 { return out }
+    for net in b.more72 {
+        let c = net.run(x72, mut h1, mut h2)
+        add192(mut out, c)
+    }
+    scale192(mut out, 1.0 / (b.more72.len() + 1).to_f32())
+    out
+}
+
+/// Mean opponent curve plus ensemble disagreement, using `Policy72` when configured.
+pub fn Brain.field72_with_spread(b: Brain, x: [f32; 64], ctx: [f32; 8]) -> ([f32; 192], f32) {
+    let .Some(p0) = b.p72 else { return b.field_with_spread(x) }
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let x72 = inputs72_of(x, ctx)
+    let c0 = p0.run(x72, mut h1, mut h2)
+    if b.more72.len() == 0 { return (c0, 0.0) }
+    let mean = c0
+    for net in b.more72 {
+        let c = net.run(x72, mut h1, mut h2)
+        add192(mut mean, c)
+    }
+    let total = (b.more72.len() + 1).to_f32()
+    scale192(mut mean, 1.0 / total)
+    let diff: f32 = 0.0
+    for k in 0..160u64 { diff += std.f32.abs(c0[k] - mean[k]) }
+    for net in b.more72 {
+        let c = net.run(x72, mut h1, mut h2)
+        for k in 0..160u64 { diff += std.f32.abs(c[k] - mean[k]) }
+    }
+    (mean, diff / (total * 160.0))
+}
+
 /// `curve` by one net alone, or by the mean for `ALL`.
 @inline
 fn Brain.heard(b: Brain, voice: u64, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 192] {
     if voice == ALL { return b.curve(g, view, look, push) }
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
-    let x = inputs(g, view, look)
+    let x = inputs(g, view, look, b.pos_fix)
     let curve = if voice == 0 { b.policy.run(x, mut h1, mut h2) } else { b.more[voice - 1].run(x, mut h1, mut h2) }
-    lean_on(mut curve, push, g.t)
+    lean_on(mut curve, push, g.t, b.lean_layout)
     curve
 }
 
@@ -95,8 +229,8 @@ fn Brain.heard(b: Brain, voice: u64, g: Game, view: [f32; 8], look: [f32; 19], p
 /// of the person on top.
 @inline
 pub fn Brain.curve(b: Brain, g: Game, view: [f32; 8], look: [f32; 19], push: [f32]) -> [f32; 192] {
-    let curve = b.field(inputs(g, view, look))
-    lean_on(mut curve, push, g.t)
+    let curve = b.field(inputs(g, view, look, b.pos_fix))
+    lean_on(mut curve, push, g.t, b.lean_layout)
     curve
 }
 
@@ -115,6 +249,30 @@ pub fn Brain.field(b: Brain, x: [f32; 64]) -> [f32; 192] {
     }
     scale192(mut out, 1.0 / (b.more.len() + 1).to_f32())
     out
+}
+
+/// Mean opponent curve plus mean absolute ensemble disagreement across the 6 nets (OOD signal).
+pub fn Brain.field_with_spread(b: Brain, x: [f32; 64]) -> ([f32; 192], f32) {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let on: [u8; 64] = [0u8; 64]
+    let count = active_inputs(x, mut on)
+    let c0 = b.policy.run_on(x, on, count, mut h1, mut h2)
+    if b.more.len() == 0 { return (c0, 0.0) }
+    let mean = c0
+    for net in b.more {
+        let c = net.run_on(x, on, count, mut h1, mut h2)
+        add192(mut mean, c)
+    }
+    let total = (b.more.len() + 1).to_f32()
+    scale192(mut mean, 1.0 / total)
+    let diff: f32 = 0.0
+    for k in 0..160u64 { diff += std.f32.abs(c0[k] - mean[k]) }
+    for net in b.more {
+        let c = net.run_on(x, on, count, mut h1, mut h2)
+        for k in 0..160u64 { diff += std.f32.abs(c[k] - mean[k]) }
+    }
+    (mean, diff / (total * 160.0))
 }
 
 /// What our own net goes by in place of a player's habits: the mean of those still in against us.
@@ -171,6 +329,7 @@ const SURPRISE_FLOOR: f32 = 0.02
 /// The actor acts, and their range narrows. `did` is 0 fold, 1 passive, 2 raise to `to`.
 pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
     let i = k.g.t.actor
+    if i >= k.g.t.n { return }
     if did == 0 {
         k.g.fold()
         return
@@ -178,7 +337,15 @@ pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
     let facing = k.g.t.to_call() > 0
     let raising = did == 2 && k.g.t.can_raise()
     let what: u64 = if raising { 2 + size_kind(k.g.t, to) } else { 1 }
-    let curve = brain.curve(k.g, k.view, k.looks[i], k.push)
+    let curve: [f32; 192] = [0.0f32; 192]
+    if brain.opp_v2 || brain.exploit_ctrl {
+        let (base_c, spread) = brain.field72_with_spread(inputs(k.g, k.view, k.looks[i], brain.pos_fix), k.ctxs[i])
+        curve = base_c
+        lean_on(mut curve, k.push, k.g.t, brain.lean_layout)
+        if i < 6 { k.beliefs[i] = k.beliefs[i].with_spread(spread) }
+    } else {
+        curve = brain.curve_ctx(k.g, k.view, k.looks[i], k.ctxs[i], k.push)
+    }
     let row = i * COMBOS
     let chance: [f32; 1326] = [0.0f32; 1326]
     let sum: f32 = 0.0
@@ -191,7 +358,7 @@ pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
             continue
         }
         let t = traits(k.g.t.street, k.best[h], k.now[h], brain.combos.a[h], brain.combos.b[h])
-        chance[h] = choose(curve, t, facing, k.g.t.can_raise())[what]
+        chance[h] = choose(curve, t, Allowed { can_fold: facing, can_raise: k.g.t.can_raise() })[what]
         sum += w * chance[h]
         all += w
     }

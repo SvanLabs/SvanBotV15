@@ -8,9 +8,14 @@ const SPANS: u64 = 240
 const SPAN_MS: i64 = 3 * 3_600_000
 /// A player who has not folded.
 const NEVER: u64 = 9
+/// The largest Unix millisecond time a page can show.
+const READS_MOST_MS: i64 = 9_223_372_036_854
 
 fn chips_at(v: std.json.Value, i: u64) -> i64 {
-    if v.at_view(i) is .Some(x) { x.as_i64() ?? 0 } else { 0 }
+    if v.at_view(i) is .Some(x) {
+        let n = x.as_i64() ?? 0
+        std.num.clamp(n, 0, 1_000_000_000)
+    } else { 0 }
 }
 
 /// What one player did in one hand.
@@ -149,7 +154,8 @@ priv fn Scene.after_leader(mut s: Scene, i: u64, kind: str, raise: bool, owes: i
 /// Who saw which street, who showed down, and who won what.
 priv fn Scene.close(mut s: Scene, hand: std.json.Value) {
     let board: str = if hand.get_view("b") is .Some(b) { b.as_str() ?? "" } else { "" }
-    let at: i64 = if hand.get_view("t") is .Some(t) { std.num.max(0, t.as_i64() ?? 0) } else { 0 }
+    let raw_at: i64 = if hand.get_view("t") is .Some(t) { t.as_i64() ?? 0 } else { 0 }
+    let at: i64 = if raw_at > 0 && raw_at <= READS_MOST_MS { raw_at } else { 0 }
     let won: Vec<i64> = []
     if hand.get_view("won") is .Some(w) { for i in 0u64..w.len() { won.push(chips_at(w, i)) } }
     let left: u64 = 0

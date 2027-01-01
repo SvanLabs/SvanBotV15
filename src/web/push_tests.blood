@@ -50,3 +50,8 @@ test "active_owner_topics drops expired expiry-day buckets and keeps current one
         }
     }
 }
+test "told is due immediately after the wall clock goes back" {
+    let t = Told {}
+    let _ = t.look([], 2000, .Some((Known {}, Version {}, false)))
+    assert !t.due(2500) && t.due(1500) && t.due(3000)
+}

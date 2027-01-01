@@ -1,0 +1,101 @@
+namespace svan.sim.feed
+
+fn sample_hand(id: str, ts: i64) -> str {
+    "{\"id\":\"$id\",\"t\":$ts,\"a\":[[0,\"c\",10],[1,\"x\",0]],\"b\":\"\",\"bb\":20,\"cuts\":[],\"deal\":{\"btn\":0,\"seats\":[[0,\"a\",2000,10],[1,\"b\",2000,20]]},\"pot\":40,\"sd\":{},\"won\":[0]}\n"
+}
+
+fn seed_models(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let net = svan.engine.Policy.new(1).save()
+    for i in 0..NET_NAMES.len { std.sys.write_text("$dir/${NET_NAMES[i]}", net)? }
+    std.sys.write_text("$dir/own.net", net)?
+}
+
+test "prepare_split is deterministic, deduplicates, skips bad lines, and has zero exam overlap" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let live = "${dir.path()}/live"
+        let models = "${dir.path()}/models"
+        let out1 = "${dir.path()}/out1"
+        let out2 = "${dir.path()}/out2"
+        std.sys.Fs.make_dir_all(live)?
+        seed_models(models)?
+        let old = "${dir.path()}/old.jsonl"
+        let old_txt: str = ""
+        for i in 0..4u64 { old_txt.push(sample_hand("old$i", 1000 + i.to_i64())) }
+        std.sys.write_text(old, old_txt)?
+        // Out-of-order, duplicated, and corrupt/cut lines across two bot log files.
+        let l1: str = ""
+        l1.push(sample_hand("old1", 1001)) // dup of old
+        l1.push("{\"broken\":\n") // corrupt
+        l1.push(sample_hand("n3", 2003))
+        l1.push(sample_hand("n1", 2001))
+        let l2: str = ""
+        l2.push(sample_hand("n2", 2002))
+        l2.push(sample_hand("n4", 2004))
+        l2.push(sample_hand("n2", 2002)) // dup within live
+        l2.push("{\"id\":\"cut") // truncated final line
+        std.sys.write_text("$live/hands-BotA.jsonl", l1)?
+        std.sys.write_text("$live/hands-BotB.jsonl", l2)?
+        // Write a decoy key file to verify feed ignores non-hands files.
+        std.sys.write_text("$live/secrets.key", "never-read")?
+
+        let cfg1 = FeedConfig { live_dir: live.clone(), old_path: old.clone(), models_dir: models.clone(), out_dir: out1.clone(), until: 1500, min_new: 4, dry_run: true }
+        let cfg2 = FeedConfig { live_dir: live.clone(), old_path: old.clone(), models_dir: models.clone(), out_dir: out2.clone(), until: 1500, min_new: 4, dry_run: true }
+        let r1 = prepare_split(cfg1)?
+        let r2 = prepare_split(cfg2)?
+        assert r1.learn_count == 3 && r1.exam_count == 1
+        assert r1.overlap_count == 0
+        assert r1.bad_lines == 2 && r1.dup_lines == 2
+        assert r1.learn_sha256 == r2.learn_sha256 && r1.exam_sha256 == r2.exam_sha256
+        assert std.sys.Fs.read_text("$out1/learn.jsonl")? == std.sys.Fs.read_text("$out2/learn.jsonl")?
+        assert std.sys.Fs.read_text("$out1/exam.jsonl")? == std.sys.Fs.read_text("$out2/exam.jsonl")?
+    }
+}
+
+test "run_feed dry_run writes summary and report without training nets or touching models" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+            let live = "${dir.path()}/live"
+            let models = "${dir.path()}/models"
+            let out = "${dir.path()}/out"
+            std.sys.Fs.make_dir_all(live)?
+            seed_models(models)?
+            let txt: str = ""
+            for i in 0..8u64 { txt.push(sample_hand("h$i", 2000 + i.to_i64())) }
+            std.sys.write_text("$live/hands-BotA.jsonl", txt)?
+            let before = std.sys.Fs.read_text("$models/policy.net")?
+            let cfg = FeedConfig { live_dir: live, old_path: "", models_dir: models.clone(), out_dir: out.clone(), until: 1000, min_new: 4, dry_run: true }
+            let r = run_feed(cfg)?
+            assert r.learn_count + r.exam_count == 8
+            assert std.sys.Fs.exists("$out/summary.json")?
+            assert std.sys.Fs.exists("$out/exam.report.md")?
+            assert !(std.sys.Fs.exists("$out/policy.net")?)
+            assert std.sys.Fs.read_text("$models/policy.net")? == before
+        }
+    }
+}
+
+test "prepare_split rejects missing dirs, missing models, and insufficient new hands" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let live = "${dir.path()}/live"
+        let models = "${dir.path()}/models"
+        let out = "${dir.path()}/out"
+        std.sys.Fs.make_dir_all(live)?
+        // Missing models directory.
+        let r1 = try prepare_split(FeedConfig { live_dir: live.clone(), old_path: "", models_dir: models.clone(), out_dir: out.clone(), until: 0, min_new: 1 })
+        assert r1 is .Err(_)
+        // Missing live directory.
+        seed_models(models)?
+        let r2 = try prepare_split(FeedConfig { live_dir: "${dir.path()}/nope", old_path: "", models_dir: models.clone(), out_dir: out.clone(), until: 0, min_new: 1 })
+        assert r2 is .Err(_)
+        // Empty new hands (< min_new).
+        let r3 = try prepare_split(FeedConfig { live_dir: live, old_path: "", models_dir: models, out_dir: out, until: 1000, min_new: 10 })
+        assert r3 is .Err(_)
+    }
+}

@@ -37,7 +37,7 @@ const Core = (() => {
   const cardOf = text => RANK.indexOf(text[0]) * 4 + SUITS.indexOf(text[1]);
   const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-  let canvas = null, gl = null, flat = null, tools = null, quality = "auto", grade = "max", still = false, seen = true, running = false;
+  let canvas = null, gl = null, flat = null, tools = null, quality = "auto", grade = "max", still = false, seen = true, running = false, sight = null, fitter = null;
   let ringed = "", tables = [], focus = "", open = pairs.length, weighed = false, sparks = [], ring = { from: -9, tone: CYAN };
   let yaw = .4, push = 0, tilt = 0, wantTilt = 0, last = 0, slow = [], frames = 0, drawings = 0, cost = 0, usual = 0;
 
@@ -191,6 +191,20 @@ const Core = (() => {
     running = should;
     if (running) { last = 0; frames = 0; slow = []; requestAnimationFrame(now => { last = now; turn(now); }); }
   }
+  // Watches the canvas itself, so moving it between Home and the command centre keeps it drawn.
+  function watch() {
+    sight?.disconnect(); fitter?.disconnect();
+    sight = new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; wake(); });
+    fitter = new ResizeObserver(() => {
+      if (running) return;
+      // Only an actual pixel-size change needs a still frame; observing again must not redraw.
+      const box = canvas.getBoundingClientRect(), k = gl ? fine() : Math.min(3, devicePixelRatio);
+      const w = Math.round(box.width * k), h = Math.round(box.height * k);
+      if (!w || !h || (canvas.width === w && canvas.height === h)) return;
+      frame(performance.now(), true);
+    });
+    sight.observe(canvas); fitter.observe(canvas);
+  }
   // A canvas keeps the kind of drawing it began with, so a change of kind takes a new one.
   function begin() {
     running = false;
@@ -207,7 +221,10 @@ const Core = (() => {
           sky: { ...sky, all }, dust: Object.assign(points(gl, dust, [["place", 3], ["tone", 3], ["shine", 1], ["size", 1]], pairs.length + 40 + MOST * TRAIL), dust),
           wire: Object.assign(points(gl, wire, [["place", 3], ["tone", 3], ["shine", 1]], TILT.length * 192), wire),
         };
-        canvas.addEventListener("webglcontextlost", event => { event.preventDefault(); grade = "light"; begin(); }, { once: true });
+        canvas.addEventListener("webglcontextlost", event => {
+          if (event.currentTarget !== canvas) return;
+          event.preventDefault(); grade = "light"; begin();
+        }, { once: true });
       } else {
         gl = null; grade = "light";
         const next = canvas.cloneNode(false); canvas.replaceWith(next); canvas = next;
@@ -216,6 +233,7 @@ const Core = (() => {
     if (!gl) flat = canvas.getContext("2d");
     canvas.dataset.drawn = gl ? "gl" : "still";
     hold();
+    watch();
     for (const p of pairs) p.shine = p.want;
     frame(performance.now(), true);
     wake();
@@ -240,11 +258,8 @@ const Core = (() => {
     });
   }
   function start(node, how) {
-    const room = node.parentElement;
     canvas = node;
     set(how);
-    new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; wake(); }).observe(room);
-    new ResizeObserver(() => { if (!running) frame(performance.now(), true); }).observe(room);
     document.addEventListener("visibilitychange", wake);
   }
   function set({ quality: q, still: s }) {

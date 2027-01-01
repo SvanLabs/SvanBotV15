@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood_version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
+[ -n "$blood_version" ] || { echo "package.blood has no toolchain pin" >&2; exit 1; }
 export PATH="$HOME/.blood/bin:$PATH"
 
 if ! command -v clang >/dev/null; then

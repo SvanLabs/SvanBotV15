@@ -1,0 +1,396 @@
+/// TKT-0238 / TKT-0239: does one raise-promise factor per street, fitted on older live hands,
+/// hold on newer ones, and do separate factors for the two post-selected holdout spots fix them?
+/// Offline only; nothing here touches play.
+///
+/// Global (TKT-0238): `blood run --release svan.sim.raisecalib.main -- <folder> NAME [NAME...]`
+/// Targeted (TKT-0239): `... -- --targeted <folder> NAME [NAME...]`
+///
+/// The pre-registered manifest for the targeted run is
+/// docs/experiments/manifests/raise-calib-target-2027-01-01.json. The targeted fit uses one
+/// came/said factor per targeted spot per street, fitted on that spot's raises before
+/// 2026-12-31T00:00:00Z; the other spots keep the global per-street factors.
+namespace svan.sim.raisecalib
+
+/// 2026-12-31T00:00Z: raises before it fit the factors, later ones test them.
+const SPLIT_MS: i64 = 1_798_675_200_000
+/// The factors a chip gate already covers (TKT-0206 tried 0.75).
+const TRIED_LOW: f64 = 0.65
+const TRIED_HIGH: f64 = 0.85
+/// The pre-registered combined changed-decision share for a targeted gate (TKT-0239).
+const GATE_SHARE: f64 = 0.10
+
+/// The two post-selected holdout spots (TKT-0239), in manifest order.
+const TARGETED: [str; 2] = ["300 big blinds and more, raise", "river, bluff"]
+
+/// The "less than said" kinds of the 2027-01-01 06:00 knowledge report.
+fn spots() -> Vec<str> {
+    ["300 big blinds and more, raise", "three or more after the flop, raise", "dry board, raise",
+        "paired board, raise", "connected board, raise", "river, more than the pot", "continuation bet",
+        "turn, more than the pot", "river, value bet", "flop, more than the pot", "turn, bets again",
+        "flop, raises a bet", "river, bets again", "river, bluff", "under 50 big blinds, raise",
+        "river, raises a bet"]
+}
+
+priv fn has_name(kinds: Vec<str>, name: str) -> bool {
+    for x in kinds { if x == name { return true } }
+    false
+}
+
+/// came / said over the raises before the split, by street. 1 where nothing was said.
+priv fn factors(all: Vec<svan.sim.knowledge.Known>, split: i64) -> [f64; 4] {
+    let said: [f64; 4] = [0.0; 4]
+    let got: [f64; 4] = [0.0; 4]
+    for k in all {
+        if k.did != 3 || k.at >= split || k.street > 3 { continue }
+        said[k.street] += k.said
+        got[k.street] += k.got
+    }
+    let out: [f64; 4] = [1.0; 4]
+    for s in 0u64..4 { if said[s] > 0.0 { out[s] = got[s] / said[s] } }
+    out
+}
+
+priv fn finish(said: [f64; 4], got: [f64; 4]) -> [f64; 4] {
+    let out: [f64; 4] = [1.0; 4]
+    for s in 0u64..4 { if said[s] > 0.0 { out[s] = got[s] / said[s] } }
+    out
+}
+
+/// Targeted spot/street factors fall back to the global street factor when that spot had no pre-split raise.
+priv fn finish_or(fallback: [f64; 4], said: [f64; 4], got: [f64; 4]) -> [f64; 4] {
+    let out: [f64; 4] = [1.0; 4]
+    for s in 0u64..4 {
+        if said[s] > 0.0 { out[s] = got[s] / said[s] } else { out[s] = fallback[s] }
+    }
+    out
+}
+
+/// The global factors plus one factor per targeted spot, each per street.
+@derive(Copy)
+pub struct TargetFactors {
+    pub global: [f64; 4]
+    pub deep: [f64; 4]
+    pub bluff: [f64; 4]
+}
+
+/// TKT-0239: targeted factors are fitted only on the raises of their own spot before the split.
+pub fn factors_targeted(all: Vec<svan.sim.knowledge.Known>, split: i64) -> TargetFactors {
+    let sg = [0.0f64; 4]
+    let gg = [0.0f64; 4]
+    let sd = [0.0f64; 4]
+    let gd = [0.0f64; 4]
+    let sb = [0.0f64; 4]
+    let gb = [0.0f64; 4]
+    for k in all {
+        if k.did != 3 || k.at >= split || k.street > 3 { continue }
+        let s = k.street
+        sg[s] += k.said
+        gg[s] += k.got
+        let deep = false
+        let bluff = false
+        for name in k.kinds.clone() {
+            if name == TARGETED[0] { deep = true }
+            if name == TARGETED[1] { bluff = true }
+        }
+        if deep { sd[s] += k.said; gd[s] += k.got }
+        if bluff { sb[s] += k.said; gb[s] += k.got }
+    }
+    let global = finish(sg, gg)
+    TargetFactors { global, deep: finish_or(global, sd, gd), bluff: finish_or(global, sb, gb) }
+}
+
+/// Mean of came less `k` times said over the cases of one spot, and its 95% half width by hand.
+@derive(Copy)
+pub struct Gap {
+    pub count: u64
+    pub mean: f64
+    pub half: f64
+}
+
+pub fn gap(cases: Vec<svan.sim.knowledge.Known>, k: [f64; 4]) -> Gap {
+    let sum = 0.0
+    let hands = Map.new<str, (f64, f64)>()
+    for c in cases {
+        let r = c.got - k[std.num.min(c.street, 3)] * c.said
+        sum += r
+        // Two of our bots can sit in one hand.
+        let key = "${c.id} ${c.bot}"
+        let h = hands.lookup(key) ?? (0.0, 0.0)
+        hands.insert(key, (h.0 + 1.0, h.1 + r))
+    }
+    if cases.is_empty() { return Gap { count: 0, mean: 0.0, half: 0.0 } }
+    let n = cases.len().to_f64()
+    let mean = sum / n
+    let squares = 0.0
+    for h in hands.values_view() {
+        let x = h.1 - mean * h.0
+        squares += x * x
+    }
+    let m = hands.len().to_f64()
+    let fix = if m > 1.0 { m / (m - 1.0) } else { 0.0 }
+    Gap { count: cases.len(), mean, half: 1.96 * std.f64.sqrt(squares * fix) / n }
+}
+
+/// One logged option: its name and what it was worth.
+pub struct Opt {
+    pub name: str
+    pub worth: f64
+}
+
+/// One logged thought: the move chosen and its options.
+pub struct Think {
+    pub move_: str
+    pub options: Vec<Opt>
+}
+
+pub fn think_of(line: str) -> Option<Think> {
+    let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(t) = v.get_view("think") else { return .None }
+    let .Some(mv) = t.get_view("move") else { return .None }
+    let .Some(move_) = mv.as_str() else { return .None }
+    let options_v = t.get_view("options")?
+    if !options_v.is_array() { return .None }
+    let options: Vec<Opt> = Vec.new<Opt>()
+    for i in 0u64..options_v.len() {
+        let row = options_v.at_view(i)?
+        if !row.is_array() || row.len() < 2 { return .None }
+        let .Some(name_v) = row.at_view(0) else { return .None }
+        let .Some(name) = name_v.as_str() else { return .None }
+        let .Some(worth) = row.at_view(1)?.as_f64() else { return .None }
+        options.push(Opt { name: name.clone(), worth })
+    }
+    .Some(Think { move_: move_.clone(), options })
+}
+
+/// For one logged thought that raised as its best option: would `k` on every raise option make
+/// something else best? `.None` when the move was no raise or was not the best logged.
+priv fn flips(t: Think, k: f64) -> Option<bool> {
+    if !t.move_.starts_with("raise") { return .None }
+    let mine: Option<f64> = .None
+    let raise: Option<f64> = .None
+    let rest: Option<f64> = .None
+    for o in t.options.clone() {
+        if o.name == t.move_ { mine = .Some(o.worth) }
+        if o.name.starts_with("raise") { raise = .Some(std.num.max(raise ?? o.worth, o.worth)) }
+        else { rest = .Some(std.num.max(rest ?? o.worth, o.worth)) }
+    }
+    let other = rest?
+    if mine? < other { return .None }
+    .Some(k * raise? < other)
+}
+
+/// The thoughts of every hand, in order, by hand id.
+priv fn think_map(text: str) -> Map<str, Vec<Think>> {
+    let out = Map.new<str, Vec<Think>>()
+    for line in text.lines() {
+        let .Some(t) = think_of(line) else { continue }
+        let id = std.json.Cursor.new(line).str_or("hand", "") ?? ""
+        if id.is_empty() { continue }
+        let list = out.lookup(id) ?? Vec.new<Think>()
+        list.push(t)
+        out.insert(id, list)
+    }
+    out
+}
+
+/// Pair every Known with the thought it came from, in the order `known` emits them.
+priv fn pair_decisions(hands: str, decisions: str, names: Vec<str>) -> Vec<(svan.sim.knowledge.Known, Think)> {
+    let ks = svan.sim.knowledge.known(hands, decisions, names)
+    let thinks = think_map(decisions)
+    let idx = Map.new<str, u64>()
+    let out: Vec<(svan.sim.knowledge.Known, Think)> = []
+    for k in ks {
+        let i = idx.lookup(k.id) ?? 0
+        let q = thinks.lookup(k.id) ?? continue
+        if i >= q.len() { continue }
+        let t = q[i].clone()
+        idx.insert(k.id.clone(), i + 1)
+        out.push((k.clone(), t))
+    }
+    out
+}
+
+/// The factor a spot is evaluated with: its own targeted factor, else the global one.
+priv fn factor_for_spot(spot: str, global: [f64; 4], tf: TargetFactors) -> [f64; 4] {
+    if spot == TARGETED[0] { tf.deep } else if spot == TARGETED[1] { tf.bluff } else { global }
+}
+
+/// The factor for an overall count: the first targeted kind when present, else global.
+priv fn first_targeted_factor(kinds: Vec<str>, global: [f64; 4], tf: TargetFactors) -> [f64; 4] {
+    for name in kinds {
+        if name == TARGETED[0] { return tf.deep }
+        if name == TARGETED[1] { return tf.bluff }
+    }
+    global
+}
+
+@derive(Copy)
+priv struct FlipCount {
+    raises: u64 = 0
+    changed: u64 = 0
+}
+
+/// Per-spot and overall later-raise counts: how many chosen best raises would change, and how.
+priv fn count_flips(pairs: Vec<(svan.sim.knowledge.Known, Think)>, global: [f64; 4], tf: TargetFactors) -> (Map<str, FlipCount>, FlipCount) {
+    let counts: Map<str, FlipCount> = Map.new()
+    let overall = FlipCount { raises: 0, changed: 0 }
+    for (k, t) in pairs {
+        if k.at < SPLIT_MS || k.street > 3 { continue }
+        let kf = first_targeted_factor(k.kinds.clone(), global, tf)
+        let kf_s = kf[std.num.min(k.street, 3)]
+        let .Some(changed) = flips(t, kf_s) else { continue }
+        overall.raises += 1
+        if changed { overall.changed += 1 }
+        let in_spot = false
+        for spot in spots() {
+            if !has_name(k.kinds, spot) { continue }
+            in_spot = true
+            let sf = factor_for_spot(spot.clone(), global, tf)
+            let sf_s = sf[std.num.min(k.street, 3)]
+            let .Some(changed_s) = flips(t, sf_s) else { continue }
+            let c = counts.lookup(spot.clone()) ?? FlipCount { raises: 0, changed: 0 }
+            c.raises += 1
+            if changed_s { c.changed += 1 }
+            counts.insert(spot.clone(), c)
+        }
+        if !in_spot {
+            let gf = global[std.num.min(k.street, 3)]
+            let .Some(changed_o) = flips(t, gf) else { continue }
+            let key = "other (not one of the 16 spots)"
+            let c = counts.lookup(key) ?? FlipCount { raises: 0, changed: 0 }
+            c.raises += 1
+            if changed_o { c.changed += 1 }
+            counts.insert(key, c)
+        }
+    }
+    (counts, overall)
+}
+
+priv fn spot_cases(all: Vec<svan.sim.knowledge.Known>, name: str) -> Vec<svan.sim.knowledge.Known> {
+    let out: Vec<svan.sim.knowledge.Known> = []
+    for k in all {
+        if k.did != 3 || k.at < SPLIT_MS { continue }
+        if has_name(k.kinds, name) { out.push(k.clone()) }
+    }
+    out
+}
+
+priv fn t(x: f64) -> str { svan.sim.results.tenths(x) }
+
+priv fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }
+
+/// TKT-0239 stop rule: both targeted spots clearly short and a combined changed share of at least 10%.
+pub fn gate_warranted(d0: Gap, d1: Gap, raises: u64, changed: u64) -> bool {
+    let short0 = d0.mean + d0.half < 0.0
+    let short1 = d1.mean + d1.half < 0.0
+    let share = if raises > 0 { changed.to_f64() / raises.to_f64() } else { 0.0 }
+    short0 && short1 && share >= GATE_SHARE
+}
+
+pub fn report(all: Vec<svan.sim.knowledge.Known>, pairs: Vec<(svan.sim.knowledge.Known, Think)>, tf: TargetFactors, targeted: bool) -> str {
+    let global = tf.global
+    let (counts, overall) = count_flips(pairs, global, tf)
+    let out = if targeted {
+        let s = "targeted raise-promise calibration (TKT-0239; post-selected from TKT-0238)\n"
+        s.push("global factors preflop ${t(global[0])}, flop ${t(global[1])}, turn ${t(global[2])}, river ${t(global[3])}\n")
+        s.push("targeted '300 big blinds and more, raise': preflop ${t(tf.deep[0])}, flop ${t(tf.deep[1])}, turn ${t(tf.deep[2])}, river ${t(tf.deep[3])}\n")
+        s.push("targeted 'river, bluff': preflop ${t(tf.bluff[0])}, flop ${t(tf.bluff[1])}, turn ${t(tf.bluff[2])}, river ${t(tf.bluff[3])}\n")
+        s.push("POST-SELECTION: the two targeted spots come from TKT-0238's holdout; this is not a confirmatory test.\n")
+        s
+    } else {
+        let s = "factors preflop ${t(global[0])}, flop ${t(global[1])}, turn ${t(global[2])}, river ${t(global[3])}\n"
+        s
+    }
+    out.push("spot | n later | gap as said | gap calibrated | still clearly short | flip n | changed | share\n")
+    let short: u64 = 0
+    for name in spots() {
+        let cases = spot_cases(all, name)
+        let raw = gap(cases, [1.0; 4])
+        let kf = if targeted { factor_for_spot(name, global, tf) } else { global }
+        let cal = gap(cases, kf)
+        let still = cal.mean + cal.half < 0.0
+        if still { short += 1 }
+        let c = counts.lookup(name.clone()) ?? FlipCount { raises: 0, changed: 0 }
+        let share = if c.raises > 0 { c.changed.to_f64() / c.raises.to_f64() } else { 0.0 }
+        out.push("${name} | ${cal.count} | ${t(raw.mean)} ± ${t(raw.half)} | ${t(cal.mean)} ± ${t(cal.half)} | ${yes_no(still)} | ${c.raises} | ${c.changed} | ${t(share)}\n")
+    }
+    out.push("${short} of ${spots().len()} spots still clearly short.\n")
+    let overall_share = if overall.raises > 0 { overall.changed.to_f64() / overall.raises.to_f64() } else { 0.0 }
+    out.push("${overall.changed} of ${overall.raises} later raises would change (${t(overall_share)}).\n")
+    if targeted {
+        let d0 = gap(spot_cases(all, TARGETED[0]), tf.deep)
+        let d1 = gap(spot_cases(all, TARGETED[1]), tf.bluff)
+        let short0 = d0.mean + d0.half < 0.0
+        let short1 = d1.mean + d1.half < 0.0
+        let c0 = counts.lookup(TARGETED[0].clone()) ?? FlipCount { raises: 0, changed: 0 }
+        let c1 = counts.lookup(TARGETED[1].clone()) ?? FlipCount { raises: 0, changed: 0 }
+        let raises = c0.raises + c1.raises
+        let changed = c0.changed + c1.changed
+        let share = if raises > 0 { changed.to_f64() / raises.to_f64() } else { 0.0 }
+        let gate = gate_warranted(d0, d1, raises, changed)
+        out.push(if gate {
+            "Decision: a targeted paired fresh-table chip gate IS warranted under the pre-registered stop rule.\n"
+        } else {
+            "Decision: no targeted paired fresh-table chip gate under the pre-registered stop rule.\n"
+        })
+        out.push("Stop-rule inputs: ${TARGETED[0]} clearly short ${yes_no(short0)}; ${TARGETED[1]} clearly short ${yes_no(short1)}; combined changed share ${t(share)} (threshold ${t(GATE_SHARE)}).\n")
+    }
+    let outside = global[0] < TRIED_LOW || global[0] > TRIED_HIGH
+        || global[1] < TRIED_LOW || global[1] > TRIED_HIGH
+        || global[2] < TRIED_LOW || global[2] > TRIED_HIGH
+        || global[3] < TRIED_LOW || global[3] > TRIED_HIGH
+    out.push(if outside { "A global factor is outside [0.65, 0.85].\n" } else { "All global factors inside [0.65, 0.85].\n" })
+    out
+}
+
+pub struct CliArgs {
+    pub targeted: bool,
+    pub folder: str,
+    pub names: Vec<str>,
+}
+
+pub fn parse_args(args: Vec<str>) -> Option<CliArgs> {
+    let targeted = args.len() > 0 && args[0] == "--targeted"
+    let start = if targeted { 1 } else { 0 }
+    if args.len() <= start + 1 { return .None }
+    let folder = args[start].clone()
+    if folder.is_empty() { return .None }
+    let names: Vec<str> = []
+    for i in start + 1..args.len() { names.push(std.text.lower(args[i])) }
+    .Some(CliArgs { targeted, folder, names })
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let parsed = match parse_args(std.os.args()) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("usage: svan.sim.raisecalib.main -- [--targeted] <folder with the logs> <name> [<name>...]")
+            return 2
+        },
+    }
+    let targeted = parsed.targeted
+    let folder = parsed.folder
+    let names = parsed.names
+    try {
+        let all: Vec<svan.sim.knowledge.Known> = []
+        let pairs: Vec<(svan.sim.knowledge.Known, Think)> = []
+        for e in std.sys.Fs.list(folder)? {
+            if !e.name.starts_with("hands-") || !e.name.ends_with(".jsonl") { continue }
+            let hands = std.sys.Fs.read_text("${folder}/${e.name}")?
+            let decisions = std.sys.Fs.read_text("${folder}/decisions-${e.name[6..]}") ?? continue
+            for (k, t) in pair_decisions(hands, decisions, names) {
+                all.push(k.clone())
+                pairs.push((k.clone(), t.clone()))
+            }
+        }
+        let tf_all = factors_targeted(all.clone(), SPLIT_MS)
+        let tf = if targeted { tf_all } else { TargetFactors { global: tf_all.global, deep: tf_all.global, bluff: tf_all.global } }
+        std.sys.Stdio.write_out(report(all, pairs, tf, targeted))?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot read the logs")
+            return 1
+        },
+    }
+    0
+}

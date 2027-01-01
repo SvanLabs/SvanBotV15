@@ -1,0 +1,110 @@
+/// Tests for the table regime detector (TKT-0235): pure, bounded, deterministic, cold-start neutral.
+namespace svan.engine
+
+priv fn rh(pot: i64, net: i64, raises: u64, players: u64, at_ms: i64) -> RegimeHand {
+    RegimeHand { pot, net, raises, players, at_ms }
+}
+
+/// Newest first; net alternates between `a` and `b`, and timestamps step by `step_ms`.
+priv fn series(n: u64, pot: i64, a: i64, b: i64, raises: u64, players: u64, step_ms: i64) -> Vec<RegimeHand> {
+    let out: Vec<RegimeHand> = []
+    let base: i64 = 1_000_000_000
+    for i in 0..n {
+        let net = if i % 2 == 0 { a } else { b }
+        out.push(rh(pot, net, raises, players, base - (i * step_ms.to_u64()).to_i64()))
+    }
+    out
+}
+
+test "cold start is neutral with zero adjustment and finite fields" {
+    let r = detect(series(5, 200, 100, -100, 8, 6, 10_000), 1.5)
+    assert r.cold && r.hands == 5 && r.adjust == 0.0
+    assert r.aggression == Aggression.Mixed && r.volatility == Volatility.Calm
+    assert r.pace == Pace.Steady && r.liquidity == Liquidity.Normal
+    assert r.label() == "mixed/calm/steady/normal"
+    assert detect([], 0.0).cold
+    assert std.f32.is_finite(r.aggro) && std.f32.is_finite(r.vol) && std.f32.is_finite(r.hph)
+}
+
+test "calm passive slow tables read passive, calm, slow and thin" {
+    let r = detect(series(12, 100, 5, -5, 1, 2, 120_000), 0.0)
+    assert !r.cold && r.hands == 12
+    assert r.aggression == Aggression.Passive && r.volatility == Volatility.Calm
+    assert r.pace == Pace.Slow && r.liquidity == Liquidity.Low
+    assert r.label() == "passive/calm/slow/thin"
+    assert r.hph > 29.0 && r.hph < 31.0
+    // Slow pace -10, thin -8, passive +4.
+    assert r.adjust == -14.0
+}
+
+test "aggressive volatile fast tables read aggressive, volatile, fast and active" {
+    let r = detect(series(12, 400, 600, -600, 4, 6, 10_000), 0.0)
+    assert r.aggression == Aggression.Aggressive && r.volatility == Volatility.Volatile
+    assert r.pace == Pace.Fast && r.liquidity == Liquidity.High
+    assert r.label() == "aggressive/volatile/fast/active"
+    assert r.hph > 359.0 && r.hph < 361.0
+    // Fast +12, active +10, volatile -15, aggressive +4.
+    assert r.adjust == 11.0
+}
+
+test "maniac tables are penalized and seated Book habits move the label" {
+    let r = detect(series(12, 400, 300, -300, 7, 5, 10_000), 0.0)
+    assert r.aggression == Aggression.Maniac && r.adjust < 0.0
+    // Barely any recent raises, but the seated table is known to be aggressive.
+    let book = detect(series(12, 100, 5, -5, 1, 2, 120_000), 1.5)
+    assert book.aggression == Aggression.Mixed
+    assert book.aggro > 1.5 && book.book_aggro == 1.5
+}
+
+test "drift and extreme inputs stay clamped and deterministic" {
+    let base = series(10, 200, 100, -100, 2, 3, 60_000)
+    let a = detect(base, 0.0)
+    let b = detect(base, 0.0)
+    assert a.adjust == b.adjust && a.aggro == b.aggro && a.vol == b.vol && a.hph == b.hph
+    let wild: Vec<RegimeHand> = []
+    for i in 0..20u64 {
+        let net = if i % 2 == 0 { 900_000_000 } else { -900_000_000 }
+        wild.push(rh(900_000_000, net, 500, 99, if i == 0 { 9_000_000 } else { 0 }))
+    }
+    let w = detect(wild, 99.0)
+    assert std.f32.is_finite(w.adjust) && std.f32.is_finite(w.aggro) && std.f32.is_finite(w.vol)
+    assert w.adjust >= -REGIME_MAX_ADJUST && w.adjust <= REGIME_MAX_ADJUST
+    assert w.aggression == Aggression.Maniac && w.volatility == Volatility.Volatile
+}
+
+test "regime adjustment is default off and leaves table_worth bit-identical" {
+    let e = Engine.new()
+    let others: Vec<svan.api.Player> = [
+        svan.api.Player { seat: 1, name: "a", stack: 5000 },
+        svan.api.Player { seat: 2, name: "b", stack: 5000 },
+        svan.api.Player { seat: 3, name: "c", stack: 5000 },
+    ]
+    let hands = series(12, 400, 600, -600, 4, 3, 10_000)
+    let r = e.table_regime(hands, others)
+    assert !e.regime_on()
+    let worth = e.table_worth(others, 5000)
+    assert e.regime_worth(worth, r) == worth
+    e.brain.regime = true
+    assert e.regime_on()
+    assert e.regime_worth(worth, r) == worth + r.adjust
+    // Cold start adds zero even when the switch is on.
+    assert e.regime_worth(worth, detect([], 0.0)) == worth
+}
+
+test "hph uses only timed hands when timestamps are missing" {
+    let base: i64 = 1_000_000_000
+    let mixed: Vec<RegimeHand> = []
+    for i in 0..12u64 {
+        let at_ms: i64 = if i < 4 { base - (i * 60_000).to_i64() } else { 0 }
+        mixed.push(rh(200, if i % 2 == 0 { 50 } else { -50 }, 2, 4, at_ms))
+    }
+    let r = detect(mixed, 0.0)
+    // 4 timed hands spanning 180s -> 3 intervals -> 60.0 hands/hour (Steady), not 11 intervals (220 hph, Fast).
+    assert r.hph > 59.0 && r.hph < 61.0
+    assert r.pace == Pace.Steady
+    let one_timed: Vec<RegimeHand> = []
+    for i in 0..12u64 {
+        one_timed.push(rh(200, 10, 1, 3, if i == 0 { base } else { 0 }))
+    }
+    assert detect(one_timed, 0.0).hph == 0.0
+}

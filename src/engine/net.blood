@@ -40,8 +40,9 @@ fn rows64(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], cou
     let s5 = std.simd.f32x8.load_slice(from, 40)
     let s6 = std.simd.f32x8.load_slice(from, 48)
     let s7 = std.simd.f32x8.load_slice(from, 56)
-    for c in 0..count {
-        let i = on[c].to_u64()
+    // Walk the active slice: one check for the slice, not one per row.
+    for b in on[0..count] {
+        let i = b.to_u64()
         let v = std.simd.f32x8.splat(x[i])
         // One look at the bounds per row.
         let r = w[rows + i * wide + at..rows + i * wide + at + 64]
@@ -75,8 +76,8 @@ fn rows48(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], cou
     let s3 = std.simd.f32x8.load_slice(from, 24)
     let s4 = std.simd.f32x8.load_slice(from, 32)
     let s5 = std.simd.f32x8.load_slice(from, 40)
-    for c in 0..count {
-        let i = on[c].to_u64()
+    for b in on[0..count] {
+        let i = b.to_u64()
         let v = std.simd.f32x8.splat(x[i])
         // One look at the bounds per row.
         let r = w[rows + i * wide + at..rows + i * wide + at + 48]
@@ -107,8 +108,8 @@ fn rows56(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], cou
     let s4 = std.simd.f32x8.load_slice(from, 32)
     let s5 = std.simd.f32x8.load_slice(from, 40)
     let s6 = std.simd.f32x8.load_slice(from, 48)
-    for c in 0..count {
-        let i = on[c].to_u64()
+    for b in on[0..count] {
+        let i = b.to_u64()
         let v = std.simd.f32x8.splat(x[i])
         let r = w[rows + i * wide + at..rows + i * wide + at + 56]
         s0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 0), s0)
@@ -136,8 +137,8 @@ fn rows32(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], cou
     let s1 = std.simd.f32x8.load_slice(from, 8)
     let s2 = std.simd.f32x8.load_slice(from, 16)
     let s3 = std.simd.f32x8.load_slice(from, 24)
-    for c in 0..count {
-        let i = on[c].to_u64()
+    for b in on[0..count] {
+        let i = b.to_u64()
         let v = std.simd.f32x8.splat(x[i])
         let r = w[rows + i * wide + at..rows + i * wide + at + 32]
         s0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(r, 0), s0)

@@ -18,6 +18,7 @@ test "a broken line, a missing hand and a late copy show" {
         let out = h.json(NOW, "{\"at\":${NOW - LATE_MS - 1},\"lines\":7,\"missing\":0}", Machine {})
         // Four turns of the last day, one of them safe; one hand written, one lost, two broken lines.
         assert out.contains("\"bots\":[[\"me\",4,1,1,1,2,${NOW - 5}]]")
+        assert out.contains(r#""recent":{"window_ms":1800000,"turns":4,"safe":1,"hands":1,"missing":1,"broken":0,"slowest":700,"bots":[["me",4,1,1,1,0,700]]}"#)
         assert out.contains(r#"["Before the flop",2,10,30,30],["Flop",0,0,0,0],["Turn",0,0,0,0],["River",1,700,700,700]"#)
         assert out.contains(r#""why":[["no cards",1]]"#) && out.contains(r#""events":[["#) && out.contains(r#""fit":null"#) && out.contains(r#""lines":7,"missing":0,"late":true,"room":0}"#)
         assert h.json(NOW, "{\"at\":${NOW - LATE_MS},\"lines\":7,\"missing\":0}", Machine {}).contains(r#""late":false,"room":0}"#)
@@ -65,6 +66,24 @@ test "the start of a program comes from its stat line" {
     assert start_of("77 (a b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20", 1000) == 1_002_500
     assert start_of("77 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20", 0) == 0
     assert start_of("77 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0 20", 1000) == 0
+    assert start_of("77 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20", 1_798_752_389) == 1_798_752_391_500
+    assert start_of("77 (a) S 1", 1_798_752_389) == 0
+    assert start_of("77 (a) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 18446744073709551615 20", 1_798_752_389) == 0
     assert start_of("", 1000) == 0 && number_after("MemTotal:       32 kB\nMemAvailable:   16 kB\n", "MemAvailable:") == 16
     assert number_after("Name:\tsvan\nUid:\t1002\t1002\n", "Uid:") == 1002
+}
+
+test "lines with an impossible timestamp count as broken, not as turns" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let huge = 9_223_372_036_855
+        std.sys.write_text("${dir.path()}/decisions-Me.jsonl", "${turn(huge, "bad", "\"ms\":1")}${turn(NOW - 10, "ok", "\"ms\":2")}")?
+        std.sys.write_text("${dir.path()}/hands-Me.jsonl", "{\"t\":$huge,\"id\":\"bad\"}\n{\"t\":${NOW - 10},\"id\":\"ok\"}\n")?
+        let h = Health {}
+        h.catch_up(dir.path(), NOW)?
+        let out = h.json(NOW, "", Machine {})
+        assert out.contains("[\"me\",1,0,1,0,2,${NOW - 10}]")
+        assert !out.contains("$huge")
+    }
 }

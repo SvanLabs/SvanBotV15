@@ -186,7 +186,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     std.sys.Stdio.write_out("seven-card hands: $wrong of 9 kinds counted wrong\n")?
     std.sys.Stdio.write_out("best of seven against best of 21: ${disagreements(2000000)} of 2000000 differ\n")?
     std.sys.Stdio.write_out("random betting: ${betting(2000000)?} of 2000000 hands broke a rule\n")?
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
     let book = svan.engine.Book.new()
     let cut = svan.sim.train.unseen_from(hands.len())

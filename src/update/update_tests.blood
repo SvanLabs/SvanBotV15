@@ -57,7 +57,7 @@ priv fn places(home: str) -> Places { Places { home: home.clone(), data: "$home/
 priv fn ready(home: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     std.sys.Fs.make_dir_all("$home/desk")?
     offer("$home/next", "aaaa First", "plays")?
-    let _ = fetch("$home/next", home, "aaaa", "")?
+    let _ = fetch(Fetch { next: "$home/next", home: home.clone(), id: "aaaa", signer: "" })?
     point_at(home, "aaaa")?
     put("$home/pid-svan-bot", "101")?
     put("$home/pid-svan-web", "202")?
@@ -91,20 +91,23 @@ test "a good version goes in between hands, passes, and can be left again" {
             assert run_for(home, 1_000_000, 10, "waiting")?.phase == "idle"
             assert running(home) == "aaaa"
             ask(home, "install", "bbbb")?
-            // Not in the middle of a hand.
-            assert run_for(home, 2_000_000, 60, "playing")?.phase == "waiting"
-            assert running(home) == "aaaa"
-            let s = run_for(home, 2_060_000, 10, "seated")?
+            // Asked to rest, the bots finish their hand. A hand that never ends is stopped after 20 s.
+            assert run_for(home, 2_000_000, 18, "playing")?.phase == "waiting"
+            assert running(home) == "aaaa" && (std.sys.Fs.exists("$home/data/web/paused") ?? false)
+            let s = run_for(home, 2_018_000, 8, "playing")?
             assert s.phase == "trial" && s.before == 2
             assert running(home) == "bbbb"
-            let s = run_for(home, 2_070_000, 120, "seated")?
+            // The pause we set is gone once the new programs are up; an owner pause is not ours to remove.
+            assert !(std.sys.Fs.exists("$home/data/web/paused") ?? false)
+            let s = run_for(home, 2_026_000, 120, "playing")?
             assert s.phase == "idle" && s.live == "bbbb Second" && s.log[0].good
             assert s.kept.len() == 2
             assert s.installed == 1 && s.reached == 2 && s.updated == s.log[0].at
-            assert s.running_since >= 2_060_000 && s.running_since < s.updated
+            assert s.running_since >= 2_020_000 && s.running_since < s.updated
+            assert !s.resume_bots && s.paused_at == 0
             // And back, on request.
             ask(home, "back", "aaaa")?
-            let s = run_for(home, 3_000_000, 200, "seated")?
+            let s = run_for(home, 3_000_000, 200, "playing")?
             assert s.phase == "idle" && s.live == "aaaa First"
         }
     }
@@ -183,21 +186,43 @@ test "a version that only changes the website leaves the bots alone, and a full 
             ask(home, "install", "bbbb")?
             let s = run_for(home, 1_000_000, 6, "playing")?
             assert s.phase == "trial" && s.before == 0 && running(home) == "bbbb"
+            assert !(std.sys.Fs.exists("$home/data/web/paused") ?? false)
             let s = run_for(home, 1_006_000, 70, "playing")?
             assert s.phase == "idle" && s.live == "bbbb Site" && s.bots == "aaaa First"
             assert pids(home) == ("101", "212")
-            // The bots change: wait for a gap, then restart both.
+            // The bots change: pause them, wait at most 20 s, restart both, then let them play.
             std.sys.Fs.remove("$home/data/web/known.json")?
             offer("$home/next", "cccc Full", "plays")?
             ask(home, "install", "cccc")?
-            assert run_for(home, 2_000_000, 60, "playing")?.phase == "waiting"
-            let s = run_for(home, 2_060_000, 100, "seated")?
+            assert run_for(home, 2_000_000, 18, "playing")?.phase == "waiting"
+            let s = run_for(home, 2_018_000, 8, "playing")?
+            assert s.phase == "trial" && s.bots == "cccc Full" && running(home) == "cccc" && s.before == 2
+            assert !(std.sys.Fs.exists("$home/data/web/paused") ?? false)
+            let s = run_for(home, 2_026_000, 100, "playing")?
             assert s.phase == "idle" && s.live == "cccc Full" && s.bots == "cccc Full" && s.reached == 2
             assert pids(home) == ("111", "222")
             // Back over both at once, to other bots.
             ask(home, "back", "aaaa")?
-            let s = run_for(home, 3_000_000, 200, "seated")?
+            let s = run_for(home, 3_000_000, 200, "playing")?
             assert s.live == "aaaa First" && s.bots == "aaaa First" && pids(home) == ("121", "232")
+        }
+    }
+}
+
+test "an owner pause is never claimed or removed by the updater" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("up")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            put("$home/data/web/paused", "paused\n")?
+            offer("$home/next", "bbbb Second", "plays")?
+            ask(home, "install", "bbbb")?
+            let s = run_for(home, 1_000_000, 200, "seated")?
+            assert s.phase == "idle" && s.live == "bbbb Second"
+            assert !s.resume_bots && s.paused_at == 0
+            assert std.sys.Fs.exists("$home/data/web/paused") ?? false
         }
     }
 }
@@ -398,7 +423,7 @@ test "multi-byte UTF-8 in SIGNATURE, signer and SUMS is refused without panickin
         assert distrust("a list of files\n", next, signer) == "nobody has signed it"
         offer(next, "bbbb Utf8", "plays")?
         put("$next/SUMS", "${"é".repeat(35)}  ./svan\n")?
-        let got: Option<str> = try { fetch(next, home, "bbbb", "")? }
+        let got: Option<str> = try { fetch(Fetch { next: next.clone(), home: home.clone(), id: "bbbb", signer: "" })? }
         assert got.is_none()
         put("$home/releases/badutf/SUMS", "${"é".repeat(35)}  ./svan\n")?
         assert !intact(home, "badutf")
@@ -414,7 +439,7 @@ test "watch ignores stale live files before a new bot process is seen" {
         provide { Pretend(home.clone()) } {
             ready(home)?
             offer("$home/next", "bbbb Stale", "plays")?
-            let _ = fetch("$home/next", home, "bbbb", "")?
+            let _ = fetch(Fetch { next: "$home/next", home: home.clone(), id: "bbbb", signer: "" })?
             point_at(home, "bbbb")?
             // Old bots wrote fresh live files, then the new process has not started yet (pid = 0).
             bots_draw(home, 5_000_000, "seated")?
@@ -520,6 +545,240 @@ test "data/no-updates blocks auto and manual installs while allowing rollback" {
             ask(home, "back", "aaaa")?
             let s = run_for(home, 1_120_000, 200, "seated")?
             assert s.phase == "idle" && running(home) == "aaaa" && !s.rollback
+        }
+    }
+}
+
+test "a trial cannot pass with zero bots after the wait lowered before to zero" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zero")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            ask(home, "install", "bbbb")?
+            let u = Updater.open(places(home))?
+            u.step(1_000_000)?
+            assert u.s.phase == "waiting" && u.s.before >= 1
+            // Nobody connected while waiting: the wait ends after RETURN and must keep one expected.
+            let t: i64 = 1_002_000
+            while t <= 1_010_000 { u.step(t)?; t += 2_000 }
+            assert u.s.phase == "trial" && u.s.before >= 1 && running(home) == "bbbb"
+            // The bot process is there (pid changed), but no bot is at a table and none comes back.
+            // Steps stay under AWAY so the trial is continuous, as on a machine that is on.
+            let t1: i64 = 1_030_000
+            while t1 <= 1_290_000 { u.step(t1)?; t1 += 30_000 }
+            assert u.s.phase == "trial" && running(home) == "bbbb"
+            // Five minutes without a connected bot undoes the version instead of installing it.
+            u.step(1_310_000)?
+            assert u.s.phase == "back" && running(home) == "aaaa"
+            let t2: i64 = 1_450_000
+            while t2 <= 1_550_000 { bots_draw(home, t2, "playing")?; u.step(t2)?; t2 += 30_000 }
+            assert u.s.phase == "idle" && running(home) == "aaaa"
+        }
+    }
+}
+
+test "a corrupt status timestamp or release id is cleaned without trapping or leaving releases" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("badst")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            let bad = Status {
+                phase: "trial", live: "aaaa First", bots: "aaaa First", from: "aaaa", to: "../../escape",
+                since: std.i64.MIN, looked: std.i64.MIN, seen_at: -5, updated: 9_999_999_999_999_999,
+                log: [Event { at: std.i64.MIN, text: "x", good: true, kind: "note" }],
+            }
+            put("$home/desk/status.json", std.json.encode(bad))?
+            let u = Updater.open(places(home))?
+            assert u.s.phase == "idle" && u.s.to.is_empty() && u.s.since == 0 && u.s.looked == 0 && u.s.seen_at == 0 && u.s.updated == 0 && u.s.log[0].at == 0
+            u.step(1_000_000)?
+            assert running(home) == "aaaa" && u.s.phase == "idle"
+            // Live files with impossible timestamps are not fresh bots and do not overflow table().
+            put("$home/data/live/x.json", "{\"at\":9223372036854775807,\"state\":\"playing\"}")?
+            put("$home/data/live/y.json", "{\"at\":-9223372036854775808,\"state\":\"playing\"}")?
+            offer("$home/next", "bbbb Second", "plays")?
+            ask(home, "install", "bbbb")?
+            let q = Updater.open(places(home))?
+            q.step(1_002_000)?
+            assert q.s.phase == "waiting" && q.s.before == 1
+        }
+    }
+}
+
+test "a fetched version never switched to is still an offer, and a cut-off swap is recovered" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("offer")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            // As if prepare fetched bbbb and then died before saving the waiting phase.
+            let _ = fetch(Fetch { next: "$home/next", home: home.clone(), id: "bbbb", signer: "" })?
+            ask(home, "auto", "")?
+            let s = run_for(home, 1_000_000, 10, "seated")?
+            assert s.auto && (s.phase == "waiting" || s.phase == "trial") && s.to == "bbbb" && s.kept.len() == 1 && running(home) == "bbbb"
+            // A crash between the two renames of a replacement leaves only .prev-<id>; open restores it.
+            std.sys.Fs.rename("$home/releases/bbbb", "$home/releases/.prev-bbbb")?
+            assert !std.sys.Fs.exists("$home/releases/bbbb")?
+            let _ = Updater.open(places(home))?
+            assert std.sys.Fs.exists("$home/releases/bbbb")? && !std.sys.Fs.exists("$home/releases/.prev-bbbb")? && intact(home, "bbbb")
+        }
+    }
+}
+
+test "check order logs and lets an automatic install start at once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("check")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            ask(home, "auto", "")?
+            let _ = run_for(home, 1_000_000, 2, "seated")?
+            ask(home, "check", "")?
+            let s = run_for(home, 1_002_000, 2, "seated")?
+            assert s.phase == "waiting" && s.to == "bbbb" && s.log[0].text.contains("Update check requested")
+            assert s.refused == 0 && s.bad.is_empty()
+        }
+    }
+}
+
+test "release_pause keeps the journal when the pause file cannot be read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("upread")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            // A directory where the pause file should be: exists says yes, reading it fails.
+            std.sys.Fs.make_dir_all("$home/data/web/paused")?
+            let t = 2_000_000
+            let u = Updater.open(places(home))?
+            u.s.phase = "idle"
+            u.s.resume_bots = true
+            u.s.paused_at = t
+            u.s.pause_wait_at = t
+            u.save()?
+            u.step(t)?
+            // A read failure must not look like "no pause" and clear the journal.
+            assert u.s.resume_bots && u.s.paused_at == t && u.s.pause_wait_at == t
+            assert std.sys.Fs.exists("$home/data/web/paused")?
+        }
+    }
+}
+
+test "release_pause keeps the journal when checking the pause fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("upexistsfail")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            let t = 2_000_000
+            let u = Updater.open(places(home))?
+            u.s.phase = "idle"
+            u.s.resume_bots = true
+            u.s.paused_at = t
+            u.s.pause_wait_at = t
+            u.save()?
+            // A path with a component too long for the kernel: `exists` fails, it does not say "no".
+            u.at.data = "$home/${"x".repeat(300)}/data"
+            u.step(t)?
+            // A failed check must not look like "no pause" and clear the journal.
+            assert u.s.resume_bots && u.s.paused_at == t && u.s.pause_wait_at == t
+        }
+    }
+}
+
+test "a forward clock jump restarts the 20s pause wait instead of switching early" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("upjumpfwd")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            let _ = fetch(Fetch { next: "$home/next", home: home.clone(), id: "bbbb", signer: "" })?
+            let t = 2_000_000
+            put("$home/data/web/paused", "paused by updater 2000000\n")?
+            let a_line = "{\"at\":2120000,\"state\":\"playing\",\"x\":1}"
+            let b_line = "{\"at\":2120000,\"state\":\"playing\",\"x\":1}"
+            put("$home/data/live/a.json", a_line)?
+            put("$home/data/live/b.json", b_line)?
+            let u = Updater.open(places(home))?
+            u.s.phase = "waiting"
+            u.s.from = "aaaa"
+            u.s.to = "bbbb"
+            u.s.before = 2
+            u.s.since = t
+            u.s.looked = t
+            u.s.seen = 2
+            u.s.seen_at = t
+            u.s.resume_bots = true
+            u.s.paused_at = t
+            u.s.pause_wait_at = t
+            u.save()?
+            // Two minutes forward: away. The wait restarts from the new clock, not the old mark.
+            u.step(t + 120_000)?
+            assert u.s.phase == "waiting"
+            assert u.s.paused_at == t
+            assert u.s.pause_wait_at == t + 120_000
+            // Five seconds into the restarted wait: still waiting.
+            u.step(t + 125_000)?
+            assert u.s.phase == "waiting"
+            // The full 20 s is up: only now may it switch.
+            u.step(t + 141_000)?
+            assert u.s.phase == "trial"
+        }
+    }
+}
+
+test "a backward clock jump restarts the 20s pause wait instead of stalling" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("upjumpback")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            let _ = fetch(Fetch { next: "$home/next", home: home.clone(), id: "bbbb", signer: "" })?
+            let t = 2_000_000
+            let future = t + 120_000
+            put("$home/data/web/paused", "paused by updater 2120000\n")?
+            let a_line = "{\"at\":2000000,\"state\":\"playing\",\"x\":1}"
+            let b_line = "{\"at\":2000000,\"state\":\"playing\",\"x\":1}"
+            put("$home/data/live/a.json", a_line)?
+            put("$home/data/live/b.json", b_line)?
+            let u = Updater.open(places(home))?
+            u.s.phase = "waiting"
+            u.s.from = "aaaa"
+            u.s.to = "bbbb"
+            u.s.before = 2
+            u.s.since = t
+            u.s.looked = t
+            u.s.seen = 2
+            u.s.seen_at = t
+            u.s.resume_bots = true
+            u.s.paused_at = future
+            u.s.pause_wait_at = future
+            u.save()?
+            // The clock is set back, but still after `looked`: the old away test would miss it.
+            u.step(t)?
+            assert u.s.phase == "waiting"
+            assert u.s.paused_at == future
+            assert u.s.pause_wait_at == t
+            // Five seconds into the restarted wait: still waiting.
+            u.step(t + 5_000)?
+            assert u.s.phase == "waiting"
+            // The full 20 s is up: only now may it switch.
+            u.step(t + 21_000)?
+            assert u.s.phase == "trial"
         }
     }
 }

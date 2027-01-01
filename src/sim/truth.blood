@@ -14,7 +14,6 @@ const SURE: f64 = 3.09
 const NARROW: f64 = 50.0
 
 /// One decision and what became of it, in chips from the decision on. Folding brings 0.
-@derive(Copy)
 pub struct Case {
     pub street: u64
     /// 1 check, 2 call, 3 raise.
@@ -171,41 +170,41 @@ pub fn report(all: Vec<Case>) -> str {
     let out = "${all.len()} checks, calls and raises, chips from then on, ± is 95%\n"
     for street in 0u64..4u64 { for did in 1u64..4u64 {
         let some: Vec<Case> = []
-        for c in all { if c.street == street && c.did == did { some.push(c) } }
+        for c in all { if c.street == street && c.did == did { some.push(c.clone()) } }
         out.push(row("${streets[street]}, ${moves[did]}", some))
     } }
     let edges: [f64; 6] = [0.0, 0.5, 1.0, 2.0, 4.0, 1.0e9]
     let sizes: [str; 5] = ["up to half the pot", "half to one pot", "one to two pots", "two to four pots", "over four pots"]
     for i in 0u64..5u64 {
         let some: Vec<Case> = []
-        for c in all { if c.did == 3 && c.street > 0 && c.size > edges[i] && c.size <= edges[i + 1] { some.push(c) } }
+        for c in all { if c.did == 3 && c.street > 0 && c.size > edges[i] && c.size <= edges[i + 1] { some.push(c.clone()) } }
         out.push(row("raise after the flop, ${sizes[i]}", some))
     }
     // The bot picks the best of many estimates, so a narrow choice is where a crooked one shows.
     for street in 1u64..4u64 { for wide in [false, true] {
         let how: str = if wide { "clearly ahead" } else { "narrowly ahead" }
         let some: Vec<Case> = []
-        for c in all { if c.street == street && c.did == 3 && c.lead >= 0.0 && (c.lead >= NARROW) == wide { some.push(c) } }
+        for c in all { if c.street == street && c.did == 3 && c.lead >= 0.0 && (c.lead >= NARROW) == wide { some.push(c.clone()) } }
         out.push(row("${streets[street]}, raise $how", some))
     } }
     for wide in [false, true] {
         let how: str = if wide { "clearly" } else { "narrowly" }
         let some: Vec<Case> = []
-        for c in all { if c.street > 0 && c.did < 3 && c.lead >= 0.0 && (c.lead >= NARROW) == wide { some.push(c) } }
+        for c in all { if c.street > 0 && c.did < 3 && c.lead >= 0.0 && (c.lead >= NARROW) == wide { some.push(c.clone()) } }
         out.push(row("after the flop, check or call $how better than a raise", some))
     }
     // Cross-buckets for actionable postflop leak diagnosis: street x size, position, equity x size.
     for street in 1u64..4u64 {
         for i in 0u64..5u64 {
             let some: Vec<Case> = []
-            for c in all { if c.did == 3 && c.street == street && c.size > edges[i] && c.size <= edges[i + 1] { some.push(c) } }
+            for c in all { if c.did == 3 && c.street == street && c.size > edges[i] && c.size <= edges[i + 1] { some.push(c.clone()) } }
             out.push(row("${streets[street]}, raise ${sizes[i]}", some))
         }
     }
     let places: [str; 6] = ["BTN", "CO", "HJ", "UTG", "SB", "BB"]
     for p in 0u64..6u64 {
         let some: Vec<Case> = []
-        for c in all { if c.did == 3 && c.street > 0 && c.place.to_u64() == p { some.push(c) } }
+        for c in all { if c.did == 3 && c.street > 0 && c.place.to_u64() == p { some.push(c.clone()) } }
         out.push(row("raise after the flop, ${places[p]}", some))
     }
     let eq_labels: [str; 3] = ["bluff (win<40%)", "medium (40-70%)", "ahead (win>=70%)"]
@@ -216,7 +215,7 @@ pub fn report(all: Vec<Case>) -> str {
             for c in all {
                 if c.did != 3 || c.street == 0 { continue }
                 let band: u64 = if c.win >= 0.70 { 2 } else if c.win >= 0.40 { 1 } else { 0 }
-                if band == eq && (c.size > 1.0) == large { some.push(c) }
+                if band == eq && (c.size > 1.0) == large { some.push(c.clone()) }
             }
             out.push(row("raise after the flop, ${eq_labels[eq]}, $sz", some))
         }

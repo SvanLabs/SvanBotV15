@@ -14,7 +14,7 @@ import itertools, json, os, random, subprocess, sys, tempfile
 from collections import Counter, defaultdict
 
 OURS = {'svanbotv15', 'svanbotv14', 'sursvan', 'suragunnar', 'svanar', 'svanism'}
-KNOWN = {'at', 'v', 'hand', 'street', 'hole', 'board', 'call', 'players', 'ms', 'think'}
+KNOWN = {'at', 'v', 'hand', 'street', 'hole', 'board', 'call', 'players', 'ms', 'think', 'pot', 'hero', 'button', 'bb'}
 THINK = {'move', 'win', 'samples', 'options', 'others'}
 def rows(p):
     try:
@@ -44,9 +44,30 @@ def faults(h, ds):
     if len(seat) != 1: return ['more than one of us, or none']
     turns = [(n, t) for n, t in enumerate(replay(h)) if t[1] == seat[0] and n not in h.get('forced', [])]
     if len(ds) > len(turns): return [f'{len(ds)} decisions for {len(turns)} turns']
-    # A lost connection leaves turns nobody decided. Then any run of turns that fits will do.
-    tries = itertools.combinations(turns, len(ds)) if len(turns) < 16 else [turns[:len(ds)], turns[-len(ds):]]
-    return min((against(h, seat[0], ds, t) for t in tries), key=len)
+    if not ds: return []
+    # A lost connection leaves turns nobody decided, so decisions fit some
+    # increasing run of turns. Pick the alignment with the fewest faults.
+    n, m = len(turns), len(ds)
+    cost = [[len(against(h, seat[0], [d], [turns[j]])) for j in range(n)] for d in ds]
+    inf = 10 ** 9
+    dp = [[inf] * n for _ in range(m)]
+    par = [[-1] * n for _ in range(m)]
+    dp[0] = cost[0][:]
+    for i in range(1, m):
+        best, best_j = inf, -1
+        for j in range(n):
+            if j > 0 and dp[i - 1][j - 1] < best:
+                best, best_j = dp[i - 1][j - 1], j - 1
+            if best_j >= 0:
+                dp[i][j] = best + cost[i][j]
+                par[i][j] = best_j
+    j = min(range(n), key=lambda k: dp[m - 1][k])
+    chosen = []
+    for i in range(m - 1, -1, -1):
+        chosen.append(turns[j])
+        j = par[i][j]
+    chosen.reverse()
+    return against(h, seat[0], ds, chosen)
 
 def against(h, seat, ds, turns):
     bad, before = [], 0
@@ -61,11 +82,25 @@ def against(h, seat, ds, turns):
         lay = h['b'][:[0, 6, 8, 10][street]]
         if d['board'] != lay: wrong(f'saw the board {d["board"]}, there lay {lay}')
         if d['call'] != call: wrong(f'saw a price of {d["call"]}, it was {call}')
-        if d['players'] != len(h['deal']['seats']): wrong('another number of players')
+        seats = [s[0] for s in h['deal']['seats']]
+        if not (2 <= d['players'] <= 6): wrong('another number of players')
+        # The table's roster can hold someone who was guessed dealt and dropped later, so a decision
+        # may count more players than the finished hand. Never fewer than two or more than six.
+        extra = max(d['players'] - len(seats), 0)
+        if 'hero' in d and d['hero'] != seat: wrong('another seat as us')
+        if 'button' in d and d['button'] != h['deal'].get('btn'): wrong('another button')
+        if 'bb' in d and d['bb'] != h.get('bb'): wrong('another big blind')
+        if 'pot' in d and d['players'] == len(seats):
+            pot = sum(s[3] for s in h['deal']['seats']) + sum(a[2] for a in h['a'][:n])
+            if d['pot'] != pot: wrong(f'saw a pot of {d["pot"]}, it was {pot}')
         # What we thought the others held: an estimate for players in the hand, never for us.
+        unknown = 0
         for who, *rest in d['think'].get('others', []):
-            if who == seat or who not in [s[0] for s in h['deal']['seats']] or len(rest) != 2 or len(rest[1]) != 57:
+            if who == seat or len(rest) != 2 or len(rest[1]) != 57:
                 wrong('a guess at the others that is not one')
+            elif who not in seats:
+                unknown += 1
+                if unknown > extra or not (0 <= who <= 15): wrong('a guess at the others that is not one')
         cards = pairs(d['hole'])
         if len(cards) != 2 or len(set(cards) | set(pairs(h['b']))) != 2 + len(h['b']) // 2: wrong('holds more than two cards, or one of the board')
         shown = h['sd'].get(str(seat))
@@ -96,7 +131,9 @@ def plant(hands, decisions):
     """One fault of each kind in one decision of an otherwise good log."""
     hands, decisions = rows(hands), rows(decisions); byid = {h['id']: h for h in hands if h.get('id')}
     clean = set(byid) - set(look(hands, decisions)[0]); rng = random.Random(3); missed = []
-    def other(h): return next(c for s, c in h['sd'].items() if h['deal']['seats'][int(s)][1].lower() not in OURS)
+    def other(h):
+        names = {str(row[0]): row[1].lower() for row in h['deal']['seats']}
+        return next(c for s, c in h['sd'].items() if names.get(str(s), '') not in OURS)
     def later(h, d):
         r = replay(h); mine = [n for n, t in enumerate(r) if t[0] == d['street'] and t[2] == d['call']]
         return max(t[2] for n, t in enumerate(r) if t[0] == d['street'] and n > min(mine))

@@ -1,7 +1,6 @@
 /// A hand in progress as the opponent model sees it: the table plus who did what.
 namespace svan.engine
 
-@derive(Copy)
 pub struct Game {
     pub t: svan.poker.Table
     /// Bets and raises by each player so far, and calls of a bet.
@@ -14,7 +13,8 @@ pub struct Game {
 }
 
 pub fn Game.new(t: svan.poker.Table) -> Game {
-    Game { t, pressed: [0u8; 6], called: [0u8; 6], checked: 0, leader: t.n }
+    let leader = t.n
+    Game { t: t.clone(), pressed: [0u8; 6], called: [0u8; 6], checked: 0, leader }
 }
 
 @inline
@@ -23,6 +23,7 @@ pub fn Game.fold(mut g: Game) { g.t.fold() }
 @inline
 pub fn Game.call(mut g: Game) {
     let i = g.t.actor
+    if i >= g.t.n { return }
     if g.t.to_call() > 0 { g.called[i] = std.num.min(g.called[i] + 1, 9) } else { g.checked |= svan.poker.bit(i) }
     g.t.call()
 }
@@ -93,6 +94,7 @@ const EV_SIZE_ADJUST: bool = false
 /// The TKT-0188 candidate: with the switch on and `ev`, kinds 4..6 (0.95/1.45/2.6 pot)
 /// use a 5% larger multiplier. All-in and other kinds are unchanged; the crumb rule stays.
 pub fn size_to_ev(t: svan.poker.Table, kind: u64, ev: bool) -> i32 {
+    if kind == 7 { return t.max_to() }
     if !ev || !EV_SIZE_ADJUST { return size_to(t, kind) }
     let mid = if kind >= 4 && kind <= 6 { SIZE_MID[kind] * 1.05 } else { SIZE_MID[kind] }
     let max_to = t.max_to().to_i64()
@@ -138,11 +140,25 @@ pub fn board_view(board: [u8]) -> [f32; 8] {
 @inline(always)
 priv fn log2p(x: f32) -> f32 { std.f32.log2(1.0 + x) }
 
+/// Use the corrected postflop seat order for the position flags. Off until a play gate decides.
+pub const POSITION_FLAG_FIX: bool = false
+
+/// Whether `i` is in position (acting after) against the last aggressor, when one is known.
+fn position_flags(t: svan.poker.Table, i: u64, fix: bool) -> (f32, f32) {
+    let last_agg: u64 = if t.aggressor < t.n { t.aggressor } else { t.prev_aggressor }
+    if last_agg >= t.n || last_agg == i { return (0.0, 0.0) }
+    let actor_pos = (i + t.n - t.button) % t.n
+    let agg_pos = (last_agg + t.n - t.button) % t.n
+    let ip = if fix { actor_pos < agg_pos } else { actor_pos > agg_pos }
+    if ip { (1.0, 0.0) } else { (0.0, 1.0) }
+}
+
 /// What the actor's choice depends on, as the net's 64 inputs. No cards of anyone's.
-pub fn inputs(g: Game, board: [f32; 8], look: [f32; 19]) -> [f32; 64] {
+pub fn inputs(g: Game, board: [f32; 8], look: [f32; 19], pos_fix: bool = POSITION_FLAG_FIX) -> [f32; 64] {
     let x: [f32; 64] = [0.0f32; 64]
     let t = g.t
     let i = t.actor
+    if i >= t.n { return x }
     let bb = t.big_blind.to_f32()
     let pot = t.pot.to_f32()
     let call = t.to_call().to_f32()
@@ -191,12 +207,7 @@ pub fn inputs(g: Game, board: [f32; 8], look: [f32; 19]) -> [f32; 64] {
     if t.prev_aggressor < t.n && t.prev_aggressor != i { x[27] = 1.0 }
     let from_button = (i + t.n - t.button) % t.n
     // Last aggressor on this or the previous street: who the actor is in or out of position against.
-    let last_agg: u64 = if t.aggressor < t.n { t.aggressor } else { t.prev_aggressor }
-    let agg_for_pos: u64 = if last_agg < t.n { last_agg } else { t.button }
-    let actor_pos = (i + t.n - t.button) % t.n
-    let agg_pos = (agg_for_pos + t.n - t.button) % t.n
-    let ip_flag: f32 = if last_agg >= t.n || last_agg == i { 0.0 } else if actor_pos > agg_pos { 1.0 } else { 0.0 }
-    let oop_flag: f32 = if last_agg >= t.n || last_agg == i { 0.0 } else if actor_pos > agg_pos { 0.0 } else { 1.0 }
+    let (ip_flag, oop_flag) = position_flags(t, i, pos_fix)
     if t.street == 0 {
         // Button, small blind, big blind, then the seats before the button.
         let place: u64 = if from_button <= 2 { from_button } else { 5 - std.num.min(t.n - from_button, 3) + 1 }
@@ -222,6 +233,69 @@ pub fn inputs(g: Game, board: [f32; 8], look: [f32; 19]) -> [f32; 64] {
         x[36] = board[7]
     }
     for k in 0..19u64 { x[45 + k] = look[k] }
+    x
+}
+
+/// Public range/belief summary for one opponent seat from public weights and board strength shares.
+/// Returns `[width, mean_best, std_best, nut_share]`, all in `[0, 1]` (zeros if unpopulated).
+/// Uses strictly public state — never reads anyone's hole cards (feature v2, TKT-0224).
+pub fn range_summary(weight: [f32], best: [f32], mask: [u64], blocked: u64, seat: u64) -> [f32; 4] {
+    let base = seat * COMBOS
+    if base + COMBOS > weight.len || best.len < COMBOS || mask.len < COMBOS { return [0.0f32; 4] }
+    let max_w: f32 = 0.0
+    let sum_w: f64 = 0.0
+    let sum_b: f64 = 0.0
+    let sum_b2: f64 = 0.0
+    let nut_w: f64 = 0.0
+    let live_n: f32 = 0.0
+    for h in 0..COMBOS {
+        if mask[h] & blocked != 0 { continue }
+        live_n += 1.0
+        let w = weight[base + h]
+        if !(w > 0.0) || !std.f32.is_finite(w) { continue }
+        if w > max_w { max_w = w }
+        let wd = w.to_f64()
+        let b = std.f32.clamp(best[h], 0.0, 1.0).to_f64()
+        sum_w += wd
+        sum_b += wd * b
+        sum_b2 += wd * b * b
+        if b >= 0.85 { nut_w += wd }
+    }
+    if !(sum_w > 0.0) || !(live_n > 0.0) { return [0.0f32; 4] }
+    let thresh = max_w * 0.25
+    let wide_n: f32 = 0.0
+    for h in 0..COMBOS {
+        if mask[h] & blocked != 0 { continue }
+        if weight[base + h] >= thresh && thresh > 0.0 { wide_n += 1.0 }
+    }
+    let mean = sum_b / sum_w
+    let var = std.f64.max(sum_b2 / sum_w - mean * mean, 0.0)
+    [
+        std.f32.clamp(wide_n / live_n, 0.0, 1.0),
+        mean.to_f32(),
+        std.f64.sqrt(var).to_f32(),
+        (nut_w / sum_w).to_f32(),
+    ]
+}
+
+/// Versioned 80-input feature vector (feature v2, TKT-0224).
+/// Slots 0..64 match `inputs(...)` identically; 64..72 hold the 8 Book v2 context habits;
+/// 72..76 hold per-street action history; 76..80 hold public range/belief summaries.
+pub fn inputs_v2(g: Game, board: [f32; 8], look: [f32; 19], ctx: [f32; 8], range: [f32; 4], pos_fix: bool = POSITION_FLAG_FIX) -> [f32; 80] {
+    let base = inputs(g, board, look, pos_fix)
+    let x: [f32; 80] = [0.0f32; 80]
+    for i in 0..64u64 { x[i] = base[i] }
+    for k in 0..8u64 { x[64 + k] = ctx[k] }
+    let t = g.t
+    let i = t.actor
+    if t.aggressor < t.n {
+        if t.aggressor == i { x[72] = 1.0 } else if t.live(t.aggressor) { x[73] = 1.0 }
+    }
+    let bb = std.f32.max(t.big_blind.to_f32(), 1.0)
+    if t.pot_before_bet > 0 { x[74] = log2p(t.pot_before_bet.to_f32() / bb) * 0.1 }
+    let checked = ((g.checked >> i.to_u32()) & 1).to_f32()
+    x[75] = std.f32.clamp((g.called[i].to_f32() + checked) * 0.25, 0.0, 1.0)
+    for k in 0..4u64 { x[76 + k] = range[k] }
     x
 }
 
@@ -270,11 +344,17 @@ pub fn observe(g: Game, mut s: Stats, kind: svan.api.Kind, to: i32) {
 
 /// Share of two-card hands on this board weaker than `hole`, ties counted half. 0.5 if unknown.
 pub fn shown_strength(board: [u8], hole: [u8]) -> f32 {
-    if board.len < 3 || hole.len != 2 { return 0.5 }
+    if board.len < 3 || board.len > 5 || hole.len != 2 { return 0.5 }
     let a = hole[0]
     let b = hole[1]
     if a > 51 || b > 51 || a == b { return 0.5 }
-    let bm = svan.poker.set_of(board)
+    let bm: u64 = 0
+    for c in board {
+        if c > 51 { return 0.5 }
+        let m = svan.poker.card_bit(c)
+        if bm & m != 0 { return 0.5 }
+        bm |= m
+    }
     let hb = svan.poker.card_bit(a) | svan.poker.card_bit(b)
     if bm & hb != 0 { return 0.5 }
     let dead = bm | hb
@@ -303,7 +383,7 @@ pub fn Book.learn(mut b: Book, h: svan.api.Record) {
     let g = Game.new(r.t)
     let n = h.players.len()
     if n == 0 || n > 6 { return }
-    let s: [Stats; 6] = [Stats.new(); 6]
+    let s: [Stats; 6] = [Stats.new(), Stats.new(), Stats.new(), Stats.new(), Stats.new(), Stats.new()]
     let entered: u32 = 0
     for i in 0..n { s[i] = b.get(h.players[i].name) }
     for a in h.acts {
@@ -313,7 +393,7 @@ pub fn Book.learn(mut b: Book, h: svan.api.Record) {
         if i != g.t.actor || i >= n || g.t.street != a.street.to_u64() { break }
         let to = std.num.min(g.t.street_in[i].to_i64() + a.added, g.t.max_to().to_i64()).to_i32()
         if !a.forced { observe(g, mut s[i], a.kind, to) }
-        if g.t.street == 0 && a.added > 0 { entered |= svan.poker.bit(i) }
+        if !a.forced && g.t.street == 0 && a.added > 0 { entered |= svan.poker.bit(i) }
         if !g.act(r.at, a) { break }
     }
     for i in 0..n {
@@ -351,7 +431,7 @@ pub fn Book.score(b: Book, h: svan.api.Record) -> (f64, f64, u64) {
     let g = Game.new(r.t)
     let n = h.players.len()
     if n == 0 || n > 6 { return (0.0, 0.0, 0) }
-    let s: [Stats; 6] = [Stats.new(); 6]
+    let s: [Stats; 6] = [Stats.new(), Stats.new(), Stats.new(), Stats.new(), Stats.new(), Stats.new()]
     for i in 0..n { s[i] = b.get(h.players[i].name) }
     let v2: f64 = 0.0
     let v1: f64 = 0.0

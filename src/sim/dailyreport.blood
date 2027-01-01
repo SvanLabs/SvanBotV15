@@ -1,0 +1,323 @@
+/// The owner daily report formatter, ported from the Python heredoc that used to live in
+/// `tools/daily.sh` (the twin kept as `tools/daily_report.py`, TKT-0231).
+/// Usage: `blood run --release svan.sim.dailyreport.main -- <tmp-dir> <incidents.json | ""> [now-ms]`
+/// The tmp dir holds `results`, `truth`, `times`, `decisions` and `knowledge` as
+/// `tools/daily.sh` prepares them; the report goes to stdout, byte-identical to the twin.
+namespace svan.sim.dailyreport
+
+const DAY_MS: f64 = 86400000.0
+const HOUR_MS: f64 = 3600000.0
+
+/// Python `str()` of a JSON float: whole values keep `.0` (`10001.0`), fractions print
+/// shortest (`12.5`). Integers print plain; the caller knows which text it held
+/// (`std.json.Value.as_i64` accepts only integer text, so the two never blur).
+priv fn py_float(x: f64) -> str {
+    if x == std.f64.floor(x) && x.abs() < 9007199254740992.0 { return "${x.to_i64()}.0" }
+    "$x"
+}
+
+/// A JSON number as the twin sees it: its f64 value and its Python `str()`.
+priv fn num_parts(x: std.json.Value) -> Option<(f64, str)> {
+    let .Some(f) = x.as_f64() else { return .None }
+    if x.as_i64() is .Some(i) { return .Some((f, "$i")) }
+    .Some((f, py_float(f)))
+}
+
+/// Python `f"{x:.0f}"` / `f"{x:.1f}"`: round half to even at the kept digit.
+priv fn fixed(x: f64, decimals: u64) -> str {
+    let scale: f64 = if decimals == 1 { 10.0 } else { 1.0 }
+    let scaled = x * scale
+    let floored = std.f64.floor(scaled)
+    let frac = scaled - floored
+    let rounded: f64 = if frac > 0.5 {
+        floored + 1.0
+    } else if frac < 0.5 {
+        floored
+    } else if floored % 2.0 == 0.0 {
+        floored
+    } else {
+        floored + 1.0
+    }
+    let sign = if rounded < 0.0 { "-" } else { "" }
+    let mag = rounded.abs().to_i64()
+    if decimals == 0 { return "$sign$mag" }
+    "$sign${mag / 10}.${mag % 10}"
+}
+
+/// The one `results` regex of the Python twin, on the line results.blood writes:
+/// `all-ins <n> chips, <bb100> ± <ci> bb/100`, alarming when the sum is below zero.
+priv fn fair_alarm(results: str) -> Option<str> {
+    let from: u64 = 0
+    while from < results.len() {
+        let .Some(at) = std.text.find_sub_in(results, from, results.len(), "all-ins ") else { return .None }
+        let after = at + "all-ins ".len()
+        let .Some(chips) = std.text.find_sub_in(results, after, results.len(), " chips, ") else { return .None }
+        let token = results[after..chips].clone()
+        from = chips + 1
+        if token.is_empty() || token.contains(" ") { continue }
+        let g1_from = chips + " chips, ".len()
+        let .Some(mid) = std.text.find_sub_in(results, g1_from, results.len(), " ± ") else { return .None }
+        let g1 = results[g1_from..mid].clone()
+        let g2_from = mid + " ± ".len()
+        let .Some(end) = std.text.find_sub_in(results, g2_from, results.len(), " bb/100") else { return .None }
+        let g2 = results[g2_from..end].clone()
+        let v1 = try { std.num.parse_f64(g1)? } catch { std.Malformed { .. } => continue }
+        let v2 = try { std.num.parse_f64(g2)? } catch { std.Malformed { .. } => continue }
+        if v1 + v2 < 0.0 { return .Some("the bots lose: $g1 ± $g2 bb/100 without the luck of all-ins") }
+        return .None
+    }
+    .None
+}
+
+pub struct Scan {
+    day: u64 = 0,
+    blind: u64 = 0,
+    /// The slowest `ms` in the last day, with its Python `str()` beside it.
+    slow_max: Option<(f64, str)> = .None,
+    last: f64 = 0.0,
+    recent_ms: Vec<(f64, str)> = [],
+    recent_samples: f64 = 0.0,
+    recent_ms_sum: f64 = 0.0,
+    old_ms: Vec<(f64, str)> = [],
+    old_samples: f64 = 0.0,
+    old_ms_sum: f64 = 0.0,
+}
+
+/// One pass, both of the twin's loops: the last-24-hours count and the recent/old buckets.
+priv fn scan(decisions: str, now: f64) -> Scan {
+    let s = Scan {}
+    for line in decisions.lines() {
+        let v = try { std.json.Value.parse(line)? } catch { std.json.Bad { .. } => continue }
+        if !v.is_object() { continue }
+        // `at`: absent reads 0 and stays valid; a wrong type reads 0 for the count
+        // but drops the line from the recent/old buckets, as the twin's second loop does.
+        let at_valid = true
+        let at: f64 = 0.0
+        if v.get_view("at") is .Some(x) {
+            if x.as_f64() is .Some(f) { at = f } else { at_valid = false }
+        }
+        if at > s.last { s.last = at }
+        let ms_valid = true
+        let ms: f64 = 0.0
+        let ms_text: str = "0"
+        if v.get_view("ms") is .Some(x) {
+            if num_parts(x) is .Some((f, t)) {
+                ms = f
+                ms_text = t
+            } else {
+                ms_valid = false
+            }
+        }
+        let think_obj = if v.get_view("think") is .Some(t) { t.is_object() } else { false }
+        if now - at <= DAY_MS {
+            s.day += 1
+            if !think_obj { s.blind += 1 }
+            if ms_valid && v.get_view("ms") is .Some(_) {
+                if s.slow_max is .Some((m, _)) {
+                    if ms > m { s.slow_max = .Some((ms, ms_text.clone())) }
+                } else {
+                    s.slow_max = .Some((ms, ms_text.clone()))
+                }
+            }
+        }
+        if at_valid && ms_valid && think_obj && ms > 0.0 {
+            let samples = if v.get_view("think") is .Some(t) {
+                if t.get_view("samples") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+            if now - at <= DAY_MS {
+                s.recent_ms.push((ms, ms_text.clone()))
+                s.recent_samples += samples
+                s.recent_ms_sum += ms
+            } else {
+                s.old_ms.push((ms, ms_text.clone()))
+                s.old_samples += samples
+                s.old_ms_sum += ms
+            }
+        }
+    }
+    s
+}
+
+priv fn truthy(v: std.json.Value) -> bool {
+    if v.is_null() { return false }
+    if v.is_bool() { return v.as_bool() ?? false }
+    if v.is_number() { return (v.as_f64() ?? 1.0) != 0.0 }
+    if v.is_str() { return v.len() > 0 }
+    v.len() > 0
+}
+
+/// Python `str(x.get('what') or 'an incident is open')` for the shapes incidents.json holds.
+priv fn incident_what(x: std.json.Value) -> str {
+    let .Some(w) = x.get_view("what") else { return "an incident is open" }
+    if !truthy(w) { return "an incident is open" }
+    if w.is_str() { return w.as_str() ?? "an incident is open" }
+    if w.is_number() {
+        if num_parts(w) is .Some((_, t)) { return "$t" }
+        return "an incident is open"
+    }
+    if w.is_bool() { return "True" }
+    "an incident is open"
+}
+
+priv fn incident_alarms(text: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(t) = text else { return out }
+    let raw = try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => {
+        out.push("incidents.json could not be read")
+        return out
+    } }
+    if !raw.is_object() {
+        out.push("incidents.json could not be read")
+        return out
+    }
+    if raw.get_view("list") is .Some(list) {
+        if !list.is_array() {
+            out.push("incidents.json could not be read")
+            return out
+        }
+        for i in 0u64..list.len() {
+            if list.at_view(i) is .Some(x) && x.is_object() {
+                let open = if x.get_view("until") is .Some(u) { !truthy(u) } else { true }
+                if open { out.push(incident_what(x)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() { out.push(line.clone()) }
+    out
+}
+
+priv fn marked(text: str) -> str {
+    let keep: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("LEAK") || line.starts_with("No kind") { keep.push(line.clone()) }
+    }
+    if keep.is_empty() { return "Nothing counted." }
+    std.text.join(keep, "\n")
+}
+
+pub fn report(results: str, truth: str, times: str, knowledge: str, decisions: str, incidents: Option<str>, now_ms: i64) -> str {
+    let now = now_ms.to_f64()
+    let s = scan(decisions, now)
+    let alarms: Vec<str> = []
+    if fair_alarm(results) is .Some(a) { alarms.push(a) }
+    if s.day > 0 && s.blind.to_f64() / s.day.to_f64() > 0.01 {
+        alarms.push("${s.blind} of ${s.day} turns in the last 24 hours were played without thought")
+    }
+    if s.slow_max is .Some((m, t)) && m > 10000.0 { alarms.push("a decision took $t ms") }
+    if s.recent_ms.len() >= 200 && s.old_ms.len() >= 200 {
+        let speed = s.recent_samples / s.recent_ms_sum
+        let was = s.old_samples / s.old_ms_sum
+        if speed * 2.0 < was {
+            alarms.push("thinking is slower than it was: ${fixed(speed * 1000.0, 0)} deals looked at in a second, before the last day ${fixed(was * 1000.0, 0)}")
+        }
+        let recent_sorted = s.recent_ms.clone()
+        recent_sorted.sort_by { a, b => a.0.cmp(b.0) }
+        let old_sorted = s.old_ms.clone()
+        old_sorted.sort_by { a, b => a.0.cmp(b.0) }
+        let med = recent_sorted[recent_sorted.len() / 2].clone()
+        let before = old_sorted[old_sorted.len() / 2].clone()
+        if med.0 > 2.0 * before.0 && med.0 - before.0 >= 150.0 {
+            alarms.push("answers take longer than they did: usually ${med.1} ms in the last day, before that ${before.1} ms")
+        }
+    }
+    for a in incident_alarms(incidents) { alarms.push(a.clone()) }
+    if now - s.last > HOUR_MS {
+        alarms.push("no decision for ${fixed((now - s.last) / HOUR_MS, 1)} hours")
+    }
+
+    let rfc = std.time.format_rfc3339(std.time.Timestamp { ns: now_ms * 1000000 })
+    let stamp = if rfc.len() >= 16 { "${rfc[0..10].clone()} ${rfc[11..16].clone()} UTC" } else { "$rfc UTC" }
+    let out = "# The bots about themselves, $stamp \n\n"
+    if alarms.is_empty() {
+        out.push("No alarm.\n")
+    } else {
+        let lines: Vec<str> = []
+        for a in alarms { lines.push("ALARM: $a") }
+        out.push(std.text.join(lines, "\n"))
+        out.push("\n")
+    }
+    let longest = if s.slow_max is .Some((_, t)) { t.clone() } else { "0" }
+    out.push("\nLast 24 hours: ${s.day} decisions, ${s.blind} without thought, longest $longest ms.\n\n## Results\n\n")
+    let result_lines = lines_of(results)
+    let shown: Vec<str> = []
+    if !result_lines.is_empty() {
+        shown.push(result_lines[0].clone())
+        let from = if result_lines.len() > 9 { result_lines.len() - 9 } else { 0 }
+        for i in from..result_lines.len() { shown.push(result_lines[i].clone()) }
+    }
+    out.push(std.text.join(shown, "\n"))
+    out.push("\n")
+    let clear: Vec<str> = []
+    for line in truth.lines() {
+        if line.contains("<-- clear") { clear.push(line.clone()) }
+    }
+    out.push("\n## Where what we promise and what comes differ clearly\n\n")
+    out.push(if clear.is_empty() { "Nowhere." } else { std.text.join(clear, "\n") })
+    out.push("\n")
+    let marker = "\nThe last "
+    // The twin crashes when the marker is absent; knowledge.blood always writes it,
+    // so here the whole text simply counts as the season.
+    let season: str = knowledge.clone()
+    let recent: str = ""
+    if std.text.find_sub_in(knowledge, 0, knowledge.len(), marker) is .Some(at) {
+        season = knowledge[0..at].clone()
+        recent = knowledge[at + marker.len()..knowledge.len()].clone()
+    }
+    let head: str = if std.text.find_sub_in(recent, 0, recent.len(), " alone") is .Some(at) {
+        recent[0..at].clone()
+    } else {
+        recent.clone()
+    }
+    out.push("\n## Kinds of spots that bring less than they should\n\nThe season:\n${marked(season)}\n\nThe last $head:\n${marked(recent)}\n")
+    out.push("\n## Time per decision\n\n")
+    out.push(times)
+    out.push("\n")
+    out
+}
+
+priv fn read_required(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot read $path")
+            .None
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: svan.sim.dailyreport.main -- <tmp-dir> <incidents.json | \"\"> [now-ms]")
+        return 2
+    }
+    let dir = args[0]
+    let now_ms: i64 = std.sys.Clock.wall().ns / 1000000
+    if args.len() > 2 {
+        let parsed_now: Option<i64> = try { .Some(std.num.parse_i64(args[2])?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+        if parsed_now is .Some(v) {
+            now_ms = v
+        } else {
+            std.sys.Stdio.eprintln("usage: svan.sim.dailyreport.main -- <tmp-dir> <incidents.json | \"\"> [now-ms]")
+            return 2
+        }
+    }
+    let .Some(results) = read_required("$dir/results") else { return 1 }
+    let .Some(truth) = read_required("$dir/truth") else { return 1 }
+    let .Some(times) = read_required("$dir/times") else { return 1 }
+    let .Some(decisions) = read_required("$dir/decisions") else { return 1 }
+    let .Some(knowledge) = read_required("$dir/knowledge") else { return 1 }
+    let incidents: Option<str> = if args[1].is_empty() {
+        .None
+    } else {
+        try { .Some(std.sys.Fs.read_text(args[1])?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .Some("") }
+    }
+    try { std.sys.Stdio.write_out(report(results, truth, times, knowledge, decisions, incidents, now_ms))? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}

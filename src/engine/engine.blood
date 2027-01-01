@@ -39,21 +39,30 @@ const ROUNDS: u64 = 10
 const WIDE_ROUNDS: u64 = 33
 
 pub fn Engine.new() -> Engine {
-    let net = Policy.load(FIELD_POLICY) ?? Policy.new(0)
-    let own = Policy.load(OWN_POLICY)
-    let more: Vec<Policy> = []
-    for text in MORE_POLICIES { if Policy.load(text) is .Some(p) { more.push(p) } }
+    let pack = embedded_pack()
     Engine {
-        brain: Brain { policy: move net, more: move more, own: move own, combos: Combos.new(), personal: true },
+        brain: Brain { policy: move pack.policy, more: move pack.more, own: move pack.own, combos: Combos.new(), personal: true },
         book: Book.new(), hands: 0, turns: 0, last: .None, others: [], patience_ms: 1500, round: ROUND,
     }
+}
+
+/// Builds an engine loading all 7 nets from `dir` atomically, falling back to embedded nets.
+/// Returns the engine and its `PackReport` so callers can log or fail doctor checks on fallback.
+pub fn Engine.from_dir(dir: str, explicit: bool) -> (Engine, PackReport) needs { std.sys.Fs } {
+    let pack = load_pack_dir(dir, explicit)
+    let report = pack.report
+    let e = Engine {
+        brain: Brain { policy: move pack.policy, more: move pack.more, own: move pack.own, combos: Combos.new(), personal: true },
+        book: Book.new(), hands: 0, turns: 0, last: .None, others: [], patience_ms: 1500, round: ROUND,
+    }
+    (move e, report)
 }
 
 /// Whether this build can play: all nets are whole, and a plain spot is thought through to a
 /// sensible answer. The updater asks before it lets a version near a table.
 pub fn self_test() -> bool {
-    if Policy.load(FIELD_POLICY).is_none() || Policy.load(OWN_POLICY).is_none() { return false }
-    for text in MORE_POLICIES { if Policy.load(text).is_none() { return false } }
+    let pack = embedded_pack()
+    if !pack.report.ok || pack.own.is_none() || pack.more.len() != MORE_POLICIES.len { return false }
     let players: Vec<svan.api.Player> = [
         svan.api.Player { seat: 0, name: "a", stack: 2000, post: 10 },
         svan.api.Player { seat: 1, name: "b", stack: 2000, post: 20 },
@@ -125,11 +134,30 @@ fn Engine.follow_with(e: Engine, spot: svan.api.Spot, atlas: AtlasIndex, raw: [u
     if board_mask & svan.poker.set_of(spot.hole.view_of()) != 0 { return .None }
     let .Some(r) = Replay.start(spot.players, spot.button, spot.big_blind) else { return .None }
     let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
-    for i in 0..spot.players.len() { looks[i] = e.book.get(spot.players[i].name).look() }
+    let ctxs: [[f32; 8]; 6] = [[0.0f32; 8]; 6]
+    let reads: [Read; 6] = [Read.none(); 6]
+    let beliefs = unknown_beliefs()
+    for i in 0..spot.players.len() {
+        let st = e.book.get(spot.players[i].name)
+        looks[i] = st.look()
+        if e.brain.p72.is_some() { ctxs[i] = st.look_context() }
+        if e.brain.deviation || e.brain.safe_exploit { reads[i] = Read.of(st) }
+        if e.brain.opp_v2 || e.brain.exploit_ctrl { beliefs[i] = OpponentBelief.of(st, e.book.lean(spot.players[i].name)) }
+    }
     let k = Track.new(e.brain, r.t, looks, 1)
+    if e.brain.p72.is_some() { k.know_ctxs(ctxs) }
+    k.know_reads(reads)
+    if e.brain.opp_v2 || e.brain.exploit_ctrl { k.know_beliefs(move beliefs) }
     if e.brain.personal {
         let leans: Vec<Lean> = []
-        for p in spot.players { leans.push(e.book.lean(p.name)) }
+        for i in 0..spot.players.len() {
+            let raw_lean = e.book.lean(spot.players[i].name)
+            if e.brain.opp_v2 {
+                leans.push(hierarchical_lean(raw_lean, k.beliefs[i].archetype, k.beliefs[i].shift_score))
+            } else {
+                leans.push(raw_lean)
+            }
+        }
         k.know(leans)
     }
     for x in 0..spot.acts.len() + 1 {
@@ -175,7 +203,7 @@ fn Engine.read(mut e: Engine, spot: svan.api.Spot, atlas: AtlasIndex, raw: [u8])
 /// Notes the thought and makes it a move the venue offers.
 fn Engine.settle(mut e: Engine, spot: svan.api.Spot, t: Thought) -> svan.api.Move {
     if t.samples == 0 { return safe(spot) }
-    e.last = .Some(t)
+    e.last = .Some(t.clone())
     if t.best == 0 { return safe(spot) }
     if t.best == 1 || spot.max_raise_to <= 0 { return if spot.call <= 0 { .Check } else { .Call } }
     .RaiseTo(std.num.min(std.num.max(t.to[t.best].to_i64(), spot.min_raise_to), spot.max_raise_to))
@@ -185,6 +213,20 @@ fn safe(spot: svan.api.Spot) -> svan.api.Move { if spot.call <= 0 { .Check } els
 
 /// Toggle per-opponent personal `Lean` reads (`data/no-reads` kill-switch).
 pub fn Engine.set_personal(mut e: Engine, on: bool) { e.brain.personal = on }
+
+/// Toggle Opponent Intelligence V2 (hierarchical archetype priors + shift-aware Lean).
+pub fn Engine.set_opp_v2(mut e: Engine, on: bool) { e.brain.opp_v2 = on }
+
+/// Toggle M3 uncertainty-aware exploitative strategy controller (`exploit.blood`).
+pub fn Engine.set_exploit_ctrl(mut e: Engine, on: bool) { e.brain.exploit_ctrl = on }
+
+/// Set equity-gated fold-equity bluff-raise dampener (`0.0` = off; `BLUFF_DAMP_DEFAULT` = `0.08`).
+pub fn Engine.set_bluff_damp(mut e: Engine, df: f32) { e.brain.bluff_damp = std.f32.clamp(df, 0.0, 0.30) }
+
+/// Inspect unified Opponent Intelligence V2 belief for a named opponent.
+pub fn Engine.belief_of(e: Engine, name: str) -> OpponentBelief {
+    OpponentBelief.of(e.book.get(name), e.book.lean(name))
+}
 
 /// Chooses our action. Always returns something the venue offers.
 pub fn Engine.decide(mut e: Engine, spot: svan.api.Spot) -> svan.api.Move {
@@ -199,10 +241,13 @@ pub fn Engine.decide_with(mut e: Engine, spot: svan.api.Spot, atlas: AtlasIndex,
     let t = e.brain.think_with_atlas(k, hand, e.round, e.turns * 64, mut scratch, atlas, raw)
     if e.refine {
         for round in 1..ROUNDS {
-            if t.samples == 0 || t.sure() || std.perf.now_ns() - began > e.patience_ms * 1_000_000 { break }
+            if t.samples == 0 || t.sure(e.brain.sure_fold) || std.perf.now_ns() - began > e.patience_ms * 1_000_000 { break }
             t.add(e.brain.think_with_atlas(k, hand, e.round, e.turns * 64 + round, mut scratch, atlas, raw))
         }
     }
+    e.brain.deviate(k, mut t)
+    e.brain.apply_bluff_damp(k, mut t)
+    e.brain.apply_exploit_ctrl(k, mut t)
     e.settle(spot, t)
 }
 
@@ -218,14 +263,17 @@ pub fn Engine.decide_wide_with(mut e: Engine, spot: svan.api.Spot, workers: u64,
     let scratch = ThinkScratch.sized(k.g.t.street)
     let t = e.brain.think_with_atlas(k, hand, ROUND, seed, mut scratch, atlas, raw)
     let round: u64 = 1
-    while e.refine && round < WIDE_ROUNDS && t.samples > 0 && !t.sure() && std.perf.now_ns() - began <= e.patience_ms * 1_000_000 {
+    while e.refine && round < WIDE_ROUNDS && t.samples > 0 && !t.sure(e.brain.sure_fold) && std.perf.now_ns() - began <= e.patience_ms * 1_000_000 {
         let count = std.num.min(width, WIDE_ROUNDS - round)
         for o in e.brain.think_wide(k, hand, seed + round, count, atlas, raw) {
             t.add(o)
-            if t.sure() { break }
+            if t.sure(e.brain.sure_fold) { break }
         }
         round += count
     }
+    e.brain.deviate(k, mut t)
+    e.brain.apply_bluff_damp(k, mut t)
+    e.brain.apply_exploit_ctrl(k, mut t)
     e.settle(spot, t)
 }
 

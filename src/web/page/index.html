@@ -38,6 +38,7 @@
     <a href="#stats"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M3 17V9m4.700 8V4m4.600 13v-6m4.700 6V7"/></svg>Stats</a>
     <a href="#health"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 10.500h4l2-5.500 4 10 2-4.500h4"/></svg>Health</a>
     <a href="#lab"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M8 2.500v5L3 16a1.500 1.500 0 0 0 1.300 2h11.400A1.500 1.500 0 0 0 17 16l-5-8.500v-5M6.500 2.500h7M6 12.500h8"/></svg>Lab</a>
+    <a href="#fixes"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M12.500 3.500a4 4 0 0 0-5 5L3 13l4 4 4.500-4.500a4 4 0 0 0 5-5l-2.500 2.500-2-2 2.500-2.500Z"/></svg>Fixes</a>
     <a href="#updates"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 13V3m0 0L6 7m4-4 4 4M3 13v4h14v-4"/></svg>Updates<i id="mark" hidden></i></a>
   </nav>
   <button id="seekopen" aria-label="Search, key /"><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8.500" cy="8.500" r="5.500"/><path d="m13 13 5 5"/></svg></button>
@@ -135,9 +136,9 @@
       <label>Day (UTC)<input name="day" type="date"></label>
       <label>Version<input name="v" autocomplete="off" maxlength="12" placeholder="Any"></label>
       <label>Order<select name="order"><option value="">Newest first</option><option value="most">Biggest first</option></select></label>
-      <label>Player<input name="player" type="search" autocomplete="off" placeholder="Any"></label>
+      <label>Player<input name="player" type="search" autocomplete="off" maxlength="64" placeholder="Any"></label>
     </form>
-    <ol class="feed" id="past"></ol><p class="row"><button type="button" id="older" hidden>Older hands</button> <button type="button" id="keep" hidden>Save this list as a table (CSV)</button></p></section>
+    <div class="scroll"><ol class="feed" id="past"></ol></div><p class="row"><button type="button" id="older" hidden>Older hands</button> <button type="button" id="keep" hidden>Save this list as a table (CSV)</button></p></section>
 </article>
 
 <article id="stats" hidden>
@@ -167,6 +168,10 @@
     <div class="tools sieve" id="labtools" hidden><label>Show<select id="labkind"><option value="">All</option><option value="kept">Kept</option><option value="dropped">Dropped</option><option value="other">No change needed</option></select></label><label>Find<input type="search" id="labfind" autocomplete="off" placeholder="nets, river, balanced"></label></div>
     <ul class="lines tried" id="tried"></ul></section>
   <div id="labmore" hidden>
+    <section class="box" id="labopp" hidden><header><h2>Opponent intelligence V2</h2><p id="oppsub"></p></header><p class="dim" id="oppnote"></p><div id="oppmetrics"></div><div id="opprel"></div><div id="opparch"></div></section>
+    <section class="box"><header><h2>Experiments</h2><p id="expsub"></p></header><p class="dim" id="expnote"></p>
+      <div class="tools sieve"><label>Status<select id="expstatus"><option value="">All</option><option value="passed">Passed</option><option value="failed">Failed</option><option value="not-proven">Not proven</option><option value="queued">Queued / Running</option></select></label><button type="button" id="labexport">Export JSON</button></div>
+      <div id="experiments"></div></section>
     <section class="box"><header><h2>What our decisions bring</h2><p id="spotsub"></p></header><p class="dim">Chips from the decision to the end of the hand, without the luck of all-ins. Folding would bring 0. A line is marked only when luck can't explain it, with all lines counted together.</p>
       <div class="tools sieve"><label>Hands<select id="spotdays"><option value="">The season</option><option value="recent">The last days</option></select></label><label>Show<select id="spotkind"><option value="">All</option><option value="leak">Marked</option><option value="raise">Raises</option></select></label></div><div id="spots"></div></section>
     <section class="box"><header><h2>Versions</h2><p>what each changed, and what the bots won with it</p></header><div id="labversions"></div></section>
@@ -174,6 +179,12 @@
     <section class="box"><header><h2>Gates</h2><p>what must be shown before we call it proven</p></header><ul class="lines" id="gates"></ul></section>
     <p class="dim">This page only shows. Tests are started on the server, never from here: the website runs beside the bots' keys.</p>
   </div>
+</article>
+
+<article id="fixes" hidden>
+  <h1 class="gone">Fixes</h1>
+  <section class="box"><header><h2>What to fix next</h2><p id="fixsub"></p></header><p class="dim" id="fixnote"></p><ul class="fixes" id="fixlist"></ul></section>
+  <p class="dim">Copy a prompt into a coding agent. This page only shows and copies; it never changes the bots, weights or gates.</p>
 </article>
 
 <article id="command" hidden>
@@ -302,6 +313,17 @@
   <p class="legend" id="matrixkey"></p>
   <p class="row"><button type="button" id="matrixcopy">Copy as text</button></p>
 </dialog>
+<dialog id="logdialog" closedby="any" aria-labelledby="logdialogtitle">
+  <header>
+    <div>
+      <h2 id="logdialogtitle">Changelog</h2>
+      <p class="dim" id="logdialogmeta"></p>
+    </div>
+    <button type="button" id="logdialogclose">Close</button>
+  </header>
+  <div id="logdialogbody" class="logbody"></div>
+  <p class="row"><button type="button" class="go" id="logdialogcopy">Copy</button></p>
+</dialog>
 <dialog id="looks" closedby="any" aria-labelledby="looksname">
   <h2 id="looksname">Look and motion</h2>
   <p class="dim">Kept in this browser.</p>
@@ -317,7 +339,7 @@
     <p class="row"><button class="go">Unlock</button><button type="button" id="close">Cancel</button></p>
   </form>
 </dialog>
-<dialog id="player" closedby="any" aria-labelledby="whoname">
+<dialog id="player" closedby="any" aria-label="Player">
   <header><div id="whohead"></div><button class="shut" aria-label="Close">Close</button></header>
   <div id="whobody"></div>
 </dialog>

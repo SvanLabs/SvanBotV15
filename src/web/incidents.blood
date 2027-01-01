@@ -5,6 +5,8 @@ namespace svan.web
 /// A bot may be away this long, as in an update, before it counts.
 const AWAY_LONG_MS: i64 = 300_000
 const KEPT: u64 = 200
+/// The largest Unix millisecond time a page can show.
+const INCIDENT_MOST_TIME_MS: i64 = 9_223_372_036_854
 
 @derive(std.Json, Eq, Show)
 pub struct Incident {
@@ -59,12 +61,14 @@ pub fn Incidents.missing(mut s: Incidents, files: Vec<str>, paused: bool, now: i
     let out: Vec<(str, str)> = []
     for text in files {
         let b = std.json.decode<Bot>(text) ?? continue
-        let gone = now - b.at > SILENT_MS || b.state == "offline"
+        let bad_time = b.at < 0 || b.at > INCIDENT_MOST_TIME_MS || b.at > now + 60_000
+        let gone = bad_time || b.state == "offline" || (now >= b.at && now - b.at > SILENT_MS)
         if !gone || paused || b.trouble.starts_with("Resting") {
             let _ = s.away.remove(b.bot)
             continue
         }
         let since = s.away.lookup(b.bot) ?? now
+        if since < 0 || since > now { since = now }
         s.away.insert(b.bot.clone(), since)
         if now - since >= AWAY_LONG_MS { out.push(("bot ${b.bot}", if b.trouble.is_empty() { "${b.bot} is not connected" } else { "${b.bot} is not playing: ${b.trouble}" })) }
     }

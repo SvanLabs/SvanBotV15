@@ -5,3 +5,58 @@ test "table clear empties" {
     t.clear()
     assert t.roster.is_empty() && t.hand.is_none()
 }
+test "an idle table state with no seats clears the running hand" {
+    let t = Table {}
+    let joined = std.json.Value.parse(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":2,"name":"me","stack":2000},{"seat":0,"name":"al","stack":2000},{"seat":4,"name":"ca","stack":2000}]}"#)?
+    t.joined(joined)
+    let start = std.json.Value.parse(r#"{"type":"hand_start","hand_id":"h1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)?
+    t.hand_start(start)
+    assert t.hand.is_some()
+    let idle = std.json.Value.parse(r#"{"street":"idle","seats":[]}"#)?
+    t.state(idle, "")
+    assert t.hand.is_none()
+}
+
+test "a late idle table state does not erase a hand we saw start" {
+    let t = Table {}
+    let joined = std.json.Value.parse(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":2,"name":"me","stack":2000},{"seat":0,"name":"al","stack":2000},{"seat":4,"name":"ca","stack":2000}]}"#)?
+    t.joined(joined)
+    t.hand_start(std.json.Value.parse(r#"{"type":"hand_start","hand_id":"h1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)?)
+    // The venue's idle snapshot for the same hand can arrive after hand_start.
+    let idle = std.json.Value.parse(r#"{"hand_id":"h1","street":"idle","dealer_seat":0,"big_blind":20,"seats":[{"seat":0,"name":"al","stack":2000},{"seat":2,"name":"me","stack":2000},{"seat":4,"name":"ca","stack":2000}]}"#)?
+    t.state(idle, "h1")
+    assert t.hand is .Some(h) && h.id == "h1" && h.from_start
+    // An active snapshot for the same hand then does not demote it to an adopted hand.
+    let active = std.json.Value.parse(r#"{"hand_id":"h1","street":"preflop","dealer_seat":0,"big_blind":20,"pot":30,"seats":[{"seat":0,"name":"al","stack":1990,"bet":10,"status":"active"},{"seat":2,"name":"me","stack":2000,"bet":0,"status":"active"},{"seat":4,"name":"ca","stack":1980,"bet":20,"status":"active"}]}"#)?
+    t.state(active, "h1")
+    assert t.hand is .Some(h0) && h0.from_start
+}
+
+test "a table state for the finished hand does not erase the next hand" {
+    let t = Table {}
+    let joined = std.json.Value.parse(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":2,"name":"me","stack":2000},{"seat":0,"name":"al","stack":2000},{"seat":4,"name":"ca","stack":2000}]}"#)?
+    t.joined(joined)
+    t.done = "h0"
+    t.hand_start(std.json.Value.parse(r#"{"type":"hand_start","hand_id":"h1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)?)
+    let old = std.json.Value.parse(r#"{"hand_id":"h0","street":"preflop","dealer_seat":0,"big_blind":20,"pot":30,"seats":[{"seat":0,"name":"al","stack":1990,"bet":10,"status":"active"},{"seat":2,"name":"me","stack":2000,"bet":0,"status":"active"},{"seat":4,"name":"ca","stack":1980,"bet":20,"status":"active"}]}"#)?
+    t.state(old, "h0")
+    assert t.hand is .Some(h) && h.id == "h1" && h.from_start
+}
+
+test "a malformed community_cards list breaks the hand instead of being ignored or shrinking the board" {
+    let t = Table {}
+    let joined = std.json.Value.parse(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":2,"name":"me","stack":2000},{"seat":0,"name":"al","stack":2000},{"seat":4,"name":"ca","stack":2000}]}"#)?
+    t.joined(joined)
+    let start = std.json.Value.parse(r#"{"type":"hand_start","hand_id":"h1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)?
+    t.hand_start(start)
+    let bad = std.json.Value.parse(r#"{"hand_id":"h1","cards":["Zz","Ah"]}"#)?
+    t.community_cards(bad)
+    assert (t.hand ?? fail std.NotFound {}).broken
+    // A malformed list in your_turn is not taken as proof that the board shrank.
+    let t2 = Table {}
+    t2.joined(std.json.Value.parse(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":2,"name":"me","stack":2000},{"seat":0,"name":"al","stack":2000},{"seat":4,"name":"ca","stack":2000}]}"#)?)
+    t2.hand_start(std.json.Value.parse(r#"{"type":"hand_start","hand_id":"h1","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)?)
+    t2.community_cards(std.json.Value.parse(r#"{"hand_id":"h1","cards":["2c","7d","Ts"]}"#)?)
+    let turn = std.json.Value.parse(r#"{"hand_id":"h1","community_cards":["Zz"]}"#)?
+    assert !t2.over(turn)
+}

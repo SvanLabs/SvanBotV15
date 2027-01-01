@@ -8,9 +8,8 @@
 | `src/sim` | `svan.sim` | Simulator, opponents, benchmarks, training |
 | `src/client` | `svan.client` | OpenPoker: socket, messages, table state, and `crew.blood`, which decides which bots may play |
 | `src/main.blood` | `svan` | Start-up of the bot: reads the keys file and starts one client per bot |
-| `src/solve` | `svan.solve` | River solver (`river.blood`, `cfr.blood`), speed check `speed.blood`. Not used by the engine: it loses chips there |
-| `src/stats` | `svan.stats` | Means, intervals and win rates, for `svan.sim.results` |
-| `src/book` | `svan.book` | Opponent memory (`memory.blood`, `prior.blood`). Not used by the engine yet |
+| `src/solve` | `svan.solve` | CFR/DCFR/preflop/river/turn solvers (`cfr.blood`, `dcfr.blood`, `preflop.blood`, `river.blood`, `turn.blood`) and speed check `speed.blood`. Off in live play (`Brain.count = false`); `solve_river` currently loses chips against the soft field (diagnosed in M3) |
+| `src/stats` | `svan.stats` | Means, intervals, Welford/EWMA/CUSUM and win rates, for `svan.sim.results` and `svan.web.drift` |
 | `src/update` | `svan.update` | The updater: versions on disk, a watched trial, the way back |
 | `src/web` | `svan.web` | The website: a separate program that reads the client's files (`docs/web.md`) |
 

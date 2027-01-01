@@ -108,7 +108,7 @@ pub struct News {
 }
 
 /// Whether it is time for the slow part again.
-pub fn Told.due(t: Told, now: i64) -> bool { now - t.looked >= SLOW_MS }
+pub fn Told.due(t: Told, now: i64) -> bool { now < t.looked || now - t.looked >= SLOW_MS }
 
 /// Compares the client's files with what was told, and returns what is new. `more` is the slow
 /// part, when it is due.
@@ -119,7 +119,7 @@ pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<
         t.looked = now
         t.known = known
         for i in 0..2u64 {
-            let text = rest_json(t.known, i == 1, v, paused)
+            let text = rest_json(t.known, Access { owner: i == 1, paused }, v)
             if text != t.rest[i] {
                 out.push(News { topic: TOPICS[i].clone(), kind: "rest", text: "{\"now\":$now,\"rest\":$text}" })
                 t.rest[i] = text
@@ -160,7 +160,15 @@ pub fn pulse(data: str, up: Updates) needs { std.sys.Fs, std.sys.Clock, http.Sse
     let owners: Vec<str> = []
     while !std.tasks.scope_cancelled() {
         let now = wall_ms()
-        if told.due(now) { owners = active_owner_topics(data, now) }
+        if told.due(now) {
+            let next_owners = active_owner_topics(data, now)
+            let fresh = false
+            for topic in next_owners { if !owners.contains(topic) { fresh = true } }
+            owners = next_owners
+            // A new owner listener must get the current rest and bot state even if the caches
+            // already hold it for the listeners that were here before.
+            if fresh { told.rest[1] = ""; told.bots[1] = [] }
+        }
         if http.SseHub.subscriber_count(TOPICS[0]) == 0 && owners.is_empty() {
             told = Told {}
             std.sys.Clock.sleep(std.time.millis(DOZE_MS))

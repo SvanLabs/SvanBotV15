@@ -247,7 +247,7 @@ Tools that name `data/hands.jsonl` need hands of your own: the bot logs every ha
 | [`src/update`](src/update) | The updater |
 | [`src/web`](src/web) | The website |
 | [`src/solve`](src/solve), [`src/stats`](src/stats), [`src/book`](src/book) | River solver, statistics and opponent memory; the engine does not use them |
-| [`models`](models) | The trained nets. `tools/build_nets.py` builds them into the program |
+| [`models`](models) | The trained nets. `svan.sim.nets` builds them into the program |
 | [`tools`](tools), [`deploy`](deploy) | Setup, auto-tuning installer, uninstaller, release checks, services |
 | [`docs`](docs) | Guides and measurements |
 

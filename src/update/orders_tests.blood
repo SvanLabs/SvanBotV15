@@ -63,7 +63,7 @@ priv fn o_ready(home: str) -> Shot needs { std.sys.Fs } fails { std.sys.IoError,
     for id in ALL {
         let line = if id == "aaaa" { "aaaa First" } else { "$id Version" }
         if id == "dddd" { offer_site("$home/shelf/$id", line, "new")? } else { offer("$home/shelf/$id", line, if id == "cccc" { "deaf" } else { "plays" })? }
-        if id != "aaaa" { let _ = fetch("$home/shelf/$id", home, id, "")? }
+        if id != "aaaa" { let _ = fetch(Fetch { next: "$home/shelf/$id", home: home.clone(), id: id.clone(), signer: "" })? }
     }
     std.sys.Fs.make_dir_all("$home/data/web")?
     std.sys.Fs.make_dir_all("$home/data/live")?
@@ -78,7 +78,7 @@ priv fn Shot.put(s: Shot, home: str) needs { std.sys.Fs } fails { std.sys.IoErro
     for id in ALL {
         let has = std.sys.Fs.exists("$home/releases/$id")?
         if has && !s.releases.contains(id) { std.sys.Fs.remove_tree("$home/releases/$id")? }
-        if !has && s.releases.contains(id) { let _ = fetch("$home/shelf/$id", home, id, "")? }
+        if !has && s.releases.contains(id) { let _ = fetch(Fetch { next: "$home/shelf/$id", home: home.clone(), id: id.clone(), signer: "" })? }
     }
     if running(home) != s.link { point_at(home, s.link)? }
     for name in ["a", "b"] { o_file("$home/data/live/$name.json", s.picture)? }

@@ -21,6 +21,8 @@ core.[0-9]*
 # Recorded hands hold the names of players.
 *.jsonl
 *.jsonl.gz
+# Pre-registered experiment results are repo-tracked, not runtime logs.
+!/docs/experiments/ledger.jsonl
 *.sqlite*
 *.duckdb*
 *.tmp

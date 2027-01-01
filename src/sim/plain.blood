@@ -229,7 +229,7 @@ pub fn examine(p: Plain, hands: [svan.api.Record], data: svan.sim.teach.Lessons,
             let k = kind(m)
             if hand >= from {
                 let with = [bent(say[1], all[who].seen, all[who].hoped[0], k, set.own), bent(say[2], all[who].seen, all[who].hoped[1], k, set.own)]
-                let spot = svan.engine.spot_kind(m.street, m.x[34] == 0.0, m.can_fold).0
+                let spot = svan.engine.spot_kind(m.street, svan.engine.Situation { raised: m.x[34] == 0.0, facing: m.can_fold }).0
                 for i in 0..5u64 {
                     let chance = if i < 3 { say[i][m.did] } else { with[i - 3][m.did] }
                     out[i].add(hand, spot, std.f64.ln(std.f64.max(chance.to_f64(), 1.0e-9)), 1.0)
@@ -250,7 +250,7 @@ pub fn examine(p: Plain, hands: [svan.api.Record], data: svan.sim.teach.Lessons,
 /// The moves of the first `learn` records.
 pub fn lessons(data: svan.sim.teach.Lessons, learn: u64) -> Vec<svan.sim.teach.Move> {
     let out: Vec<svan.sim.teach.Move> = []
-    for part in data.parts { for l in part.lines { if l.who / 8 < learn { for m in part.moves.view_of()[l.from..l.to] { out.push(m) } } } }
+    for part in data.parts { for l in part.lines { if l.who / 8 < learn { for m in part.moves.view_of()[l.from..l.to] { out.push(m.clone()) } } } }
     out
 }
 
@@ -278,7 +278,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         std.sys.Stdio.write_out("usage: plain HANDS MODELS LEARN EXAM [choose]\n")?
         return
     }
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let learn = std.num.parse_u64(args[2]) ?? 0
     let from = hands.len() - std.num.min(std.num.parse_u64(args[3]) ?? 0, hands.len())
     let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?

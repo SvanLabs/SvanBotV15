@@ -52,3 +52,12 @@ test "what the numbers of the day say is wrong" {
     assert kinds == ["slow", "safe", "broken", "copy-late", "copy-missing", "disk", "memory"]
     assert h.wrong(m, ok, NOW)[0].1 == "An answer took 21 seconds; the venue allows 45"
 }
+
+test "a live bot with an impossible timestamp does not trip the keeper and counts as away" {
+    let s = Incidents {}
+    let files: Vec<str> = []
+    files.push("{\"bot\":\"x\",\"at\":-9223372036854775808,\"state\":\"playing\"}")
+    assert s.missing(files, false, 1_000).is_empty()
+    let wrong = s.missing(files, false, 1_000 + AWAY_LONG_MS)
+    assert wrong.len() == 1 && wrong[0].0 == "bot x"
+}

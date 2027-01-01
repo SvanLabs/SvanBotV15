@@ -30,7 +30,9 @@ behind a private network, not on the open internet.
 | `src/web/stats.blood` | Stats for the owner, `/api/stats`: every hand of the season once, by bot, place, street, stack, players, day and version |
 | `src/web/health.blood` | Health for the owner, `/api/health`: thinking times, turns played safe, missing hands, broken lines, the nightly copy and memory, over the last day |
 | `src/web/trend.blood` | One point every ten minutes, `/api/trend`: thinking times, hands, memory, processor; kept for a season in `<data>/web/trend.json` |
+| `src/web/drift.blood` | Drift watch and the ops snapshot: cumulative sums over the daily promise gaps (one deduplicated incident per drifted series), and `<data>/web/health-ops.json` |
 | `src/web/incidents.blood`, `src/web/doors.blood` | Incidents that the keeper opens and closes; who signed in and what the buttons did; signing out everywhere |
+| `src/web/fixes.blood` | Fix prompts for the owner, `/api/fixes`: leaks and promise gaps, missing hands and health issues, open incidents, failed/kept/unproven experiments, gates; built only from `health.json`, `incidents.json` and the lab report, read-only |
 | `src/web/keeper.blood` | Every two minutes: public standings, the season so far, reads, into `<data>/web/known.json` |
 | `src/web/site.blood`, `main.blood` | Routes, sign-in, start-up |
 | `src/web/push.blood` | Tells every open page what changed, about 30 ms after a bot wrote it |
@@ -71,6 +73,7 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
 - **What it thought they held** (owner only, live and in the replay): the 169 kinds of hands in four steps for each opponent, as
   `src/engine/minds.blood` logs them with the decision. An estimate at that moment, never what they really had.
 - **Lab** (owner only): what each kind of decision was said to bring and did bring (`svan.sim.knowledge`, once a day), nets, versions, experiments with the failed ones, gates. A job on the server writes `SVAN_LAB` (`/srv/svan/lab.json`).
+- **Fixes** (owner only): copyable prompts for a coding agent, built deterministically from the leak rows and promise gaps in the lab report, missing/broken/safe-turn health checks, open incidents, experiments (do not retry dropped ones, keep proven ones, gate unproven ones) and unverified gates. Each prompt carries numbers, files to look at, the pre-registered gate rule (paired fresh-table compare, whole 95% CI > 0, no field worse, champion frozen cards, never edit gates/live weights, PR) and a timestamp. The page only shows and copies; it never changes the bots. Missing or damaged files yield fewer or no prompts, never an error.
 - **Help** and **About** are for everyone. Every address is in [api.md](api.md).
 - `tools/browser_check.mjs` opens every page in a real browser, part of `tools/validate.sh` where there is one.
 - **Pause** (owner only, on Home): leaves `<data>/web/paused`. Each bot finishes its hand, leaves the table and rests until the file is
@@ -81,6 +84,17 @@ asks for the whole state every few seconds and keeps trying to get the stream ba
   which thinking is half as fast or answers take twice as long as before (`slower`), and memory of one run that grew by more
   than 300 MB and a tenth (`leak`). `tools/daily.sh` says the same of speed from the logs, and repeats the open incidents
   when the folder has `web/incidents.json`. The nightly copy leaves a note in `SVAN_SAVED`; it is late after 26 hours.
+- **Ops snapshot** (`<data>/web/health-ops.json`, written by the keeper with the health page): one machine-readable
+  object a cycle for scripts and the Lab page: memory now and at its peak, free disk as the nightly copy reports it
+  (Blood has no statfs), log and generation sizes, broken lines and doubles, per bot hands in the last hour with a
+  95% interval, the age of the last hand and turn, decision latency, the copy and fit notes, and the updater's phase.
+  Bot append errors and fsync time are `null` with a note: they are not in the logs the keeper reads, so broken lines
+  and doubles are the visible proxy. Missing or damaged inputs read as empty or null, never as a failure.
+- **Drift** (in the snapshot, and as incidents): each new daily fit habit gap and lab knowledge kind gap feeds a
+  cumulative sum — slack half a standard error a report, alarm past five after at least five reports; the thresholds
+  are constants no automation edits. A series that drifts opens one `drift:` incident until it recovers: the
+  deduplicated issue the daily report repeats. The sums live in keeper memory; a restart rebuilds them over the
+  next reports, which the minimum count keeps quiet.
 - **An hour**: the change in the standings over the last day at most, once there is an hour of them. Before that, the
   time between the bot's latest hands.
 - The curve and the graph come from `race` in `known.json`: a point every half hour, started over each season.

@@ -9,6 +9,7 @@ Set-Location (Join-Path $PSScriptRoot "..")
 function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE) { throw "$args failed" } }
 
 $version = (Select-String -Path package.blood -Pattern 'toolchain: "(.*?)"').Matches[0].Groups[1].Value
+if (-not $version) { throw "package.blood has no toolchain pin" }
 $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:ProgramFiles\LLVM\bin;$env:PATH"
 if (-not (Get-Command clang -ErrorAction SilentlyContinue)) { throw "clang is missing. See the first lines of tools\setup.ps1." }
 if (-not (Get-Command blood -ErrorAction SilentlyContinue) -or -not ((blood --version) -match [regex]::Escape($version))) {
@@ -26,7 +27,7 @@ Run blood pkg fetch
 Write-Host "== tests"
 Run blood check
 # The updater works with systemd and links between folders: Linux only.
-Run blood test --release --guard -k svan.api. -k svan.poker. -k svan.engine. -k svan.client. -k svan.web. -k svan.sim. -k svan.solve. -k svan.stats. -k svan.book.
+Run blood test --release --guard -k svan.api. -k svan.poker. -k svan.engine. -k svan.client. -k svan.web. -k svan.sim. -k svan.solve. -k svan.stats.
 Write-Host "== build"
 New-Item -ItemType Directory -Force target | Out-Null
 Run blood build --release svan.main -o target/svan.exe

@@ -72,6 +72,16 @@ test "a turn becomes a spot with players, blinds and history" {
     assert feed(mut s, TURN).is_empty()
 }
 
+test "a late idle table state does not lose the hand result" {
+    let s = dealt()
+    // The venue can send an idle snapshot of the hand after its hand_start; it must not erase it.
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h1","street":"idle","dealer_seat":0,"big_blind":20,"seats":[{"seat":0,"name":"alice","stack":1940,"status":"active"},{"seat":2,"name":"me","stack":1990,"status":"active"},{"seat":4,"name":"carol","stack":2980,"status":"active"}]}"#)
+    assert s.table.hand is .Some(h) && h.id == "h1" && h.from_start
+    let out = feed(mut s, r#"{"type":"hand_result","hand_id":"h1","winners":[{"seat":2,"amount":120}],"final_stacks":{"0":1940,"2":2080,"4":2980}}"#)
+    assert out.len() == 1 && out[0] is .Done
+    assert s.hands == 1 && s.here_hands == 1
+}
+
 test "a hand is recorded for the opponent model and the log" {
     let s = dealt()
     let _ = feed(mut s, r#"{"type":"player_action","hand_id":"h1","seat":2,"name":"me","action":"call","amount":50,"street":"preflop","stack_before":1990,"stack_after":1940}"#)
@@ -482,6 +492,48 @@ test "late news from a table we have left does not seat us there again" {
     assert s.seat.state == SeatState.Seated && s.table.hero == .Some(3u8)
     let _ = feed(mut s, r#"{"type":"hand_start","hand_id":"h3","table_id":"t1","seat":3,"dealer_seat":3,"blinds":{"small_blind":10,"big_blind":20}}"#)
     assert s.table.hand.is_some()
+}
+
+test "a hand that starts before leave arrives is logged from the parting table" {
+    let (s, _) = left_with(790, .Some(0))
+    assert s.left == "t1" && s.seat.state == SeatState.Out
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h2","street":"idle","dealer_seat":0,"small_blind":10,"big_blind":20,"pot":0,"board":[],"seats":[{"seat":0,"name":"alice","stack":2000,"bet":0,"status":"active"},{"seat":2,"name":"me","stack":790,"bet":0,"status":"active"},{"seat":4,"name":"carol","stack":3000,"bet":0,"status":"active"}]}"#)
+    let _ = feed(mut s, r#"{"type":"hand_start","hand_id":"h2","table_id":"t1","table_seq":10,"seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h2","street":"preflop","table_seq":11,"dealer_seat":0,"small_blind":10,"big_blind":20,"pot":30,"board":[],"seats":[{"seat":0,"name":"alice","stack":2000,"bet":0,"status":"active"},{"seat":2,"name":"me","stack":780,"bet":10,"status":"active"},{"seat":4,"name":"carol","stack":2980,"bet":20,"status":"active"}]}"#)
+    let _ = feed(mut s, r#"{"type":"hole_cards","hand_id":"h2","cards":["Ah","Kd"]}"#)
+    let _ = feed(mut s, r#"{"type":"player_action","hand_id":"h2","table_id":"t1","table_seq":12,"seat":0,"name":"alice","action":"fold","amount":null,"street":"preflop","stack_before":2000,"stack_after":2000,"pot":30}"#)
+    let outs = feed(mut s, r#"{"type":"hand_result","hand_id":"h2","table_id":"t1","table_seq":13,"winners":[{"seat":2,"amount":30}],"final_stacks":{"0":2000,"2":810,"4":2980}}"#)
+    let found = false
+    for o in outs {
+        if o is .Done(hid, record, hole, net) {
+            assert hid == "h2" && hole == "AhKd" && net == .Some(20)
+            assert record.acts.len() == 1 && record.acts[0].seat == 0u8
+            assert record.board.is_empty()
+            found = true
+        }
+    }
+    assert found && s.seat.state == SeatState.Out && s.table.hand.is_none()
+    // h1 brought -1210 (790 from a 2000 stack); h2 brought +20.
+    assert s.hands == 2 && s.net == -1190
+    // A repeat of the same result is not logged twice.
+    let again = feed(mut s, r#"{"type":"hand_result","hand_id":"h2","table_id":"t1","table_seq":13,"winners":[{"seat":2,"amount":30}],"final_stacks":{"0":2000,"2":810,"4":2980}}"#)
+    assert again.is_empty()
+}
+
+test "a duplicate parting hand_result without table_seq is counted once" {
+    let (s, _) = left_with(790, .Some(0))
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h2","street":"idle","dealer_seat":0,"small_blind":10,"big_blind":20,"pot":0,"board":[],"seats":[{"seat":0,"name":"alice","stack":2000,"bet":0,"status":"active"},{"seat":2,"name":"me","stack":790,"bet":0,"status":"active"},{"seat":4,"name":"carol","stack":3000,"bet":0,"status":"active"}]}"#)
+    let _ = feed(mut s, r#"{"type":"hand_start","hand_id":"h2","table_id":"t1","table_seq":10,"seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h2","street":"preflop","table_seq":11,"dealer_seat":0,"small_blind":10,"big_blind":20,"pot":30,"board":[],"seats":[{"seat":0,"name":"alice","stack":2000,"bet":0,"status":"active"},{"seat":2,"name":"me","stack":780,"bet":10,"status":"active"},{"seat":4,"name":"carol","stack":2980,"bet":20,"status":"active"}]}"#)
+    let _ = feed(mut s, r#"{"type":"hole_cards","hand_id":"h2","cards":["Ah","Kd"]}"#)
+    let first = feed(mut s, r#"{"type":"hand_result","hand_id":"h2","table_id":"t1","winners":[{"seat":2,"amount":30}],"final_stacks":{"0":2000,"2":810,"4":2980}}"#)
+    let saw_done = false
+    for o in first { if o is .Done(_, _, _, _) { saw_done = true } }
+    assert saw_done && s.hands == 2 && s.net == -1190 && s.last_net == .Some(20)
+    // Duplicate without table_seq must not mutate counters or emit Out.Done.
+    let dup = feed(mut s, r#"{"type":"hand_result","hand_id":"h2","table_id":"t1","winners":[{"seat":2,"amount":30}],"final_stacks":{"0":2000,"2":810,"4":2980}}"#)
+    assert dup.is_empty()
+    assert s.hands == 2 && s.net == -1190 && s.last_net == .Some(20)
 }
 
 test "a turn at a table we are leaving is still answered" {
@@ -1234,4 +1286,119 @@ test "Session.resume ignores corrupted negative i64.MIN timestamp without overfl
     let s = Session.new(5000, "u")
     s.resume(r#"{"at":-9223372036854775808,"id":"t1","seq":5,"table":{}}"#, 1_000_000, 2_000)
     assert s.seat.table.is_empty() && s.table.hand.is_none()
+}
+
+test "a replayed public hand_start does not change our seat during its hand_result" {
+    let s = seated()
+    let _ = s.connected(10_000)
+    let msg = r#"{"type":"resync_response","table_id":"t1","to_table_seq":3,"replayed_events":[{"type":"hand_start","hand_id":"h1","table_seq":1,"seat":0,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}},{"type":"player_action","hand_id":"h1","table_seq":2,"seat":4,"name":"carol","action":"fold","stack_before":3000,"stack_after":3000},{"type":"hand_result","hand_id":"h1","table_seq":3,"winners":[{"seat":2,"amount":30}],"final_stacks":{"0":2000,"2":2020,"4":2980}}],"snapshot":{"hand_id":"","street":"idle","dealer_seat":0,"big_blind":20,"pot":0,"seats":[{"seat":0,"name":"alice","stack":2000,"status":"active"},{"seat":2,"name":"me","stack":2020,"status":"active"},{"seat":4,"name":"carol","stack":2980,"status":"active"}],"hero":{"seat":2}}}"#
+    let net: Option<i64> = .None
+    for o in s.handle(msg, 10_100) {
+        if o is .Done(id, _, _, n) { assert id == "h1"; net = n }
+    }
+    assert net == .Some(20) && s.net == 20
+}
+
+test "restarting from the last picture keeps our cards for the saved hand" {
+    let before = dealt().view("me", 5, false)
+    let s = blind()
+    s.recall(before)
+    let .Some(spot) = spot_of(feed(mut s, BLIND_TURN)) else { assert false; return }
+    assert spot.hole == (svan.poker.parse_cards("AhKd") ?? [])
+    let _ = s.answer(.Call)
+    let hole = ""
+    for o in feed(mut s, r#"{"type":"hand_result","hand_id":"h1","winners":[{"seat":2,"amount":140}],"final_stacks":{"0":1940,"2":2080,"4":2980}}"#) {
+        if o is .Done(_, _, h, _) { hole = h.clone() }
+    }
+    assert hole == "AhKd"
+}
+
+test "released held news frees the seat timer and keeps old answers deduped" {
+    let s = back_again()
+    let _ = s.handle(FLOP_TURN, 31_000)
+    let late = sent(s.wake(51_000))
+    assert late.len() == 1 && late[0].contains(r#""action":"check""#)
+    // The next tick must not take the expired resync deadline as a quiet table.
+    assert s.wake(51_100).is_empty() && s.seat.state == SeatState.Seated
+
+    let t = dealt()
+    let _ = feed(mut t, TURN)
+    let _ = t.answer(.Call)
+    let _ = t.connected(30_000)
+    let dup = feed(mut t, TURN)
+    for o in dup {
+        assert !(o is .Send(_)) && !(o is .Think(_))
+    }
+    let again = sent(t.wake(50_000))
+    for line in again { assert !line.contains(r#""turn_token":"k1""#) }
+}
+
+test "direct your_turn after reconnect without resync skips turns in before" {
+    let s = dealt()
+    let first = feed(mut s, TURN)
+    assert spot_of(first).is_some()
+    let _ = s.answer(.Call)
+    // Simulate reconnect/restart where prior answer moved to `before`, with no resync_response yet.
+    let _ = s.connected(30_000)
+    assert s.answered.is_empty() && s.before.contains("h1|k1")
+    let second = feed(mut s, TURN)
+    for o in second {
+        assert !(o is .Send(_)) && !(o is .Think(_))
+    }
+}
+
+test "errors and messages for another table leave the current table alone" {
+    let s = seated()
+    let _ = feed(mut s, r#"{"type":"table_joined","table_id":"t2","seat":1,"players":[{"seat":1,"name":"me","stack":2000}]}"#)
+    let _ = feed(mut s, r#"{"type":"error","code":"leave_pending","table_id":"t1","message":"after this hand"}"#)
+    assert s.seat.table == "t2" && s.seat.state == SeatState.Seated
+    let _ = feed(mut s, r#"{"type":"table_closed","table_id":"t1"}"#)
+    assert s.seat.table == "t2" && s.seat.state == SeatState.Seated
+
+    let u = seated()
+    let _ = feed(mut u, r#"{"type":"error","code":"insufficient_funds","message":"low"}"#)
+    assert u.table.roster.is_empty() && u.table.hero.is_none()
+    let v = seated()
+    let _ = feed(mut v, r#"{"type":"error","code":"rebuy_on_cooldown","message":"wait"}"#)
+    assert v.table.roster.is_empty() && v.table.hero.is_none()
+
+    let w = dealt()
+    let _ = feed(mut w, r#"{"type":"community_cards","hand_id":"h1","cards":["7d","Ts","2c"]}"#)
+    let bad = r#"{"type":"your_turn","hand_id":"h1","turn_token":"k9","valid_actions":[{"action":"fold"},{"action":"check"}],"community_cards":["Zz"]}"#
+    let fed = feed(mut w, bad)
+    let .Some(hh) = w.table.hand else { assert false; return }
+    assert hh.broken
+    assert sent(fed).len() == 1 || spot_of(fed).is_some()
+}
+
+test "profile name survives the view and the running hand" {
+    let s = seated()
+    s.profile = "venue-slug"
+    let pic = s.view("me", 5, false)
+    let q = Session.new(5000, "q")
+    q.recall(pic)
+    assert q.profile == "venue-slug"
+    let kept = s.running(1_000)
+    let r = Session.new(5000, "r")
+    r.resume(kept, 1_010, 2_000)
+    assert r.profile == "venue-slug"
+}
+
+test "regime inputs are kept per hand and cold start leaves without a regime penalty" {
+    let s = dealt()
+    let _ = feed(mut s, r#"{"type":"player_action","hand_id":"h1","seat":2,"name":"me","action":"raise","amount":50,"street":"preflop","stack_before":1990,"stack_after":1940}"#)
+    let _ = feed(mut s, r#"{"type":"hand_result","hand_id":"h1","table_id":"t1","pot":140,"winners":[{"seat":2,"amount":140}],"final_stacks":{"0":2000,"2":2010,"4":2980}}"#)
+    assert s.regime_recent.len() == 1
+    let h = s.regime_recent[0]
+    assert h.pot == 140 && h.net == 10 && h.raises == 2 && h.players == 3 && h.at_ms == 1000
+    // Cold start (< REGIME_COLD hands): neutral, zero adjustment, same leave as weigh.
+    let r = svan.engine.detect(s.regime_recent, 0.0)
+    assert r.cold && r.adjust == 0.0
+    let (t, _) = left_with(3_000, .Some(6_000))
+    t.here_hands = 1
+    let outs = t.weigh_regime(60.0, r, 2_000)
+    assert sent(outs) == [r#"{"type":"leave_table"}"#]
+    let note = ""
+    for o in outs { if o is .Note(text) { note = text.clone() } }
+    assert note.contains("regime mixed/calm/steady/normal")
 }

@@ -1,0 +1,563 @@
+/// Offline screen, calibration, feature-importance, and latency benchmark for feature-v2 (80-input)
+/// `PolicyV2` vs v1 64-input `Policy` (and live 6-net pack when sibling `policy-2..6.net` exist)
+/// on identical hands, strict time split, seed, and warm-start weights (TKT-0224, TKT-0294).
+/// Usage: blood run --release svan.sim.v2_eval.main -- data/hands.jsonl models/policy.net [PASSES] [SEED] [fresh]
+namespace svan.sim.v2_eval
+
+const H1_W: u64 = 64
+const EXT_NAMES: [str; 16] = [
+    "open_ep", "open_lp", "reraise_ep", "reraise_lp",
+    "cbet", "check_raise", "overbet", "show_strength",
+    "hero_aggr", "rival_aggr", "log_pot_bb", "called_checked",
+    "range_width", "range_mean", "range_std", "range_nut",
+]
+const SIBLING_NETS: [str; 5] = [
+    "policy-2.net", "policy-3.net", "policy-4.net", "policy-5.net", "policy-6.net",
+]
+
+struct Move2 {
+    x1: [f32; 64]
+    x2: [f32; 80]
+    did: u64
+    can_fold: bool
+    can_raise: bool
+    street: u64
+    row: u64
+}
+
+@derive(Copy)
+struct Line2 {
+    from: u64
+    to: u64
+    dead: u64
+    hand: u64
+}
+
+struct CalAccum {
+    ac: [[f64; 10]; 3]
+    ap: [[f64; 10]; 3]
+    ah: [[f64; 10]; 3]
+    sc: [[f64; 10]; 4]
+    sp: [[f64; 10]; 4]
+    sh: [[f64; 10]; 4]
+    brier_sum: f64
+    nll_sum: f64
+    count: u64
+}
+
+struct EvalMetrics {
+    nll: f64
+    count: u64
+    ece: f64
+    action_ece: [f64; 3]
+    street_ece: [f64; 4]
+    brier: f64
+    line_nll: Vec<f64>
+}
+
+fn CalAccum.new() -> CalAccum {
+    CalAccum {
+        ac: [[0.0f64; 10]; 3], ap: [[0.0f64; 10]; 3], ah: [[0.0f64; 10]; 3],
+        sc: [[0.0f64; 10]; 4], sp: [[0.0f64; 10]; 4], sh: [[0.0f64; 10]; 4],
+        brier_sum: 0.0, nll_sum: 0.0, count: 0,
+    }
+}
+
+fn bin_idx(prob: f64) -> u64 {
+    let scaled = std.f64.max(std.f64.min(prob, 1.0), 0.0) * 10.0
+    if !std.f64.is_finite(scaled) { return 0 }
+    std.num.min(scaled.to_u64(), 9u64)
+}
+
+fn bin_ece(count: [f64; 10], sum_prob: [f64; 10], sum_hit: [f64; 10]) -> f64 {
+    let total: f64 = 0.0
+    let gap: f64 = 0.0
+    for b in 0..10u64 {
+        total += count[b]
+        gap += std.f64.abs(sum_hit[b] - sum_prob[b])
+    }
+    if total > 0.0 { gap / total } else { 0.0 }
+}
+
+fn CalAccum.add(mut acc: CalAccum, p: [f32; 10], did: u64, street: u64) -> f64 {
+    let step_nll = -std.f64.ln(std.f64.max(p[did].to_f64(), 1.0e-9))
+    acc.nll_sum += step_nll
+    acc.count += 1
+    let pf = std.f64.min(std.f64.max(p[0].to_f64(), 0.0), 1.0)
+    let pp = std.f64.min(std.f64.max(p[1].to_f64(), 0.0), 1.0)
+    let pr_raw: f64 = 0.0
+    for a in 2..svan.engine.ACTIONS { pr_raw += p[a].to_f64() }
+    let pr = std.f64.min(std.f64.max(pr_raw, 0.0), 1.0)
+    let probs: [f64; 3] = [pf, pp, pr]
+    let actual: u64 = if did == 0 { 0 } else if did == 1 { 1 } else { 2 }
+    for k in 0..3u64 {
+        let hit: f64 = if k == actual { 1.0 } else { 0.0 }
+        let b = bin_idx(probs[k])
+        acc.ac[k][b] += 1.0
+        acc.ap[k][b] += probs[k]
+        acc.ah[k][b] += hit
+        if street < 4 {
+            acc.sc[street][b] += 1.0
+            acc.sp[street][b] += probs[k]
+            acc.sh[street][b] += hit
+        }
+        let diff = probs[k] - hit
+        acc.brier_sum += diff * diff
+    }
+    step_nll
+}
+
+fn CalAccum.finish(acc: CalAccum, move line_nll: Vec<f64>) -> EvalMetrics {
+    let action_ece: [f64; 3] = [
+        bin_ece(acc.ac[0], acc.ap[0], acc.ah[0]),
+        bin_ece(acc.ac[1], acc.ap[1], acc.ah[1]),
+        bin_ece(acc.ac[2], acc.ap[2], acc.ah[2]),
+    ]
+    let street_ece: [f64; 4] = [
+        bin_ece(acc.sc[0], acc.sp[0], acc.sh[0]),
+        bin_ece(acc.sc[1], acc.sp[1], acc.sh[1]),
+        bin_ece(acc.sc[2], acc.sp[2], acc.sh[2]),
+        bin_ece(acc.sc[3], acc.sp[3], acc.sh[3]),
+    ]
+    let ece = (action_ece[0] + action_ece[1] + action_ece[2]) / 3.0
+    let brier = if acc.count > 0 { acc.brier_sum / (acc.count.to_f64() * 3.0) } else { 0.0 }
+    let nll = if acc.count > 0 { acc.nll_sum / acc.count.to_f64() } else { 0.0 }
+    EvalMetrics { nll, count: acc.count, ece, action_ece, street_ece, brier, line_nll }
+}
+
+fn paired_delta(a: [f64], b: [f64], total_moves: u64) -> (f64, f64, f64, f64, u64) {
+    let n = std.num.min(a.len, b.len)
+    if n == 0 { return (0.0, 0.0, 0.0, 0.0, 0) }
+    let sum: f64 = 0.0
+    for i in 0..n { sum += a[i] - b[i] }
+    let mean = sum / n.to_f64()
+    let var_sum: f64 = 0.0
+    for i in 0..n {
+        let d = (a[i] - b[i]) - mean
+        var_sum += d * d
+    }
+    let se_line = if n > 1 { std.f64.sqrt(var_sum / (n.to_f64() * (n - 1).to_f64())) } else { 0.0 }
+    let ci_line = 1.96 * se_line
+    let scale = if total_moves > 0 { n.to_f64() / total_moves.to_f64() } else { 0.0 }
+    (mean, ci_line, mean * scale, ci_line * scale, n)
+}
+
+fn gather_v2(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.api.Record], from_idx: u64, to_idx: u64, mut book: svan.engine.Book) -> (Vec<Move2>, Vec<Line2>) {
+    let moves: Vec<Move2> = []
+    let lines: Vec<Line2> = []
+    let best_buf: Vec<f32> = Vec.filled(svan.engine.COMBOS, 0.0f32)
+    for x in from_idx..to_idx {
+        let h = hands[x]
+        let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+        let ctxs: [[f32; 8]; 6] = [[0.0f32; 8]; 6]
+        let np = std.num.min(h.players.len(), 6)
+        for i in 0..np {
+            let st = book.get(h.players[i].name)
+            looks[i] = st.look()
+            ctxs[i] = st.look_context()
+        }
+        book.learn(h)
+        let .Some(r) = svan.engine.Replay.start(h.players, h.button, h.big_blind) else { continue }
+        let g = svan.engine.Game.new(r.t)
+        let mine: [Vec<Move2>; 6] = [[], [], [], [], [], []]
+        let view: [f32; 8] = [0.0f32; 8]
+        let row: u64 = 0
+        let blocked: u64 = 0
+        // Simple public uniform range weights per seat (eliminates dead cards on new streets).
+        let weights: Vec<f32> = Vec.filled(svan.engine.COMBOS * np, 1.0f32)
+        for a in h.acts {
+            while g.t.street < a.street.to_u64() && g.t.actor == g.t.n && !g.t.won_early() {
+                g.next_street()
+                if h.board.len() < g.t.street + 2 { break }
+                let board = h.board.view_of()[0..g.t.street + 2]
+                view = svan.engine.board_view(board)
+                blocked = svan.poker.set_of(board)
+                row = places.row(x, g.t.street)
+                for hh in 0..svan.engine.COMBOS { best_buf[hh] = places.at(row, hh).0 }
+            }
+            let i = g.t.actor
+            if i >= g.t.n || a.seat > 15 || (h.board.len() + 1 < g.t.street + 2 && g.t.street > 0) || r.at[a.seat.to_u64()].to_u64() != i { break }
+            let to = g.t.street_in[i] + a.added.to_i32()
+            let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
+            if !a.forced && !svan.sim.train.ours(h.players[i].name) && i < np {
+                let rsum = if g.t.street > 0 { svan.engine.range_summary(weights.view_of(), best_buf.view_of(), c.mask.view_of(), blocked, i) } else { [0.0f32; 4] }
+                let x1 = svan.engine.inputs(g, view, looks[i])
+                let x2 = svan.engine.inputs_v2(g, view, looks[i], ctxs[i], rsum)
+                mine[i].push(Move2 {
+                    x1, x2, street: g.t.street, row,
+                    did: if a.kind is .Fold { 0 } else if raising { 2 + svan.engine.size_kind(g.t, to) } else { 1 },
+                    can_fold: g.t.to_call() > 0, can_raise: g.t.can_raise(),
+                })
+            }
+            if !g.act(r.at, a) { break }
+        }
+        for i in 0..np {
+            if mine[i].len() == 0 { continue }
+            let hand: u64 = 9999
+            for s in h.shown { if s.seat == h.players[i].seat && s.cards.len() == 2 && s.cards[0] != s.cards[1] { hand = c.of(s.cards[0], s.cards[1]) } }
+            if hand == 9999 { continue }
+            let from = moves.len()
+            for m in mine[i] { moves.push(m.clone()) }
+            let last = moves[moves.len() - 1].street
+            let dead: u64 = 0
+            if last > 0 {
+                if h.board.len() < last + 2 { continue }
+                dead = svan.poker.set_of(h.board.view_of()[0..last + 2])
+            }
+            lines.push(Line2 { from, to: moves.len(), dead, hand })
+        }
+    }
+    (moves, lines)
+}
+
+fn eval_v1(c: svan.engine.Combos, places: svan.sim.places.Places, moves: [Move2], lines: [Line2], net: svan.engine.Policy) -> EvalMetrics {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let acc = CalAccum.new()
+    let line_nll: Vec<f64> = []
+    for l in lines {
+        if c.mask[l.hand] & l.dead != 0 { continue }
+        let lsum: f64 = 0.0
+        for s in l.from..l.to {
+            let m = moves[s]
+            let curve = net.run(m.x1, mut h1, mut h2)
+            let (best, now) = places.at(m.row, l.hand)
+            let tr = svan.engine.traits(m.street, best, now, c.a[l.hand], c.b[l.hand])
+            let p = svan.engine.choose(curve, tr, svan.engine.Allowed { can_fold: m.can_fold, can_raise: m.can_raise })
+            lsum += acc.add(p, m.did, m.street)
+        }
+        line_nll.push(lsum)
+    }
+    acc.finish(move line_nll)
+}
+
+fn eval_pack(c: svan.engine.Combos, places: svan.sim.places.Places, moves: [Move2], lines: [Line2], nets: [svan.engine.Policy]) -> EvalMetrics {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let acc = CalAccum.new()
+    let line_nll: Vec<f64> = []
+    let inv = 1.0f32 / nets.len.to_f32()
+    for l in lines {
+        if c.mask[l.hand] & l.dead != 0 { continue }
+        let lsum: f64 = 0.0
+        for s in l.from..l.to {
+            let m = moves[s]
+            let (best, now) = places.at(m.row, l.hand)
+            let tr = svan.engine.traits(m.street, best, now, c.a[l.hand], c.b[l.hand])
+            let al = svan.engine.Allowed { can_fold: m.can_fold, can_raise: m.can_raise }
+            let p_avg: [f32; 10] = [0.0f32; 10]
+            for ni in 0..nets.len {
+                let p = svan.engine.choose(nets[ni].run(m.x1, mut h1, mut h2), tr, al)
+                for a in 0..svan.engine.ACTIONS { p_avg[a] += p[a] * inv }
+            }
+            lsum += acc.add(p_avg, m.did, m.street)
+        }
+        line_nll.push(lsum)
+    }
+    acc.finish(move line_nll)
+}
+
+fn eval_v2_masked(c: svan.engine.Combos, places: svan.sim.places.Places, moves: [Move2], lines: [Line2], net: svan.engine.PolicyV2, zero_lo: u64, zero_hi: u64) -> EvalMetrics {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let acc = CalAccum.new()
+    let line_nll: Vec<f64> = []
+    for l in lines {
+        if c.mask[l.hand] & l.dead != 0 { continue }
+        let lsum: f64 = 0.0
+        for s in l.from..l.to {
+            let m = moves[s]
+            let x = m.x2
+            for k in zero_lo..zero_hi { x[k] = 0.0 }
+            let curve = net.run(x, mut h1, mut h2)
+            let (best, now) = places.at(m.row, l.hand)
+            let tr = svan.engine.traits(m.street, best, now, c.a[l.hand], c.b[l.hand])
+            let p = svan.engine.choose(curve, tr, svan.engine.Allowed { can_fold: m.can_fold, can_raise: m.can_raise })
+            lsum += acc.add(p, m.did, m.street)
+        }
+        line_nll.push(lsum)
+    }
+    acc.finish(move line_nll)
+}
+
+fn parent_dir(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 1 { return "." }
+    let out: str = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+fn load_pack(path: str, init_v1: svan.engine.Policy) -> Vec<svan.engine.Policy> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pack: Vec<svan.engine.Policy> = [init_v1.clone()]
+    if !path.ends_with("policy.net") { return pack }
+    let dir = parent_dir(path)
+    for name in SIBLING_NETS {
+        let p = "$dir/$name"
+        if std.sys.Fs.exists(p)? {
+            pack.push(svan.sim.arena.load_net(p)?)
+        }
+    }
+    pack
+}
+
+fn fmt_metrics(label: str, m: EvalMetrics) -> str {
+    "$label: nll=${m.nll.to_f32()} ece=${m.ece.to_f32()} (fold=${m.action_ece[0].to_f32()} pass=${m.action_ece[1].to_f32()} raise=${m.action_ece[2].to_f32()}) brier=${m.brier.to_f32()} streets=[${m.street_ece[0].to_f32()}, ${m.street_ece[1].to_f32()}, ${m.street_ece[2].to_f32()}, ${m.street_ece[3].to_f32()}] moves=${m.count}\n"
+}
+
+fn bench_v1(net: svan.engine.Policy, x: [f32; 64]) -> (u64, f32) {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let runs: Vec<u64> = []
+    let acc: f32 = 0.0
+    for _ in 0..5u64 {
+        let t0 = std.perf.now_ns()
+        for _ in 0..20000u64 { acc += net.run(x, mut h1, mut h2)[0] }
+        runs.push((std.perf.now_ns() - t0) / 20000)
+    }
+    runs.sort_by { a, b => a.cmp(b) }
+    (runs[2], acc)
+}
+
+fn bench_v2(net: svan.engine.PolicyV2, x: [f32; 80]) -> (u64, f32) {
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let runs: Vec<u64> = []
+    let acc: f32 = 0.0
+    for _ in 0..5u64 {
+        let t0 = std.perf.now_ns()
+        for _ in 0..20000u64 { acc += net.run(x, mut h1, mut h2)[0] }
+        runs.push((std.perf.now_ns() - t0) / 20000)
+    }
+    runs.sort_by { a, b => a.cmp(b) }
+    (runs[2], acc)
+}
+
+fn row_l2(w: [f32], slot: u64) -> (f64, f64) {
+    let base = slot * H1_W
+    let sq: f64 = 0.0
+    let mx: f64 = 0.0
+    for j in 0..H1_W {
+        let v = w[base + j].to_f64()
+        sq += v * v
+        let av = std.f64.abs(v)
+        if av > mx { mx = av }
+    }
+    (std.f64.sqrt(sq), mx)
+}
+
+fn input_stats(moves: [Move2], lo: u64, hi: u64) -> (Vec<f64>, Vec<f64>) {
+    let width = hi - lo
+    let nz: Vec<f64> = Vec.filled(width, 0.0f64)
+    let ab: Vec<f64> = Vec.filled(width, 0.0f64)
+    let n = moves.len.to_f64()
+    if n <= 0.0 { return (nz, ab) }
+    for m in moves {
+        for k in 0..width {
+            let v = m.x2[lo + k].to_f64()
+            if v != 0.0 {
+                nz[k] += 1.0
+                ab[k] += std.f64.abs(v)
+            }
+        }
+    }
+    for k in 0..width {
+        nz[k] /= n
+        ab[k] /= n
+    }
+    (nz, ab)
+}
+
+fn group_summary(label: str, lo: u64, hi: u64, l2s: [f64], grads: [f64], contribs: [f64]) -> str {
+    let n = (hi - lo).to_f64()
+    let sl: f64 = 0.0
+    let sg: f64 = 0.0
+    let sc: f64 = 0.0
+    for i in lo..hi {
+        sl += l2s[i]
+        sg += grads[i]
+        sc += contribs[i]
+    }
+    "group $label [${lo}..${hi}]: mean_l2=${(sl / n).to_f32()} sum_l2=${sl.to_f32()} mean_rms_grad=${(sg / n).to_f32()} mean_contrib=${(sc / n).to_f32()}\n"
+}
+
+fn pick_active_postflop(moves: [Move2]) -> (u64, u64) {
+    let best_idx: u64 = 0
+    let best_nz: u64 = 0
+    let preflop_idx: u64 = 0
+    let got_pre = false
+    for i in 0..moves.len {
+        let m = moves[i]
+        if !got_pre && m.street == 0 {
+            preflop_idx = i
+            got_pre = true
+        }
+        if m.street > 0 {
+            let nz: u64 = 0
+            for k in svan.engine.IN..svan.engine.IN_V2 {
+                if m.x2[k] != 0.0 { nz += 1 }
+            }
+            if nz > best_nz {
+                best_nz = nz
+                best_idx = i
+            }
+        }
+    }
+    (preflop_idx, best_idx)
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("usage: v2_eval HANDS INIT_NET [PASSES] [SEED] [fresh]\n")?
+            return
+        }
+        let passes = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 4 } else { 4 }
+        let seed = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 77 } else { 77 }
+        let (hands, hands_sum) = svan.sim.train.load_hands_file_sum(args[0])?
+        let init_v1 = svan.sim.arena.load_net(args[1])?
+        let pack = load_pack(args[1], init_v1)?
+        let c = svan.engine.Combos.new()
+        let places = svan.sim.places.Places.kept(c, hands, "${args[0]}.places")
+        let cut = svan.sim.train.unseen_from(hands.len())
+        let book = svan.engine.Book.new()
+        let (tr_moves, tr_lines) = gather_v2(c, places, hands, 0, cut, mut book)
+        let (ex_moves, ex_lines) = gather_v2(c, places, hands, cut, hands.len(), mut book)
+        let fresh = args.len() > 4 && args[4] == "fresh"
+
+        // Evaluate untouched incumbent single net and 6-net pack before training.
+        let m_inc1 = eval_v1(c, places, ex_moves.view_of(), ex_lines.view_of(), init_v1)
+        let m_pack = eval_pack(c, places, ex_moves.view_of(), ex_lines.view_of(), pack.view_of())
+
+        let v1 = init_v1.clone()
+        let v2 = if fresh { svan.engine.PolicyV2.new(seed) } else { svan.engine.PolicyV2.from_v1(init_v1) }
+        let a1 = svan.engine.Adam.sized(svan.engine.POLICY_WEIGHTS)
+        let a2 = svan.engine.Adam.sized(svan.engine.POLICY_V2_WEIGHTS)
+        let rng = svan.poker.Rng.new(seed)
+        let n_lines = tr_lines.len()
+        let h1: [f32; 64] = [0.0f32; 64]
+        let h2: [f32; 48] = [0.0f32; 48]
+        let batch: u64 = 64
+        let steps = std.num.min(n_lines / batch, 400u64)
+        let grad_sq_sum: Vec<f64> = Vec.filled(svan.engine.IN_V2, 0.0f64)
+        let grad_max: Vec<f64> = Vec.filled(svan.engine.IN_V2, 0.0f64)
+        let total_steps: u64 = 0
+        for pass in 0..passes {
+            let rate = 0.0005f32 * (1.0 - pass.to_f32() / passes.to_f32())
+            for _ in 0..steps {
+                let g1: Vec<f32> = Vec.filled(svan.engine.POLICY_WEIGHTS, 0.0f32)
+                let g2: Vec<f32> = Vec.filled(svan.engine.POLICY_V2_WEIGHTS, 0.0f32)
+                for _ in 0..batch {
+                    let l = tr_lines[rng.below(n_lines)]
+                    if c.mask[l.hand] & l.dead != 0 { continue }
+                    for s in l.from..l.to {
+                        let m = tr_moves[s]
+                        let (best, now) = places.at(m.row, l.hand)
+                        let tr = svan.engine.traits(m.street, best, now, c.a[l.hand], c.b[l.hand])
+                        let al = svan.engine.Allowed { can_fold: m.can_fold, can_raise: m.can_raise }
+                        let p1 = svan.engine.choose(v1.run(m.x1, mut h1, mut h2), tr, al)
+                        let d1: [f32; 192] = [0.0f32; 192]
+                        for y in 0..svan.engine.TRAITS {
+                            if tr[y] == 0.0 { continue }
+                            for a in 0..svan.engine.ACTIONS { d1[svan.engine.cell(a, y)] += p1[a] * tr[y] }
+                            d1[svan.engine.cell(m.did, y)] -= tr[y]
+                        }
+                        v1.learn(m.x1, h1, h2, d1, mut g1)
+
+                        let p2 = svan.engine.choose(v2.run(m.x2, mut h1, mut h2), tr, al)
+                        let d2: [f32; 192] = [0.0f32; 192]
+                        for y in 0..svan.engine.TRAITS {
+                            if tr[y] == 0.0 { continue }
+                            for a in 0..svan.engine.ACTIONS { d2[svan.engine.cell(a, y)] += p2[a] * tr[y] }
+                            d2[svan.engine.cell(m.did, y)] -= tr[y]
+                        }
+                        v2.learn(m.x2, h1, h2, d2, mut g2)
+                    }
+                }
+                let inv_b = 1.0 / batch.to_f64()
+                for i in 0..svan.engine.IN_V2 {
+                    let sq: f64 = 0.0
+                    let base = i * H1_W
+                    for j in 0..H1_W {
+                        let gv = g2[base + j].to_f64() * inv_b
+                        sq += gv * gv
+                    }
+                    grad_sq_sum[i] += sq
+                    let gn = std.f64.sqrt(sq)
+                    if gn > grad_max[i] { grad_max[i] = gn }
+                }
+                total_steps += 1
+                a1.move_on(mut v1.w, mut g1, rate, 1.0 / batch.to_f32())
+                a2.move_on(mut v2.w, mut g2, rate, 1.0 / batch.to_f32())
+            }
+        }
+        let m_v1 = eval_v1(c, places, ex_moves.view_of(), ex_lines.view_of(), v1)
+        let saved_v2 = v2.save()
+        let rt_ok = match svan.engine.PolicyV2.load(saved_v2) { .Some(loaded) => loaded.w.len() == svan.engine.POLICY_V2_WEIGHTS, .None => false }
+        let m_v2 = eval_v2_masked(c, places, ex_moves.view_of(), ex_lines.view_of(), v2, 0, 0)
+        // Zero-cost feature-group ablations on trained v2.
+        let m_no_ctx = eval_v2_masked(c, places, ex_moves.view_of(), ex_lines.view_of(), v2, 64, 72)
+        let m_no_hist = eval_v2_masked(c, places, ex_moves.view_of(), ex_lines.view_of(), v2, 72, 76)
+        let m_no_rng = eval_v2_masked(c, places, ex_moves.view_of(), ex_lines.view_of(), v2, 76, 80)
+        let m_core_only = eval_v2_masked(c, places, ex_moves.view_of(), ex_lines.view_of(), v2, 64, 80)
+
+        let (dl_v1, cil_v1, dm_v1, cim_v1, npairs) = paired_delta(m_v2.line_nll.view_of(), m_v1.line_nll.view_of(), m_v2.count)
+        let (dl_inc, cil_inc, dm_inc, cim_inc, _) = paired_delta(m_v2.line_nll.view_of(), m_inc1.line_nll.view_of(), m_v2.count)
+        let (dl_pk, cil_pk, dm_pk, cim_pk, _) = paired_delta(m_v2.line_nll.view_of(), m_pack.line_nll.view_of(), m_v2.count)
+
+        // Per-feature weight norm growth, gradient norms, and exam input activity.
+        let l2s: Vec<f64> = Vec.filled(svan.engine.IN_V2, 0.0f64)
+        let max_ws: Vec<f64> = Vec.filled(svan.engine.IN_V2, 0.0f64)
+        let rms_grads: Vec<f64> = Vec.filled(svan.engine.IN_V2, 0.0f64)
+        let contribs: Vec<f64> = Vec.filled(svan.engine.IN_V2, 0.0f64)
+        let (ex_nz, ex_ab) = input_stats(ex_moves.view_of(), 0, svan.engine.IN_V2)
+        let (tr_nz, tr_ab) = input_stats(tr_moves.view_of(), 64, svan.engine.IN_V2)
+        let step_den = if total_steps > 0 { total_steps.to_f64() } else { 1.0 }
+        for i in 0..svan.engine.IN_V2 {
+            let (l2, mx) = row_l2(v2.w.view_of(), i)
+            l2s[i] = l2
+            max_ws[i] = mx
+            rms_grads[i] = std.f64.sqrt(grad_sq_sum[i] / step_den)
+            contribs[i] = ex_ab[i] * l2
+        }
+
+        // Median-of-5 latency micro-benchmark on both preflop and active postflop moves.
+        let (pre_idx, post_idx) = pick_active_postflop(ex_moves.view_of())
+        let (ns1_pre, s1) = bench_v1(v1, ex_moves[pre_idx].x1)
+        let (ns2_pre, s2) = bench_v2(v2, ex_moves[pre_idx].x2)
+        let (ns1_post, s3) = bench_v1(v1, ex_moves[post_idx].x1)
+        let (ns2_post, s4) = bench_v2(v2, ex_moves[post_idx].x2)
+
+        std.sys.Stdio.write_out("hands_sha256=$hands_sum input_version=2 passes=$passes seed=$seed fresh=$fresh roundtrip=$rt_ok\n")?
+        std.sys.Stdio.write_out("split: total_hands=${hands.len()} cut=$cut train_hands=$cut exam_hands=${hands.len() - cut} steps_per_pass=$steps total_steps=$total_steps\n")?
+        std.sys.Stdio.write_out("weights: v1=${svan.engine.POLICY_WEIGHTS} v2=${svan.engine.POLICY_V2_WEIGHTS} (+${svan.engine.POLICY_V2_WEIGHTS - svan.engine.POLICY_WEIGHTS})\n")?
+        std.sys.Stdio.write_out("train_lines=$n_lines exam_lines=${ex_lines.len()} exam_moves=${m_v1.count}/${m_v2.count} paired_lines=$npairs pack_nets=${pack.len()}\n")?
+        std.sys.Stdio.write_out(fmt_metrics("inc_v1", m_inc1))?
+        std.sys.Stdio.write_out(fmt_metrics("inc_pack", m_pack))?
+        std.sys.Stdio.write_out(fmt_metrics("cont_v1", m_v1))?
+        std.sys.Stdio.write_out(fmt_metrics("warm_v2", m_v2))?
+        std.sys.Stdio.write_out("exam_nll: v1=${m_v1.nll.to_f32()} v2=${m_v2.nll.to_f32()} delta=${(m_v2.nll - m_v1.nll).to_f32()}\n")?
+        std.sys.Stdio.write_out("paired_v2_vs_cont_v1: per_line=${dl_v1.to_f32()}±${cil_v1.to_f32()} per_move=${dm_v1.to_f32()}±${cim_v1.to_f32()}\n")?
+        std.sys.Stdio.write_out("paired_v2_vs_inc_v1:  per_line=${dl_inc.to_f32()}±${cil_inc.to_f32()} per_move=${dm_inc.to_f32()}±${cim_inc.to_f32()}\n")?
+        std.sys.Stdio.write_out("paired_v2_vs_pack:    per_line=${dl_pk.to_f32()}±${cil_pk.to_f32()} per_move=${dm_pk.to_f32()}±${cim_pk.to_f32()}\n")?
+        std.sys.Stdio.write_out("ablate_drop_ctx_64_71:  nll=${m_no_ctx.nll.to_f32()} delta_vs_full=${(m_no_ctx.nll - m_v2.nll).to_f32()} ece=${m_no_ctx.ece.to_f32()} brier=${m_no_ctx.brier.to_f32()}\n")?
+        std.sys.Stdio.write_out("ablate_drop_hist_72_75: nll=${m_no_hist.nll.to_f32()} delta_vs_full=${(m_no_hist.nll - m_v2.nll).to_f32()} ece=${m_no_hist.ece.to_f32()} brier=${m_no_hist.brier.to_f32()}\n")?
+        std.sys.Stdio.write_out("ablate_drop_rng_76_79:  nll=${m_no_rng.nll.to_f32()} delta_vs_full=${(m_no_rng.nll - m_v2.nll).to_f32()} ece=${m_no_rng.ece.to_f32()} brier=${m_no_rng.brier.to_f32()}\n")?
+        std.sys.Stdio.write_out("ablate_core_only_0_63:  nll=${m_core_only.nll.to_f32()} delta_vs_full=${(m_core_only.nll - m_v2.nll).to_f32()} ece=${m_core_only.ece.to_f32()} brier=${m_core_only.brier.to_f32()}\n")?
+        std.sys.Stdio.write_out(group_summary("core_0_63", 0, 64, l2s.view_of(), rms_grads.view_of(), contribs.view_of()))?
+        std.sys.Stdio.write_out(group_summary("ctx_habits_64_71", 64, 72, l2s.view_of(), rms_grads.view_of(), contribs.view_of()))?
+        std.sys.Stdio.write_out(group_summary("action_hist_72_75", 72, 76, l2s.view_of(), rms_grads.view_of(), contribs.view_of()))?
+        std.sys.Stdio.write_out(group_summary("range_sum_76_79", 76, 80, l2s.view_of(), rms_grads.view_of(), contribs.view_of()))?
+        for k in 0..16u64 {
+            let slot = 64 + k
+            std.sys.Stdio.write_out("feat slot=$slot name=${EXT_NAMES[k]} l2=${l2s[slot].to_f32()} max_w=${max_ws[slot].to_f32()} rms_g=${rms_grads[slot].to_f32()} max_g=${grad_max[slot].to_f32()} tr_nz=${tr_nz[k].to_f32()} tr_abs=${tr_ab[k].to_f32()} ex_nz=${ex_nz[slot].to_f32()} ex_abs=${ex_ab[slot].to_f32()} contrib=${contribs[slot].to_f32()}\n")?
+        }
+        std.sys.Stdio.write_out("infer_ns_preflop: v1=$ns1_pre v2=$ns2_pre delta=${ns2_pre.to_i64() - ns1_pre.to_i64()}\n")?
+        std.sys.Stdio.write_out("infer_ns_postflop: v1=$ns1_post v2=$ns2_post delta=${ns2_post.to_i64() - ns1_post.to_i64()}\n")?
+        std.sys.Stdio.write_out("infer_ns: v1=$ns1_post v2=$ns2_post sink=${s1 + s2 + s3 + s4}\n")?
+    }
+}

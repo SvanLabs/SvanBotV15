@@ -101,14 +101,14 @@ fn follow(b: svan.engine.Brain, data: svan.sim.teach.Lessons, one: Person, from:
             deeds.push(svan.engine.Deed { x: m.x, did: m.did, street: m.street, can_fold: m.can_fold, can_raise: m.can_raise, row: rows - 1 })
         }
         let said = svan.engine.Foreseen.new()
-        let before = lean
+        let before = lean.clone()
         b.meet(mut lean, deeds, place, l.dead, if l.hand == 9999 { svan.engine.COMBOS } else { l.hand }, mut said)
-        if !learn { lean = before }
+        if !learn { lean = before.clone() }
         if !kept { continue }
         let note = Before { who: l.who, lean: before, log: [0.0f64; 4], count: [0.0f64; 4], answers: [], choices: [] }
         let led = false
         for s in 0..n {
-            let spot = svan.engine.spot_kind(deeds[s].street, deeds[s].x[34] == 0.0, deeds[s].can_fold).0
+            let spot = svan.engine.spot_kind(deeds[s].street, svan.engine.Situation { raised: deeds[s].x[34] == 0.0, facing: deeds[s].can_fold }).0
             note.log[spot] += std.f64.ln(std.f64.max(said.likely[s].to_f64(), 1.0e-9))
             note.count[spot] += 1.0
             // Whoever is raised again before the flop acts again, so a last act that raises was the last raise.
@@ -157,8 +157,8 @@ pub fn meet(b: svan.engine.Brain, hands: [svan.api.Record], data: svan.sim.teach
     let got = std.tasks.par_map_dynamic(jobs, 1, { i => follow(b, data, people[i], from, learn) })
     let out = People { before: [], after: Map.new<str, svan.engine.Lean>() }
     for i in 0..got.len() {
-        out.after.insert(people[i].name.clone(), got[i].0)
-        for n in got[i].1 { out.before.push(Before { who: n.who, lean: n.lean, log: n.log, count: n.count, answers: n.answers.clone(), choices: n.choices.clone() }) }
+        out.after.insert(people[i].name.clone(), got[i].0.clone())
+        for n in got[i].1 { out.before.push(Before { who: n.who, lean: n.lean.clone(), log: n.log, count: n.count, answers: n.answers.clone(), choices: n.choices.clone() }) }
     }
     out
 }
@@ -171,9 +171,9 @@ pub fn introduce(mut all: Vec<svan.sim.arena.Setup>, hands: [svan.api.Record], k
     for s in 0..all.len() {
         for i in 0..all[s].t.n {
             let who = all[s].record * 8 + i
-            all[s].leans.push(if at.lookup(who) is .Some(k) { known.before[k].lean } else { svan.engine.Lean.new() })
+            all[s].leans.push(if at.lookup(who) is .Some(k) { known.before[k].lean.clone() } else { svan.engine.Lean.new() })
             if truth is .Some(t) {
-                all[s].truth.push(if t.after.lookup(hands[all[s].record].players[i].name) is .Some(l) { l } else { svan.engine.Lean.new() })
+                all[s].truth.push(if t.after.lookup(hands[all[s].record].players[i].name) is .Some(l) { l.clone() } else { svan.engine.Lean.new() })
             }
         }
     }

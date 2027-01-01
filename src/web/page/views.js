@@ -77,7 +77,7 @@ const Pulse = (() => {
     const rows = bots.filter(b => !resting(b)), x = at => (100 * (1 - (now - at) / SPAN)).toFixed(2);
     if (!rows.length) return `<p class="dim">No bot is on.</p>`;
     const dot = e => `<i class="${e.kind === "end" ? `end ${colour(e.net)}` : e.kind.replace(" ", "")}${e.ours ? " ours" : ""}" style="left:${x(e.at)}%" data-tip="${e.kind === "end" ? `Hand over: ${gain(e.net)}` : `${e.ours ? "Our" : "A"} ${e.kind}`}"></i>`;
-    return `<div class="pulse">${rows.map(b => { const mine = events.filter(e => e.bot === b.bot); return `<div data-k="${esc(b.bot)}"><b class="cut">${esc(b.bot)}</b><span role="img" aria-label="${mine.filter(e => e.kind !== "end").length} actions, ${mine.filter(e => e.kind === "end").length} hands ended in the last three minutes">${mine.map(dot).join("")}</span></div>`; }).join("")}
+    return `<div class="pulse">${rows.map(b => { const mine = events.filter(e => e.bot === b.bot && now - e.at < SPAN); return `<div data-k="${esc(b.bot)}"><b class="cut">${esc(b.bot)}</b><span role="img" aria-label="${mine.filter(e => e.kind !== "end").length} actions, ${mine.filter(e => e.kind === "end").length} hands ended in the last three minutes">${mine.map(dot).join("")}</span></div>`; }).join("")}
       <div class="axis"><b></b><span><small>3 min ago</small><small>now</small></span></div></div>`;
   }
   return { note, picture, begun: () => since };

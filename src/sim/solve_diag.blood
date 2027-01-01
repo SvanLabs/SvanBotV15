@@ -1,0 +1,133 @@
+/// Controlled root-cause diagnostic for `src/solve/` (V15.0.10 M3):
+/// Extracts heads-up river spots from real hands and compares `rollout` (6-net + own.net) vs
+/// `cfr_20` (SOLVE_ROUNDS=20) vs `cfr_100` (100 iterations) on identical `Track` ranges,
+/// measuring coverage, flip rates, convergence sensitivity, direction of disagreement by
+/// opponent archetype, and decision latency.
+/// Usage: `blood run --release svan.sim.solve_diag.main -- HANDS MODELS [MAX_SPOTS] [--json OUT]`
+namespace svan.sim.solve_diag
+
+pub struct DiagSummary {
+    pub river_spots_seen: u64 = 0
+    pub hu_river_fit: u64 = 0
+    pub flip_20_vs_rollout: u64 = 0
+    pub flip_100_vs_rollout: u64 = 0
+    pub flip_20_vs_100: u64 = 0
+    pub cfr_more_passive: u64 = 0
+    pub cfr_more_aggressive: u64 = 0
+    pub cfr_folds_rollout_plays: u64 = 0
+    pub rollout_folds_cfr_plays: u64 = 0
+    pub ms_rollout: f64 = 0.0
+    pub ms_cfr20: f64 = 0.0
+    pub ms_cfr100: f64 = 0.0
+}
+
+priv fn action_tier(t: svan.engine.Thought) -> u64 {
+    if t.best == 0 { 0 } else if t.best == 1 { 1 } else { 2 }
+}
+
+/// Evaluates `max_spots` heads-up river spots from `hands` comparing rollout, CFR-20, and CFR-100.
+pub fn diagnose(b: svan.engine.Brain, hands: [svan.api.Record], max_spots: u64) -> DiagSummary {
+    let out = DiagSummary {}
+    let book = svan.engine.Book.new()
+    let effort = svan.engine.Effort { boards: 1, samples: 800, runs: 1 }
+    let b_roll = b
+    b_roll.count = false
+    b_roll.solve_river = false
+    let b_cfr = b
+    b_cfr.count = true
+    b_cfr.solve_river = true
+    for h in hands {
+        if out.hu_river_fit >= max_spots { break }
+        if h.board.len() == 5 {
+            check_hand(b_roll, b_cfr, book, h, effort, max_spots, mut out)
+        }
+        book.learn(h)
+    }
+    out
+}
+
+priv fn check_hand(
+    b_roll: svan.engine.Brain, b_cfr: svan.engine.Brain, book: svan.engine.Book,
+    h: svan.api.Record, effort: svan.engine.Effort, max_spots: u64, mut out: DiagSummary
+) {
+    let .Some(r) = svan.engine.Replay.start(h.players, h.button, h.big_blind) else { return }
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    for i in 0..std.num.min(h.players.len(), 6) { looks[i] = book.get(h.players[i].name).look() }
+    let k = svan.engine.Track.new(b_roll, r.t, looks, 1)
+    for a in h.acts {
+        if out.hu_river_fit >= max_spots { break }
+        while k.g.t.street < a.street.to_u64() && k.g.t.street < 3 && k.g.t.actor == k.g.t.n && !k.g.t.won_early() && h.board.len() >= k.g.t.street + 3 {
+            k.street(b_roll, h.board.view_of()[0..k.g.t.street + 3], 12)
+        }
+        let i = k.g.t.actor
+        if i >= k.g.t.n || a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != i || k.g.t.street != a.street.to_u64() { break }
+        let to = std.num.min(k.g.t.street_in[i].to_i64() + a.added, k.g.t.max_to().to_i64()).to_i32()
+        let raising = to > k.g.t.high && k.g.t.can_raise() && !(a.kind is .Fold)
+        let did: u64 = if a.kind is .Fold { 0 } else if raising { 2 } else { 1 }
+        if k.g.t.street == 3 && !a.forced && k.g.t.live_count() == 2 {
+            let hand_opt: Option<u64> = .None
+            for sh in h.shown {
+                if sh.seat == h.players[i].seat && sh.cards.len() == 2 && sh.cards[0] <= 51 && sh.cards[1] <= 51 && sh.cards[0] != sh.cards[1] {
+                    hand_opt = .Some(b_roll.combos.of(sh.cards[0], sh.cards[1]))
+                }
+            }
+            if hand_opt is .Some(hand) {
+                out.river_spots_seen += 1
+                let t0 = std.perf.now_ns()
+                let tr = b_roll.think(k, hand, effort, 17)
+                let dt_r = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+                let t1 = std.perf.now_ns()
+                let tc20 = b_cfr.think(k, hand, effort, 17)
+                let dt_20 = (std.perf.now_ns() - t1).to_f64() / 1_000_000.0
+                if tc20.samples > 0 && tr.samples > 0 {
+                    // Run 100-iter CFR check via solve_river_rounds helper on a cloned thought.
+                    let t2 = std.perf.now_ns()
+                    let tc100 = b_cfr.think_river_iters(k, hand, effort, 17, 100)
+                    let dt_100 = (std.perf.now_ns() - t2).to_f64() / 1_000_000.0
+                    out.hu_river_fit += 1
+                    out.ms_rollout += dt_r
+                    out.ms_cfr20 += dt_20
+                    out.ms_cfr100 += dt_100
+                    let ar = action_tier(tr)
+                    let a20 = action_tier(tc20)
+                    let a100 = action_tier(tc100)
+                    if a20 != ar { out.flip_20_vs_rollout += 1 }
+                    if a100 != ar { out.flip_100_vs_rollout += 1 }
+                    if a20 != a100 { out.flip_20_vs_100 += 1 }
+                    if a100 < ar { out.cfr_more_passive += 1 }
+                    else if a100 > ar { out.cfr_more_aggressive += 1 }
+                    if a100 == 0 && ar > 0 { out.cfr_folds_rollout_plays += 1 }
+                    if ar == 0 && a100 > 0 { out.rollout_folds_cfr_plays += 1 }
+                }
+            }
+        }
+        k.act(b_roll, did, to)
+    }
+}
+
+priv fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: solve_diag HANDS MODELS [MAX_SPOTS] [--json OUT]\n")?
+        return
+    }
+    let max_spots: u64 = 40
+    let json_out: Option<str> = .None
+    for i in 2..args.len() {
+        if args[i] == "--json" && i + 1 < args.len() { json_out = .Some(args[i + 1].clone()) }
+        else if i == 2 { max_spots = std.num.parse_u64(args[i]) ?? 40 }
+    }
+    let hands = svan.sim.train.load_hands_file(args[0])?
+    let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
+    let s = diagnose(b, hands, max_spots)
+    let n = std.f64.max(s.hu_river_fit.to_f64(), 1.0)
+    std.sys.Stdio.write_out("solve_diag: fit=${s.hu_river_fit}/${s.river_spots_seen} flip20=${s.flip_20_vs_rollout} flip100=${s.flip_100_vs_rollout} conv20vs100=${s.flip_20_vs_100} passive=${s.cfr_more_passive} aggro=${s.cfr_more_aggressive} cfr_fold=${s.cfr_folds_rollout_plays} roll_fold=${s.rollout_folds_cfr_plays} ms_roll=${(s.ms_rollout / n).to_f32()} ms_cfr20=${(s.ms_cfr20 / n).to_f32()} ms_cfr100=${(s.ms_cfr100 / n).to_f32()}\n")?
+    if json_out is .Some(path) {
+        let j = "{\"kind\":\"solve_diag\",\"seen\":${s.river_spots_seen},\"fit\":${s.hu_river_fit},\"flip_20_vs_rollout\":${s.flip_20_vs_rollout},\"flip_100_vs_rollout\":${s.flip_100_vs_rollout},\"flip_20_vs_100\":${s.flip_20_vs_100},\"cfr_more_passive\":${s.cfr_more_passive},\"cfr_more_aggressive\":${s.cfr_more_aggressive},\"cfr_folds_rollout_plays\":${s.cfr_folds_rollout_plays},\"rollout_folds_cfr_plays\":${s.rollout_folds_cfr_plays},\"ms_rollout\":${(s.ms_rollout / n).to_f32()},\"ms_cfr20\":${(s.ms_cfr20 / n).to_f32()},\"ms_cfr100\":${(s.ms_cfr100 / n).to_f32()}}\n"
+        std.sys.Fs.write(path, std.bytes.of_str(j))?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    work()?
+}

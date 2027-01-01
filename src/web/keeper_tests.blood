@@ -77,6 +77,7 @@ test "read_ops reads appends once and survives log rotation" {
         let l2 = "{\"at\":2000,\"v\":\"ab12\",\"safe\":\"engine could not follow\"}\n"
         let l3 = "{\"at\":2500,\"v\":\"ab12\",\"ms\":30,\"think\":{}}\n"
         let l4 = "{\"at\":3500,\"v\":\"cd34\",\"ms\":50,\"think\":{}}\n"
+        let l5 = "{\"at\":4500,\"v\":\"cd34\",\"ms\":70,\"think\":{}}\n"
         std.sys.write_text(path, "${l1}${l2}")?
         let seen = Map.new<str, u64>()
         let recent = Map.new<str, Vec<Tick>>()
@@ -103,6 +104,16 @@ test "read_ops reads appends once and survives log rotation" {
         let h = Health {}
         h.catch_up(dir.path(), 5000)?
         assert h.json(5000, "", Machine {}).contains(r#"["why",1,0,"#)
+        // The client seals the set-aside generation (TKT-0219): the plain copy goes, the
+        // sealed one is left alone by every reader, and the live file keeps counting.
+        assert svan.client.seal_file("$path.1")
+        assert !(std.sys.Fs.exists("$path.1")?) && (std.sys.Fs.exists("$path.1.gz")?)
+        std.sys.write_text(path, "${l4}${l5}")?
+        read_ops(dir.path(), 6000, mut seen, mut recent, mut ops)?
+        let o = ops.lookup("why") ?? fail std.NotFound {}
+        assert o.decisions == 4 && o.last_at == 4500 && o.p99 == .Some(70)
+        h.catch_up(dir.path(), 6000)?
+        assert h.json(6000, "", Machine {}).contains(r#"["why",2,0,"#)
     }
 }
 

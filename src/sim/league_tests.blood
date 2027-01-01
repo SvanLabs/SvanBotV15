@@ -15,12 +15,12 @@ test "a gap with no spread is judged as zero standard errors" {
 }
 
 test "a results line carries its build, opponent, crowd, measure and tables" {
-    let line = row("Svan15a", "-", "Real", "chips", 2000, 1.5f32, 0.5f32, 2.0f32)
+    let line = row(Row { build: "Svan15a", rival: "-", crowd: "Real", measure: "chips" }, 2000, 1.5f32, 0.5f32, 2.0f32)
     assert line.starts_with("Svan15a,-,Real,chips,2000,1.5,0.5,")
     assert line.ends_with("\n")
 }
 
 test "a gap to an earlier build is labelled as a difference" {
-    let line = row("Svan15b", "models/a.net", "Rules", "diff", 500, -0.25f32, 0.1f32, 0.0f32)
+    let line = row(Row { build: "Svan15b", rival: "models/a.net", crowd: "Rules", measure: "diff" }, 500, -0.25f32, 0.1f32, 0.0f32)
     assert line.starts_with("Svan15b,models/a.net,Rules,diff,500,")
 }

@@ -1,0 +1,136 @@
+/// Lean 72-input policy network (`TKT-0294`, Track A):
+/// `0..63` = v1 64-input core; `64..71` = the 8 Book v2 context habits (`Stats.look_context()`:
+/// OPEN_EP, OPEN_LP, RERAISE_EP, RERAISE_LP, CBET, CHECK_RAISE, OVERBET, SHOW_STRENGTH).
+/// Prunes dead slot 72 (`t.aggressor == i`) and uniform `range_summary` (76..79) diagnosed in
+/// `docs/engineering/POLICY_V2_BENCHMARK.md`. Shape: 72 -> 64 -> 48 -> 160 (15,632 weights).
+namespace svan.engine
+
+pub const IN_72: u64 = 72
+const P72_PB1: u64 = 4608
+const P72_PW2: u64 = 4672
+const P72_PB2: u64 = 7744
+const P72_PW3: u64 = 7792
+const P72_PB3: u64 = 15472
+pub const POLICY72_WEIGHTS: u64 = 15632
+pub const POLICY72_HEADER: str = "svan policy72 v1 72 64 48 160"
+
+pub struct Policy72 {
+    pub w: Vec<f32>
+}
+
+pub fn Policy72.new(seed: u64) -> Policy72 {
+    let r = svan.poker.Rng.new(seed)
+    let w: Vec<f32> = Vec.with_capacity<f32>(POLICY72_WEIGHTS)
+    for i in 0..POLICY72_WEIGHTS {
+        let scale: f32 = if i < P72_PB1 { 0.2 } else if i < P72_PW2 { 0.0 } else if i < P72_PB2 { 0.2 }
+            else if i < P72_PW3 { 0.0 } else if i < P72_PB3 { 0.05 } else { 0.0 }
+        w.push((r.unit() * 2.0 - 1.0) * scale)
+    }
+    Policy72 { w: turned72(w, false) }
+}
+
+/// Function-preserving warm start from a v1 64-input `Policy`: copies all 15,120 v1 weights and
+/// initializes input rows `64..72` to `0.0` so outputs are 0-ULP bit-identical on slots `0..64`.
+pub fn Policy72.from_v1(v1: Policy) -> Policy72 {
+    let w: Vec<f32> = Vec.filled(POLICY72_WEIGHTS, 0.0f32)
+    for i in 0..PB1 { w[i] = v1.w[i] }
+    for i in 0..P1 { w[P72_PB1 + i] = v1.w[PB1 + i] }
+    let tail = POLICY_WEIGHTS - PW2
+    for i in 0..tail { w[P72_PW2 + i] = v1.w[PW2 + i] }
+    Policy72 { w }
+}
+
+/// Builds a 72-input feature vector from the v1 64-input vector and the 8 Book v2 context habits.
+@inline
+pub fn inputs72_of(x64: [f32; 64], ctx: [f32; 8]) -> [f32; 72] {
+    let out: [f32; 72] = [0.0f32; 72]
+    for i in 0..IN { out[i] = x64[i] }
+    for k in 0..8u64 { out[IN + k] = ctx[k] }
+    out
+}
+
+/// Builds a 72-input feature vector directly from game state, board view, and player stats.
+pub fn inputs72(g: Game, view: [f32; 8], look: [f32; 19], ctx: [f32; 8], pos_fix: bool = POSITION_FLAG_FIX) -> [f32; 72] {
+    inputs72_of(inputs(g, view, look, pos_fix), ctx)
+}
+
+fn turned72(w: Vec<f32>, back: bool) -> Vec<f32> {
+    let out = w.clone()
+    for r in 0..P2 + 1 {
+        let row = P72_PW3 + r * PO
+        for a in 0..ACTIONS {
+            for k in 0..TRAITS {
+                if back { out[row + a * TRAITS + k] = w[row + cell(a, k)] }
+                else { out[row + cell(a, k)] = w[row + a * TRAITS + k] }
+            }
+        }
+    }
+    out
+}
+
+/// Forward pass over a 72-input feature vector. Bit-identical to v1 right after `Policy72.from_v1`.
+@overflow(wrap)
+pub fn Policy72.run(net: Policy72, x: [f32; 72], mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 192] {
+    let w = net.w.view_of()
+    let on0: [u8; 64] = [0u8; 64]
+    let c0: u64 = 0
+    for i in 0..IN {
+        on0[c0 & 63] = i.to_u8()
+        c0 += if x[i] != 0.0 { 1u64 } else { 0u64 }
+    }
+    rows64(w, P72_PB1, 0, P1, x, on0, c0, mut h1, 0)
+    for i in IN..IN_72 {
+        if x[i] != 0.0 { axpy(mut h1, 0, x[i], w, i * P1, P1) }
+    }
+    let on: [u8; 64] = [0u8; 64]
+    let count = firing(mut h1, mut on)
+    rows48(w, P72_PB2, P72_PW2, P2, h1, on, count, mut h2, 0)
+    count = firing(mut h2, mut on)
+    let out: [f32; 192] = [0.0f32; 192]
+    rows64(w, P72_PB3, P72_PW3, PO, h2, on, count, mut out, 0)
+    rows64(w, P72_PB3, P72_PW3, PO, h2, on, count, mut out, 64)
+    rows32(w, P72_PB3, P72_PW3, PO, h2, on, count, mut out, 128)
+    out
+}
+
+/// Adds the gradient of one 72-input situation to `g`.
+pub fn Policy72.learn(net: Policy72, x: [f32; 72], h1: [f32; 64], h2: [f32; 48], d3: [f32; 192], mut g: [f32]) {
+    let w = net.w.view_of()
+    let d2: [f32; 48] = [0.0f32; 48]
+    let d1: [f32; 64] = [0.0f32; 64]
+    axpy(mut g, P72_PB3, 1.0, d3, 0, PO)
+    for i in 0..P2 {
+        if h2[i] > 0.0 {
+            axpy(mut g, P72_PW3 + i * PO, h2[i], d3, 0, PO)
+            d2[i] = dot(d3, w, P72_PW3 + i * PO, PO)
+        }
+    }
+    axpy(mut g, P72_PB2, 1.0, d2, 0, P2)
+    for i in 0..P1 {
+        if h1[i] > 0.0 {
+            axpy(mut g, P72_PW2 + i * P2, h1[i], d2, 0, P2)
+            d1[i] = dot(d2, w, P72_PW2 + i * P2, P2)
+        }
+    }
+    axpy(mut g, P72_PB1, 1.0, d1, 0, P1)
+    for i in 0..IN_72 { if x[i] != 0.0 { axpy(mut g, i * P1, x[i], d1, 0, P1) } }
+}
+
+pub fn Policy72.save(net: Policy72) -> str {
+    let out: str = "$POLICY72_HEADER\n"
+    for w in turned72(net.w, true) { out.push("$w\n") }
+    out
+}
+
+pub fn Policy72.load(text: str) -> Option<Policy72> {
+    let lines = text.lines()
+    if lines.len() != POLICY72_WEIGHTS + 1 { return .None }
+    if lines[0] != POLICY72_HEADER { return .None }
+    let parsed: Vec<f32> = Vec.with_capacity<f32>(POLICY72_WEIGHTS)
+    for i in 1..lines.len() {
+        let v = std.num.parse_f64(lines[i]) ?? std.f64.NAN
+        if !std.f32.is_finite(v.to_f32()) { return .None }
+        parsed.push(v.to_f32())
+    }
+    .Some(Policy72 { w: turned72(parsed, false) })
+}

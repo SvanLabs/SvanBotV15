@@ -68,9 +68,21 @@ pub fn hex(sum: [u8; 32]) -> str {
     out.to_str() ?? ""
 }
 
+/// One listed file to copy: where from, where to, its path inside the version, and the hash it must have.
+struct Take {
+    from: str
+    to: str
+    path: str
+    want: str
+}
+
 /// Copies one listed file and checks what was copied, so a version that is replaced while we
 /// read it cannot slip through.
-priv fn take_file(from: str, to: str, path: str, want: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn take_file(t: Take) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let from = t.from.clone()
+    let to = t.to.clone()
+    let path = t.path.clone()
+    let want = t.want.clone()
     let stat = std.sys.Fs.stat("$from/$path")?
     if stat.kind != std.sys.FileKind.File || stat.len > MAX_FILE { fail Refused { why: "$path is not an ordinary file" } }
     let bytes = std.sys.Fs.read("$from/$path")?
@@ -109,8 +121,42 @@ fn distrust(list: str, next: str, signer: str) -> str needs { std.sys.Fs } {
     if std.crypto.ed25519_verify_bytes(whose, std.bytes.of_str(list).view_of(), mark.view_of()) is .Valid { "" } else { "its signature is not the right one" }
 }
 
+/// Puts back a release left beside `.prev-<id>` when a replacement was cut short, and clears stale
+/// backups whose replacement is whole.
+pub fn recover(home: str) needs { std.sys.Fs } {
+    let dir = "$home/releases"
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if !e.name.starts_with(".prev-") { continue }
+        let id = e.name[".prev-".len()..e.name.len()].clone()
+        if id_of(id) != .Some(id.clone()) { continue }
+        let done = "$dir/$id"
+        let prev = "$dir/${e.name}"
+        let has_done = std.sys.Fs.exists(done) ?? true
+        if !has_done {
+            let _ = try { std.sys.Fs.rename(prev, done)?; std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            std.sys.Fs.remove_tree(prev) ?? ()
+        }
+    }
+}
+
+/// Where to fetch a version from: the offered folder, our home, the version id, and the signing key file.
+pub struct Fetch {
+    pub next: str
+    pub home: str
+    pub id: str
+    pub signer: str
+}
+
 /// Copies the version in `next` to `releases/<id>`, checking who signed it and every file. Returns its folder.
-pub fn fetch(next: str, home: str, id: str, signer: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+pub fn fetch(f: Fetch) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let next = f.next.clone()
+    let home = f.home.clone()
+    let id = f.id.clone()
+    let signer = f.signer.clone()
+    if id_of(id) != .Some(id.clone()) { fail Refused { why: "it is not a valid version" } }
+    recover(home)
     let done = "$home/releases/$id"
     let part = "$home/releases/.part"
     std.sys.Fs.remove_tree(part)?
@@ -122,7 +168,8 @@ pub fn fetch(next: str, home: str, id: str, signer: str) -> str needs { std.sys.
     for line in list.lines() {
         let .Some((want, path)) = sum_line(line) else { fail Refused { why: "its list of files is damaged" } }
         if !tame(path) { fail Refused { why: "it lists a file outside its folder" } }
-        take_file(next, part, path, want)?
+        if had.contains(path) { fail Refused { why: "it lists $path twice" } }
+        take_file(Take { from: next.clone(), to: part.clone(), path: path.clone(), want: want.clone() })?
         had.insert(path)
     }
     for p in PROGRAMS { if !had.contains(p) { fail Refused { why: "$p is missing" } } }
@@ -146,12 +193,13 @@ pub fn fetch(next: str, home: str, id: str, signer: str) -> str needs { std.sys.
         },
     }
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$home/releases"))?
-    if had_done { std.sys.Fs.remove_tree(prev)? }
+    if had_done { std.sys.Fs.remove_tree(prev) ?? () }
     done
 }
 
 /// Whether `releases/<id>` still is what was fetched. A version is only started if so.
 pub fn intact(home: str, id: str) -> bool needs { std.sys.Fs } {
+    if id_of(id) != .Some(id.clone()) { return false }
     let dir = "$home/releases/$id"
     try {
         let list = std.sys.Fs.read_text("$dir/SUMS")?
@@ -186,6 +234,7 @@ priv fn bot_files(home: str, id: str) -> Vec<str> needs { std.sys.Fs } {
 
 /// Whether the bots are the same, to the byte, in two versions.
 pub fn same_bots(home: str, a: str, b: str) -> bool needs { std.sys.Fs } {
+    if id_of(a) != .Some(a.clone()) || id_of(b) != .Some(b.clone()) { return false }
     let files = bot_files(home, a)
     !files.is_empty() && files == bot_files(home, b)
 }
@@ -213,7 +262,7 @@ pub fn kept(home: str) -> Vec<str> needs { std.sys.Fs } {
     for e in entries {
         if id_of(e.name).is_none() { continue }
         let line = first_line("$home/releases/${e.name}/version")
-        if line.is_empty() { continue }
+        if line.is_empty() || id_of(line) != .Some(e.name.clone()) { continue }
         let at = try { std.sys.Fs.stat("$home/releases/${e.name}/SUMS")?.modified.ns } catch { std.sys.IoError { .. } => 0 }
         found.push((at, line))
     }

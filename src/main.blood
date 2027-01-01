@@ -16,64 +16,371 @@ priv fn typed() -> svan.client.Typed needs { std.sys.Env } {
         workers: setting("SVAN_WORKERS"),
         atlas: setting("SVAN_ATLAS"),
         data_dir: setting("SVAN_DATA"),
+        models_dir: setting("SVAN_MODELS"),
         season: setting("SVAN_SEASON"),
-        local: std.sys.Env.var("SVAN_LOCAL") is .Some(_),
-        wire: std.sys.Env.var("SVAN_WIRE") is .Some(_),
+        local: env_bool("SVAN_LOCAL"),
+        wire: env_bool("SVAN_WIRE"),
+    }
+}
+
+priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => !v.is_empty() && v != "0",
+        .None => false,
     }
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let text = "svan 15.0.1 - SvanBot V15 poker bot\n\nUsage: svan [--check | --doctor | --version | --help]\n\nFlags:\n  --check     Play one local spot without network and exit 0/1\n  --doctor    Run a local non-network preflight check (never prints keys)\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_KEYS     Keys file of 'name key' lines (default: secrets/keys)\n  SVAN_DATA     Personal data folder (default: data)\n  SVAN_BUY_IN   Table buy-in chips, 1000..5000 (default: 5000)\n  SVAN_WORKERS  Cores per decision, 1..64 (default: 16)\n  SVAN_ATLAS    1 to map shared 450 MB board table, 0 to save RAM (default: 1)\n  SVAN_URL      Venue WebSocket (default: wss://openpoker.ai/ws)\n  SVAN_API      Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_LOCAL    Allow ws:// and local addresses for testing\n  SVAN_WIRE     Keep raw venue messages in <data>/wire-<bot>.log\n"
+    let text = "svan 15.0.10 - SvanBot V15 poker bot\n\nUsage: svan [--check | --doctor [--json] [--repair] | --version | --help]\n\nFlags:\n  --check     Play one local spot without network and exit 0/1\n  --doctor    Run a local non-network integrity check (never prints keys)\n  --json      With --doctor: print machine-readable JSON only\n  --repair    With --doctor: ensure data/web and remove stale *.tmp files\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_KEYS     Keys file of 'name key' lines (default: secrets/keys)\n  SVAN_DATA     Personal data folder (default: data)\n  SVAN_MODELS   Model pack folder of .bnet files (default: models; falls back to embedded)\n  SVAN_BUY_IN   Table buy-in chips, 1000..5000 (default: 5000)\n  SVAN_WORKERS  Cores per decision, 1..64 (default: 16)\n  SVAN_ATLAS    1 to map shared 450 MB board table, 0 to save RAM (default: 1)\n  SVAN_URL      Venue WebSocket (default: wss://openpoker.ai/ws)\n  SVAN_API      Venue REST API (default: https://api.openpoker.ai/api)\n  SVAN_LOCAL    Allow ws:// and local addresses for testing\n  SVAN_WIRE     Keep raw venue messages in <data>/wire-<bot>.log\n  SVAN_DOCTOR_JSON  Non-empty (not 0) turns on --doctor --json\n"
     std.sys.Stdio.write_out(text) ?? ()
 }
 
-priv fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+@derive(std.Json)
+pub struct Check {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub ok: bool,
+    pub checks: Vec<Check>,
+}
+
+struct KeysInfo {
+    check: Check,
+    notes: Vec<str>,
+    bots: u64,
+}
+
+/// Writes and removes a tiny probe, telling whether the data folder is writable.
+priv fn dir_writable(dir: str) -> bool needs { std.sys.Fs } {
+    let probe = "$dir/.svan-doctor-probe"
+    if std.sys.Fs.exists(probe) ?? true { return false }
+    let made = true
+    try { std.sys.write_text(probe, "")? } catch { std.sys.IoError { .. } => made = false }
+    std.sys.Fs.remove(probe) ?? ()
+    made
+}
+
+priv fn data_check(dir: str) -> Check needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return Check { name: "data", ok: false, detail: "$dir missing" } }
+    let is_dir: Option<bool> = try { .Some(std.sys.Fs.stat(dir)?.kind == std.sys.FileKind.Dir) } catch { std.sys.IoError { .. } => .None }
+    if is_dir != .Some(true) { return Check { name: "data", ok: false, detail: "$dir is not a directory" } }
+    let writable = dir_writable(dir)
+    Check { name: "data", ok: writable, detail: if writable { "$dir (exists, writable)" } else { "$dir (not writable)" } }
+}
+
+priv fn data_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind != std.sys.FileKind.File { continue }
+        let n = try { std.sys.Fs.stat("$dir/${e.name}")?.len } catch { std.sys.IoError { .. } => 0 }
+        total += n
+    }
+    total
+}
+
+/// The standard library has no statfs, so the fallback reports data size and key count.
+priv fn disk_check(dir: str, bots: u64, data_ok: bool) -> Check needs { std.sys.Fs } {
+    let bytes = if data_ok { data_bytes(dir) } else { 0 }
+    Check { name: "disk", ok: data_ok, detail: "statfs unavailable; data size $bytes bytes; keys $bots bot(s)" }
+}
+
+priv fn inspect_keys(path: str) -> KeysInfo needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    match text {
+        .Some(t) => {
+            let k = svan.client.parse_keys(t)
+            let ok = k.bots.len() > 0
+            let detail = if ok { "$path (${k.bots.len()} bot(s) configured; keys hidden)" } else { "$path (no bots configured; keys hidden)" }
+            KeysInfo { check: Check { name: "keys", ok, detail }, notes: k.notes, bots: k.bots.len() }
+        },
+        .None => KeysInfo {
+            check: Check { name: "keys", ok: false, detail: "missing or unreadable ($path)" },
+            notes: Vec.new<str>(),
+            bots: 0,
+        },
+    }
+}
+
+/// Whether the tail of a hand log is readable and ends on a whole JSON line.
+priv fn check_tail(path: str) -> (bool, str) needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = opened else { return (false, "unreadable") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sized: Option<u64> = try { .Some(std.sys.Fs.size(fd)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(size) = sized else { return (false, "unreadable (size)") }
+    if size == 0 { return (true, "empty") }
+    let last = std.bytes.Bytes.new()
+    let got_last = try { std.sys.Fs.read_at(fd, size - 1, 1, mut last)? } catch { std.sys.IoError { .. } => 0 }
+    if got_last != 1 || last.view_of().len != 1 { return (false, "unreadable (tail)") }
+    if last.view_of()[0] != 10 { return (false, "$size bytes, partial last line") }
+    let start = if size > 65_536 { size - 65_536 } else { 0 }
+    let win = std.bytes.Bytes.new()
+    let got = try { std.sys.Fs.read_at(fd, start, size - start, mut win)? } catch { std.sys.IoError { .. } => 0 }
+    if got != size - start { return (false, "unreadable (tail read)") }
+    let raw = win.view_of()
+    let from: u64 = if start == 0 { 0 } else {
+        let at: u64 = 0
+        let found = false
+        for i in 0..raw.len {
+            if raw[i] == 10 { at = i + 1; found = true; break }
+        }
+        if found { at } else { raw.len }
+    }
+    if from >= raw.len { return (true, "$size bytes, tail readable") }
+    let body: Option<str> = try { .Some(std.text.from_utf8_slice(raw[from..raw.len])?) } catch { std.Malformed { .. } => .None }
+    let .Some(text) = body else { return (false, "$size bytes, invalid UTF-8 in tail") }
+    let line = ""
+    for l in text.lines() { if !l.trim().is_empty() { line = l.clone() } }
+    if line.is_empty() { return (true, "$size bytes, tail readable") }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line.clone())?) } catch { std.json.Bad { .. } => .None }
+    if parsed.is_none() { return (false, "$size bytes, corrupt last line") }
+    (true, "$size bytes, tail readable")
+}
+
+priv fn hands_check(dir: str) -> Check needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(list) = entries else { return Check { name: "hands", ok: false, detail: "cannot list data dir" } }
+    let found = false
+    let bad = false
+    let parts: Vec<str> = []
+    for e in list {
+        if e.name.starts_with("hands-") && e.name.ends_with(".jsonl") {
+            found = true
+            let (ok, what) = check_tail("$dir/${e.name}")
+            if !ok { bad = true }
+            parts.push("${e.name}: $what")
+        }
+    }
+    if !found { return Check { name: "hands", ok: true, detail: "no hand logs yet" } }
+    Check { name: "hands", ok: !bad, detail: std.text.join(parts, "; ") }
+}
+
+priv fn books_check(dir: str) -> Check needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(list) = entries else { return Check { name: "books", ok: false, detail: "cannot list data dir" } }
+    let count: u64 = 0
+    let players: u64 = 0
+    let issues: Vec<str> = []
+    for e in list {
+        if !(e.name.starts_with("players-") && e.name.ends_with(".book")) { continue }
+        count += 1
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text("$dir/${e.name}")?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        let .Some(t) = text else { issues.push("${e.name}: unreadable"); continue }
+        if !svan.engine.Book.sound(t) {
+            let b = svan.engine.Book.load(t)
+            issues.push("${e.name}: corrupt or truncated (${b.len()} whole player(s))")
+        } else {
+            players += svan.engine.Book.load(t).len()
+        }
+    }
+    if count == 0 { return Check { name: "books", ok: true, detail: "no player books yet" } }
+    if !issues.is_empty() { return Check { name: "books", ok: false, detail: std.text.join(issues, "; ") } }
+    Check { name: "books", ok: true, detail: "$count book(s), $players player(s), sound" }
+}
+
+priv fn atlas_check(dir: str, enabled: bool) -> Check needs { std.sys.Fs } {
+    if !enabled { return Check { name: "atlas", ok: true, detail: "disabled (SVAN_ATLAS=0)" } }
+    let path = "$dir/boards.bin"
+    if !(std.sys.Fs.exists(path) ?? false) { return Check { name: "atlas", ok: true, detail: "missing (built on first start)" } }
+    let size: Option<u64> = try { .Some(std.sys.Fs.stat(path)?.len) } catch { std.sys.IoError { .. } => .None }
+    let .Some(n) = size else { return Check { name: "atlas", ok: false, detail: "boards.bin unreadable" } }
+    let want = svan.engine.Atlas.file_bytes()
+    if n == want { return Check { name: "atlas", ok: true, detail: "boards.bin $n bytes" } }
+    Check { name: "atlas", ok: false, detail: "boards.bin $n bytes, expected $want" }
+}
+
+priv fn json_ok(path: str, allow_empty: bool) -> bool needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    let .Some(t) = text else { return false }
+    if t.trim().is_empty() { return allow_empty }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(t)?) } catch { std.json.Bad { .. } => .None }
+    parsed.is_some()
+}
+
+priv fn files_check(dir: str) -> Check needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(list) = entries else { return Check { name: "files", ok: false, detail: "cannot list data dir" } }
+    let count: u64 = 0
+    let bad: Vec<str> = []
+    for e in list {
+        if e.name.starts_with("running-") && e.name.ends_with(".json") {
+            count += 1
+            if !json_ok("$dir/${e.name}", true) { bad.push(e.name.clone()) }
+        }
+    }
+    let live = "$dir/live"
+    if std.sys.Fs.exists(live) ?? false {
+        let more: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(live)?) } catch { std.sys.IoError { .. } => .None }
+        match more {
+            .Some(more_entries) => for e in more_entries {
+                if e.name.ends_with(".json") {
+                    count += 1
+                    if !json_ok("$live/${e.name}", false) { bad.push("live/${e.name}") }
+                }
+            },
+            .None => bad.push("live/ unreadable"),
+        }
+    }
+    if !bad.is_empty() { return Check { name: "files", ok: false, detail: "unreadable: ${std.text.join(bad, ", ")}" } }
+    Check { name: "files", ok: true, detail: "$count running/live file(s) readable" }
+}
+
+priv fn flags_line(dir: str) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for name in ["web/paused", "no-trials", "no-updates", "safe-mode", "no-reads", "no-refinement"] {
+        let on = std.sys.Fs.exists("$dir/$name") ?? false
+        out.push("$name=${if on { "ON" } else { "off" }}")
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn tmp_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".tmp") { out.push(e.name.clone()) }
+    }
+    out
+}
+
+priv fn tmp_check(dir: str) -> Check needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    let total: u64 = 0
+    let dirs = [dir.clone(), "$dir/web", "$dir/live"]
+    let subs = ["", "/web", "/live"]
+    for i in 0..dirs.len() {
+        let d = dirs[i]
+        let sub = subs[i]
+        if !(std.sys.Fs.exists(d) ?? false) { continue }
+        for name in tmp_names(d) {
+            total += 1
+            parts.push(if sub.is_empty() { name.clone() } else { "$sub/$name" })
+        }
+    }
+    if total == 0 { return Check { name: "tmp", ok: true, detail: "no stale tmp files" } }
+    Check { name: "tmp", ok: false, detail: "$total stale tmp file(s): ${std.text.join(parts, ", ")}" }
+}
+
+/// Makes `<data>/web` and removes stale `*.tmp` files from `<data>`, `<data>/web` and `<data>/live`.
+priv fn repair_data(dir: str) -> Check needs { std.sys.Fs } {
+    let ok = true
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => ok = false }
+    try { std.sys.Fs.make_dir_all("$dir/web")? } catch { std.sys.IoError { .. } => ok = false }
+    let removed: u64 = 0
+    let dirs = [dir.clone(), "$dir/web", "$dir/live"]
+    let subs = ["", "/web", "/live"]
+    for i in 0..dirs.len() {
+        let d = dirs[i]
+        let sub = subs[i]
+        if !(std.sys.Fs.exists(d) ?? false) {
+            if sub != "/live" { ok = false }
+            continue
+        }
+        let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(d)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(list) = entries else { ok = false; continue }
+        for e in list {
+            if e.kind != std.sys.FileKind.File || !e.name.ends_with(".tmp") { continue }
+            let failed = false
+            try { std.sys.Fs.remove("$d/${e.name}")? } catch { std.sys.IoError { .. } => failed = true }
+            if failed { ok = false } else { removed += 1 }
+        }
+    }
+    let ready = if ok { "ready" } else { "not ready" }
+    Check { name: "repair", ok, detail: "removed $removed stale tmp file(s); data/web $ready" }
+}
+
+priv fn passed_count(checks: Vec<Check>) -> u64 {
+    let n: u64 = 0
+    for i in 0..checks.len() { if checks.view_of()[i].ok { n += 1 } }
+    n
+}
+
+priv fn doctor(json: bool, repair: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let id = svan.update.id_of(svan.update.first_line("version")) ?? ""
     let suffix = if id.is_empty() { "" } else { " ($id)" }
     let keys_path = setting("SVAN_KEYS")
     if keys_path.is_empty() { keys_path = "secrets/keys" }
     let checked = svan.client.check_settings(typed())
-    let data_dir = if checked.cfg is .Some(c) { c.data_dir.clone() } else { "data" }
-    std.sys.Stdio.write_out("svan 15.0.1$suffix --doctor (local only, no network)\n") ?? ()
-    std.sys.Stdio.write_out("telemetry: none (zero third-party network calls)\n") ?? ()
-    let ok = true
+    let data_dir = "data"
+    let models_dir = "models"
+    let models_explicit = false
+    let atlas_on = true
+    let settings_ok = false
+    let settings_detail = "INVALID"
+    let endpoints = ""
     match checked.cfg {
         .Some(c) => {
-            std.sys.Stdio.write_out("settings: ok (workers=${c.workers}, atlas=${c.atlas}, buy_in=${c.buy_in})\n") ?? ()
-            std.sys.Stdio.write_out("endpoints: ${c.url}, ${c.api}\n") ?? ()
+            data_dir = c.data_dir.clone()
+            models_dir = c.models_dir.clone()
+            models_explicit = c.models_explicit
+            atlas_on = c.atlas
+            settings_ok = true
+            settings_detail = "ok (workers=${c.workers}, atlas=${c.atlas}, buy_in=${c.buy_in})"
+            endpoints = "${c.url}, ${c.api}"
         },
-        .None => {
-            std.sys.Stdio.write_out("settings: INVALID\n") ?? ()
-            ok = false
-        },
+        .None => {}
     }
+    let checks: Vec<Check> = []
+    if repair { checks.push(repair_data(data_dir)) }
+    checks.push(Check { name: "settings", ok: settings_ok, detail: settings_detail.clone() })
+    let KeysInfo { check: keys_check, notes: keys_notes, bots: keys_bots } = inspect_keys(keys_path)
+    let keys_line = keys_check.detail.clone()
+    checks.push(keys_check)
+    let data_result = data_check(data_dir)
+    let data_ok = data_result.ok
+    checks.push(data_result)
+    checks.push(disk_check(data_dir, keys_bots, data_ok))
+    let self_ok = svan.engine.self_test()
+    let engine_detail = if self_ok { "embedded nets load; self-test ok" } else { "embedded nets or self-test FAILED" }
+    checks.push(Check { name: "engine", ok: self_ok, detail: engine_detail })
+    let nets_report = svan.engine.verify_pack_dir(models_dir, models_explicit)
+    checks.push(Check { name: "nets", ok: nets_report.ok, detail: nets_report.detail })
+    checks.push(hands_check(data_dir))
+    checks.push(books_check(data_dir))
+    checks.push(atlas_check(data_dir, atlas_on))
+    checks.push(files_check(data_dir))
+    let flags = flags_line(data_dir)
+    checks.push(Check { name: "flags", ok: true, detail: flags.clone() })
+    checks.push(tmp_check(data_dir))
+    let passed = passed_count(checks)
+    let total = checks.len()
+    let all = passed == total
+    if json {
+        let out = std.json.encode(Report { ok: all, checks })
+        out.push("\n")
+        std.sys.Stdio.write_out(out) ?? ()
+        return if all { 0 } else { 1 }
+    }
+    std.sys.Stdio.write_out("svan 15.0.10$suffix --doctor (local only, no network)\n") ?? ()
+    std.sys.Stdio.write_out("telemetry: none (zero third-party network calls)\n") ?? ()
+    std.sys.Stdio.write_out("settings: $settings_detail\n") ?? ()
+    if settings_ok { std.sys.Stdio.write_out("endpoints: $endpoints\n") ?? () }
     for note in checked.notes { std.sys.Stdio.write_out("  note: $note\n") ?? () }
-    let keys_text: Option<str> = try { .Some(std.sys.Fs.read_text(keys_path)?) } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None,
-    }
-    match keys_text {
-        .Some(text) => {
-            let k = svan.client.parse_keys(text)
-            std.sys.Stdio.write_out("keys: $keys_path (${k.bots.len()} bot(s) configured; keys hidden)\n") ?? ()
-            for note in k.notes { std.sys.Stdio.write_out("  note: $note\n") ?? () }
-        },
-        .None => {
-            std.sys.Stdio.write_out("keys: missing or unreadable ($keys_path)\n") ?? ()
-        },
-    }
+    std.sys.Stdio.write_out("keys: $keys_line\n") ?? ()
+    for note in keys_notes { std.sys.Stdio.write_out("  note: $note\n") ?? () }
     let data_exists = std.sys.Fs.exists(data_dir) ?? false
     let paths_exists = std.sys.Fs.exists("$data_dir/svanbot-paths.txt") ?? false
     let boards_exists = std.sys.Fs.exists("$data_dir/boards.bin") ?? false
     std.sys.Stdio.write_out("data: $data_dir (exists=$data_exists, svanbot-paths.txt=$paths_exists, boards.bin=$boards_exists)\n") ?? ()
-    let flags_out: Vec<str> = []
-    for name in ["web/paused", "no-trials", "no-updates", "safe-mode", "no-reads", "no-refinement"] {
-        let on = std.sys.Fs.exists("$data_dir/$name") ?? false
-        flags_out.push("$name=${if on { "ON" } else { "off" }}")
-    }
-    std.sys.Stdio.write_out("flags: ${std.text.join(flags_out, ", ")}\n") ?? ()
-    let self_ok = svan.engine.self_test()
+    std.sys.Stdio.write_out("flags: $flags\n") ?? ()
     std.sys.Stdio.write_out("engine self-test: ${if self_ok { "ok" } else { "FAILED" }}\n") ?? ()
-    if ok && self_ok { 0 } else { 1 }
+    for i in 0..checks.len() {
+        let c = checks.view_of()[i]
+        let verdict = if c.ok { "PASS" } else { "FAIL" }
+        std.sys.Stdio.write_out("$verdict ${c.name}: ${c.detail}\n") ?? ()
+    }
+    let summary = if all { "PASS" } else { "FAIL" }
+    std.sys.Stdio.write_out("summary: $summary ($passed/$total)\n") ?? ()
+    if all { 0 } else { 1 }
 }
 
 pub fn main() -> u8 {
@@ -83,10 +390,20 @@ pub fn main() -> u8 {
         if args.contains("--version") {
             let id = svan.update.id_of(svan.update.first_line("version")) ?? ""
             let suffix = if id.is_empty() { "" } else { " ($id)" }
-            std.sys.Stdio.write_out("svan 15.0.1$suffix\n") ?? ()
+            std.sys.Stdio.write_out("svan 15.0.10$suffix\n") ?? ()
             return 0
         }
-        if args.contains("--doctor") { return doctor() }
+        if args.contains("--repair") && !args.contains("--doctor") {
+            std.sys.Stdio.eprintln("--repair works only with --doctor")
+            return 2
+        }
+        if args.contains("--doctor") {
+            let env_json = match std.sys.Env.var("SVAN_DOCTOR_JSON") {
+                .Some(v) => !v.is_empty() && v != "0",
+                .None => false,
+            }
+            return doctor(args.contains("--json") || env_json, args.contains("--repair"))
+        }
         if args.contains("--check") { return if svan.engine.self_test() { 0 } else { 1 } }
     }
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {

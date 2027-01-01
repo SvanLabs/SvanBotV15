@@ -42,7 +42,7 @@ pub fn note_door(data: str, what: str, by: str, now: i64) needs { std.sys.Fs } {
     let all = doors(data)
     if !all.is_empty() {
         let last = all[all.len() - 1].clone()
-        if what == "wrong key" && last.what == what && now - last.at < AGAIN_MS && now >= last.at { return }
+        if what == "wrong key" && last.what == what && last.at > 0 && now >= last.at && now - last.at < AGAIN_MS { return }
     }
     all.push(Door { at: now, what: what.clone(), by: short(by) })
     let text = ""

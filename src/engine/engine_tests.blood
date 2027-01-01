@@ -326,3 +326,320 @@ test "Engine.refine false runs only the baseline round and returns a valid move"
     assert !(mv is .Fold)
     assert e.samples() > 0 && e.samples() <= e.round.samples
 }
+
+test "turn solving uses the river board for the opponent's range" {
+    let e = Engine.new()
+    let board = svan.poker.parse_cards("Jh5d2hJd") ?? []
+    let hero_cards = svan.poker.parse_cards("Ks4s") ?? []
+    let opp_cards = svan.poker.parse_cards("9hKd") ?? []
+    let tb = svan.poker.Table.deal([10i32, 10i32], [0i32, 0i32], 0, 20)
+    tb.street = 2
+    tb.actor = 0
+    tb.button = 0
+    tb.folded = 0
+    tb.all_in = 0
+    tb.acted = 0
+    tb.stack[0] = 10
+    tb.stack[1] = 10
+    tb.street_in[0] = 0
+    tb.street_in[1] = 0
+    tb.total_in[0] = 10
+    tb.total_in[1] = 10
+    tb.high = 0
+    tb.step = 20
+    tb.pot = 20
+    tb.raises = 0
+    tb.pre_raises = 0
+    tb.limpers = 0
+    tb.callers = 0
+    tb.aggressor = 1
+    tb.prev_aggressor = 1
+    tb.pot_before_bet = 20
+    let hand = e.brain.combos.of(hero_cards[0], hero_cards[1])
+    let opp = e.brain.combos.of(opp_cards[0], opp_cards[1])
+    let seen = svan.poker.set_of(board.view_of())
+    let weight: Vec<f32> = Vec.filled(COMBOS * 2, 0.0f32)
+    weight[hand] = 1.0
+    weight[COMBOS + opp] = 1.0
+    let k = Track {
+        g: Game.new(tb), board: board.clone(), seen, view: [0.0f32; 8],
+        best: Vec.filled(COMBOS, 0.0f32), now: Vec.filled(COMBOS, 0.0f32),
+        weight, looks: [[0.0f32; 19]; 6], push: [], reads: [svan.engine.Read.none(); 6], beliefs: unknown_beliefs(), surprise: 0.0, rng: svan.poker.Rng.new(1),
+    }
+    let t = Thought.open(tb, 0, 0)
+    assert e.brain.solve_turn_work(k, hand, mut t)
+    // The two river samples are 3c and 5c. On 5c hero ties instead of losing, so equity is 0.25.
+    assert std.f32.abs(t.win - 0.25) < 0.01
+}
+
+test "the live river solver uses the documented twenty iterations" {
+    assert SOLVE_ROUNDS == 20
+}
+
+test "refine_sizes clamps legally, respects reach, deduplicates, and caps at four" {
+    let tb = svan.poker.Table.deal([2000i32, 2000i32], [0i32, 0i32], 0, 20)
+    tb.street = 1
+    tb.actor = 0
+    tb.high = 0
+    tb.step = 20
+    tb.pot = 200
+    tb.stack[0] = 2000
+    let existing: [i32; 11] = [0, 1, 100, 200, 300, 0, 0, 0, 0, 0, 0]
+    let out = refine_sizes(tb, 200, existing, 5, 0, true)
+    assert out.len() <= 4
+    let min_gap = std.num.max(tb.big_blind / 2, 1)
+    for to in out.view_of() {
+        assert to >= tb.min_to() && to <= tb.max_to()
+        for i in 2..5u64 {
+            let diff = if to > existing[i] { to - existing[i] } else { existing[i] - to }
+            assert diff >= min_gap
+        }
+    }
+    // All-in best_to produces no refinements.
+    assert refine_sizes(tb, tb.max_to(), existing, 5, 0, true).is_empty()
+    // Tight reach cap blocks multiplier candidates exceeding 4 pots and reach bb.
+    let big = refine_sizes(tb, 1800, [0, 1, 1800, 0, 0, 0, 0, 0, 0, 0, 0], 3, 20, true)
+    for to in big.view_of() { assert !beyond(tb, to, 20) }
+}
+
+test "dynamic_size off is bit-identical and on is deterministic and legal" {
+    let e = Engine.new()
+    let board = svan.poker.parse_cards("Kh7d2c") ?? []
+    let hero_cards = svan.poker.parse_cards("AsAh") ?? []
+    let tb = svan.poker.Table.deal([2000i32, 2000i32], [0i32, 0i32], 0, 20)
+    tb.street = 0
+    tb.actor = 0
+    tb.pot = 120
+    tb.street_in[0] = 60
+    tb.street_in[1] = 60
+    tb.total_in[0] = 60
+    tb.total_in[1] = 60
+    tb.stack[0] = 1940
+    tb.stack[1] = 1940
+    tb.high = 60
+    tb.step = 20
+    tb.next_street()
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = Track.new(e.brain, tb, looks, 1)
+    k.street(e.brain, board.view_of(), 4)
+    let hand = e.brain.combos.of(hero_cards[0], hero_cards[1])
+    let eff = Effort { boards: 4, samples: 80, runs: 2 }
+    let t_off = e.brain.think(k, hand, eff, 42)
+    e.brain.dynamic_size = false
+    let t_off2 = e.brain.think(k, hand, eff, 42)
+    assert t_off.best == t_off2.best
+    for i in 0..11u64 { assert t_off.to[i] == t_off2.to[i] && t_off.chips[i] == t_off2.chips[i] }
+
+    e.brain.dynamic_size = true
+    let t1 = e.brain.think(k, hand, eff, 42)
+    let t2 = e.brain.think(k, hand, eff, 42)
+    assert t1.best == t2.best && t1.to[t1.best] == t2.to[t2.best]
+    if t1.best >= 2 { assert t1.to[t1.best] > k.g.t.high && t1.to[t1.best] <= k.g.t.max_to() }
+}
+
+test "rshrink off is bit-identical and on shrinks only positive raise worth" {
+    let e = Engine.new()
+    let board = svan.poker.parse_cards("Kh7d2c") ?? []
+    let hero_cards = svan.poker.parse_cards("AsAh") ?? []
+    let tb = svan.poker.Table.deal([2000i32, 2000i32], [0i32, 0i32], 0, 20)
+    tb.street = 0
+    tb.actor = 0
+    tb.pot = 120
+    tb.street_in[0] = 60
+    tb.street_in[1] = 60
+    tb.total_in[0] = 60
+    tb.total_in[1] = 60
+    tb.stack[0] = 1940
+    tb.stack[1] = 1940
+    tb.high = 60
+    tb.step = 20
+    tb.next_street()
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = Track.new(e.brain, tb, looks, 1)
+    k.street(e.brain, board.view_of(), 4)
+    let hand = e.brain.combos.of(hero_cards[0], hero_cards[1])
+    let eff = Effort { boards: 4, samples: 80, runs: 2 }
+    let t_off = e.brain.think(k, hand, eff, 42)
+    e.brain.rshrink = false
+    let t_off2 = e.brain.think(k, hand, eff, 42)
+    assert t_off.best == t_off2.best
+    for i in 0..11u64 { assert t_off.to[i] == t_off2.to[i] && t_off.chips[i] == t_off2.chips[i] }
+
+    e.brain.rshrink = true
+    let t_on = e.brain.think(k, hand, eff, 42)
+    assert t_on.chips[0] == t_off.chips[0] && t_on.chips[1] == t_off.chips[1]
+    let f = RSHRINK_STREET[k.g.t.street]
+    for i in 2..t_off.count {
+        let want = if t_off.chips[i] > 0.0 { t_off.chips[i] * f } else { t_off.chips[i] }
+        assert t_on.chips[i] == want
+    }
+}
+
+test "TKT-0338 deep shrink applies at 300bb and only to raises" {
+    let e = Engine.new()
+    let board = svan.poker.parse_cards("Kh7d2c") ?? []
+    let hero_cards = svan.poker.parse_cards("AsAh") ?? []
+    let tb = svan.poker.Table.deal([6000i32, 6000i32], [0i32, 0i32], 0, 20)
+    tb.street = 0
+    tb.actor = 0
+    tb.pot = 120
+    tb.street_in[0] = 60
+    tb.street_in[1] = 60
+    tb.total_in[0] = 60
+    tb.total_in[1] = 60
+    tb.stack[0] = 6000
+    tb.stack[1] = 6000
+    tb.high = 60
+    tb.step = 20
+    tb.next_street()
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = Track.new(e.brain, tb, looks, 1)
+    k.street(e.brain, board.view_of(), 4)
+    assert std.f32.abs(deep_bb(k.g) - 300.0) < 0.001
+    assert raise_factor(e.brain, 300.0, 1) == 1.0
+    e.brain.deep_rshrink = true
+    assert raise_factor(e.brain, 300.0, 1) == DEEP_RSHRINK_STREET[1]
+    assert raise_factor(e.brain, 299.999, 1) == 1.0
+    let hand = e.brain.combos.of(hero_cards[0], hero_cards[1])
+    let eff = Effort { boards: 4, samples: 80, runs: 2 }
+    e.brain.deep_rshrink = false
+    let t_off = e.brain.think(k, hand, eff, 42)
+    let t_off2 = e.brain.think(k, hand, eff, 42)
+    assert t_off.best == t_off2.best
+    for i in 0..11u64 { assert t_off.to[i] == t_off2.to[i] && t_off.chips[i] == t_off2.chips[i] }
+    e.brain.deep_rshrink = true
+    let t_on = e.brain.think(k, hand, eff, 42)
+    assert t_on.chips[0] == t_off.chips[0] && t_on.chips[1] == t_off.chips[1]
+    let f = DEEP_RSHRINK_STREET[k.g.t.street]
+    for i in 2..t_off.count {
+        let want = if t_off.chips[i] > 0.0 { t_off.chips[i] * f } else { t_off.chips[i] }
+        assert t_on.chips[i] == want
+    }
+}
+
+test "TKT-0338 deep shrink leaves a 50bb stack alone" {
+    let e = Engine.new()
+    let board = svan.poker.parse_cards("Kh7d2c") ?? []
+    let hero_cards = svan.poker.parse_cards("AsAh") ?? []
+    let tb = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
+    tb.street = 0
+    tb.actor = 0
+    tb.pot = 120
+    tb.street_in[0] = 60
+    tb.street_in[1] = 60
+    tb.total_in[0] = 60
+    tb.total_in[1] = 60
+    tb.stack[0] = 1000
+    tb.stack[1] = 1000
+    tb.high = 60
+    tb.step = 20
+    tb.next_street()
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = Track.new(e.brain, tb, looks, 1)
+    k.street(e.brain, board.view_of(), 4)
+    assert deep_bb(k.g) < 300.0
+    let hand = e.brain.combos.of(hero_cards[0], hero_cards[1])
+    let eff = Effort { boards: 4, samples: 80, runs: 2 }
+    let t_off = e.brain.think(k, hand, eff, 42)
+    e.brain.deep_rshrink = true
+    let t_on = e.brain.think(k, hand, eff, 42)
+    assert t_on.best == t_off.best
+    for i in 0..11u64 { assert t_on.chips[i] == t_off.chips[i] }
+}
+
+test "TKT-0338 deep factors map every street" {
+    let e = Engine.new()
+    e.brain.deep_rshrink = true
+    for s in 0..4u64 {
+        assert raise_factor(e.brain, 300.0, s) == DEEP_RSHRINK_STREET[s]
+        assert raise_factor(e.brain, 299.999, s) == 1.0
+    }
+    assert raise_factor(e.brain, 300.0, 0) == 0.70
+    assert raise_factor(e.brain, 300.0, 1) == 0.40
+    assert raise_factor(e.brain, 300.0, 2) == 0.60
+    assert raise_factor(e.brain, 300.0, 3) == 0.40
+}
+
+test "TKT-0338 mixed stack uses the smallest stack, not the actor" {
+    let e = Engine.new()
+    let board = svan.poker.parse_cards("Kh7d2c") ?? []
+    let hero_cards = svan.poker.parse_cards("AsAh") ?? []
+    let tb = svan.poker.Table.deal([6000i32, 1000i32], [0i32, 0i32], 0, 20)
+    tb.street = 1
+    tb.actor = 0
+    tb.pot = 120
+    tb.street_in[0] = 0
+    tb.street_in[1] = 0
+    tb.total_in[0] = 0
+    tb.total_in[1] = 0
+    tb.stack[0] = 6000
+    tb.stack[1] = 1000
+    tb.high = 60
+    tb.step = 20
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = Track.new(e.brain, tb, looks, 1)
+    k.street(e.brain, board.view_of(), 4)
+    assert std.f32.abs(deep_bb(k.g) - 50.0) < 0.001
+    let hand = e.brain.combos.of(hero_cards[0], hero_cards[1])
+    let eff = Effort { boards: 4, samples: 80, runs: 2 }
+    let t_off = e.brain.think(k, hand, eff, 42)
+    e.brain.deep_rshrink = true
+    let t_on = e.brain.think(k, hand, eff, 42)
+    assert t_on.best == t_off.best
+    for i in 0..11u64 {
+        assert t_on.to[i] == t_off.to[i] && t_on.chips[i] == t_off.chips[i]
+    }
+}
+
+test "TKT-0338 preflop street_in counts in the deep stack" {
+    let e = Engine.new()
+    let hero_cards = svan.poker.parse_cards("AsAh") ?? []
+    let tb = svan.poker.Table.deal([5940i32, 5940i32], [0i32, 0i32], 0, 20)
+    tb.street = 0
+    tb.actor = 0
+    tb.pot = 120
+    tb.street_in[0] = 60
+    tb.street_in[1] = 60
+    tb.total_in[0] = 60
+    tb.total_in[1] = 60
+    tb.stack[0] = 5940
+    tb.stack[1] = 5940
+    tb.high = 60
+    tb.step = 20
+    let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+    let k = Track.new(e.brain, tb, looks, 1)
+    assert std.f32.abs(deep_bb(k.g) - 300.0) < 0.001
+    let hand = e.brain.combos.of(hero_cards[0], hero_cards[1])
+    let eff = Effort { boards: 4, samples: 80, runs: 2 }
+    e.brain.deep_rshrink = false
+    let t_off = e.brain.think(k, hand, eff, 42)
+    e.brain.deep_rshrink = true
+    assert raise_factor(e.brain, deep_bb(k.g), 0) == DEEP_RSHRINK_STREET[0]
+    let t_on = e.brain.think(k, hand, eff, 42)
+    assert t_on.best == t_off.best
+    let f = DEEP_RSHRINK_STREET[0]
+    for i in 2..t_off.count {
+        let want = if t_off.chips[i] > 0.0 { t_off.chips[i] * f } else { t_off.chips[i] }
+        assert t_on.chips[i] == want
+    }
+}
+
+test "Thought.add pools paired SE using pre-update passive chips" {
+    let t = Thought {
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11],
+        count: 3, samples: 100, best: 2, win: 0.5, facing: true,
+    }
+    t.chips[1] = 10.0
+    t.chips[2] = 20.0 // paired diff = +10
+    let o = Thought {
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11],
+        count: 3, samples: 100, best: 1, win: 0.5, facing: true,
+    }
+    o.chips[1] = 30.0
+    o.chips[2] = 20.0 // paired diff = -10
+    t.add(o)
+    // True pooled paired SE = sqrt((20^2 * 100 * 100 / 200) / 200^2) = sqrt(0.5) ~= 0.7071.
+    // Old bug gave 0.0; forgetting to save t.chips[1] before the loop gives sqrt(0.125) ~= 0.3536.
+    assert t.paired[1] == 0.0
+    assert std.f32.abs(t.paired[2] - 0.70710677) < 0.001
+}
