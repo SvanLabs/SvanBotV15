@@ -1,0 +1,167 @@
+/// Tests for `svan --doctor` and its safe `--repair`.
+namespace svan
+
+priv fn check_named(rep: Report, name: str) -> Check {
+    for c in rep.checks {
+        if c.name == name { return Check { name: c.name.clone(), ok: c.ok, detail: c.detail.clone() } }
+    }
+    Check { name: name.clone(), ok: false, detail: "missing check" }
+}
+
+priv fn healthy_data(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = "$base/data"
+    std.sys.Fs.make_dir_all("$data/live")?
+    std.sys.write_text("$base/keys", "# test keys\nme doctor-secret-0123\nme other-secret-9876543210\n")?
+    std.sys.write_text("$data/hands-me.jsonl", "{\"id\":\"h1\"}\n")?
+    let book = svan.engine.Book.new()
+    let s = svan.engine.Stats.new()
+    s.hands = 4.0
+    book.put("alice", s)
+    std.sys.write_text("$data/players-me.book", book.save())?
+    std.sys.write_text("$data/running-me.json", r#"{"at":1}"#)?
+    std.sys.write_text("$data/live/me.json", r#"{"v":1,"bot":"me"}"#)?
+}
+
+test "doctor healthy text and json pass without printing keys" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-doctor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        healthy_data(base)?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.TestControl.set("SVAN_KEYS", "$base/keys")
+            std.sys.Env.TestControl.set("SVAN_DATA", "$base/data")
+            let code = doctor(false, false)
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert code == 0
+            assert text.contains("telemetry: none") && text.contains("PASS data:") && text.contains("PASS hands:") && text.contains("PASS books:") && text.contains("PASS engine:") && text.contains("summary: PASS")
+            assert !text.contains("FAIL") && !text.contains("doctor-secret-0123") && !text.contains("other-secret")
+            std.sys.Stdio.Capture.clear_stdout()
+            let code_json = doctor(true, false)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert code_json == 0
+            assert !out.contains("doctor-secret-0123") && !out.contains("other-secret")
+            let rep = std.json.decode<Report>(out) ?? Report { ok: false, checks: Vec.new<Check>() }
+            assert rep.ok
+            assert check_named(rep, "data").ok && check_named(rep, "keys").ok && check_named(rep, "hands").ok && check_named(rep, "books").ok && check_named(rep, "engine").ok && check_named(rep, "nets").ok && check_named(rep, "files").ok && check_named(rep, "atlas").ok
+        }
+    }
+}
+
+test "doctor flags a corrupt book and an incomplete or corrupt hand log tail" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-doctor-bad")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        std.sys.Fs.make_dir_all("$base/data")?
+        std.sys.write_text("$base/keys", "me doctor-secret-0123\n")?
+        std.sys.write_text("$base/data/players-me.book", "svan book 2\nalice\t3 1\n")?
+        std.sys.write_text("$base/data/hands-me.jsonl", "{\"id\":\"h1\",\"deal\":{")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.TestControl.set("SVAN_KEYS", "$base/keys")
+            std.sys.Env.TestControl.set("SVAN_DATA", "$base/data")
+            let code = doctor(true, false)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert code == 1
+            let rep = std.json.decode<Report>(out) ?? Report { ok: false, checks: Vec.new<Check>() }
+            assert !rep.ok
+            let books = check_named(rep, "books")
+            let hands = check_named(rep, "hands")
+            assert !books.ok && books.detail.contains("corrupt")
+            assert !hands.ok && hands.detail.contains("partial last line")
+            assert !out.contains("doctor-secret-0123")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.write_text("$base/data/hands-me.jsonl", "{\"id\":\"h1\"}\nnot json\n")?
+            let code2 = doctor(true, false)
+            let out2 = std.sys.Stdio.Capture.stdout_text()?
+            assert code2 == 1
+            let rep2 = std.json.decode<Report>(out2) ?? Report { ok: false, checks: Vec.new<Check>() }
+            let hands2 = check_named(rep2, "hands")
+            assert !hands2.ok && hands2.detail.contains("corrupt last line")
+            assert !out2.contains("doctor-secret-0123")
+        }
+    }
+}
+
+test "doctor repair removes stale tmp files and makes data/web without touching keys or hands" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-doctor-repair")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        std.sys.Fs.make_dir_all("$base/data")?
+        let keys = "me doctor-secret-0123\n"
+        let hands = "{\"id\":\"h1\"}\n"
+        std.sys.write_text("$base/keys", keys)?
+        std.sys.write_text("$base/data/hands-me.jsonl", hands)?
+        std.sys.write_text("$base/data/a.tmp", "stale")?
+        std.sys.write_text("$base/data/keep.tmp.keep", "keep")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.TestControl.set("SVAN_KEYS", "$base/keys")
+            std.sys.Env.TestControl.set("SVAN_DATA", "$base/data")
+            let code = doctor(true, true)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert code == 0
+            assert !out.contains("doctor-secret-0123")
+            let rep = std.json.decode<Report>(out) ?? Report { ok: false, checks: Vec.new<Check>() }
+            let repair = check_named(rep, "repair")
+            assert repair.ok && repair.detail.contains("removed 1")
+            assert !(std.sys.Fs.exists("$base/data/a.tmp") ?? true)
+            assert std.sys.Fs.exists("$base/data/keep.tmp.keep") ?? false
+            assert std.sys.Fs.exists("$base/data/web") ?? false
+            assert std.sys.Fs.read_text("$base/data/hands-me.jsonl")? == hands
+            assert std.sys.Fs.read_text("$base/keys")? == keys
+            std.sys.write_text("$base/data/web/b.tmp", "x")?
+            std.sys.write_text("$base/data/web/paused", "paused\n")?
+            std.sys.Stdio.Capture.clear_stdout()
+            let code2 = doctor(true, true)
+            let out2 = std.sys.Stdio.Capture.stdout_text()?
+            assert code2 == 0
+            let rep2 = std.json.decode<Report>(out2) ?? Report { ok: false, checks: Vec.new<Check>() }
+            let repair2 = check_named(rep2, "repair")
+            assert repair2.ok && repair2.detail.contains("removed 1")
+            assert !(std.sys.Fs.exists("$base/data/web/b.tmp") ?? true)
+            assert std.sys.Fs.exists("$base/data/web/paused") ?? false
+            std.sys.Stdio.Capture.clear_stdout()
+            let code3 = doctor(true, true)
+            let out3 = std.sys.Stdio.Capture.stdout_text()?
+            assert code3 == 0
+            let rep3 = std.json.decode<Report>(out3) ?? Report { ok: false, checks: Vec.new<Check>() }
+            let repair3 = check_named(rep3, "repair")
+            assert repair3.ok && repair3.detail.contains("removed 0")
+            assert std.sys.Fs.read_text("$base/data/hands-me.jsonl")? == hands
+            assert std.sys.Fs.read_text("$base/keys")? == keys
+        }
+    }
+}
+
+test "doctor flags an explicit SVAN_MODELS directory holding a corrupt or NaN .bnet" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-doctor-nets")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        healthy_data(base)?
+        let models = "$base/bad-models"
+        std.sys.Fs.make_dir_all(models)?
+        let blob = std.sys.Fs.read("models/policy.bnet")?
+        let w_off = svan.engine.PACK_HEADER_BYTES + std.bytes.load_u32_le(blob.view_of(), 28).to_u64()
+        std.bytes.store_u32_le_slice(mut blob, w_off, 0x7FC0_0000u32)
+        let digest = std.crypto.sha256(blob.view_of()[svan.engine.PACK_HEADER_BYTES..blob.len()])
+        for i in 0..32u64 { blob[32 + i] = digest[i] }
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$models/policy.bnet"), std.sys.OpenHow.Truncate, 384)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, blob.view_of())?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.TestControl.set("SVAN_KEYS", "$base/keys")
+            std.sys.Env.TestControl.set("SVAN_DATA", "$base/data")
+            std.sys.Env.TestControl.set("SVAN_MODELS", models)
+            let code = doctor(true, false)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert code == 1
+            assert !out.contains("doctor-secret-0123") && !out.contains("other-secret")
+            let rep = std.json.decode<Report>(out) ?? Report { ok: false, checks: Vec.new<Check>() }
+            assert !rep.ok
+            let nets = check_named(rep, "nets")
+            assert !nets.ok && nets.detail.contains("non-finite") && !nets.detail.contains(models)
+        }
+    }
+}

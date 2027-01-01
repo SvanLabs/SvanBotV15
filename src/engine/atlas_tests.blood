@@ -134,3 +134,12 @@ test "a table of boards that does not fit on the disk leaves no piece behind to 
         assert full && std.sys.Fs.list(dir.path())?.is_empty()
     }
 }
+
+test "an empty atlas reads as zeros instead of trapping" {
+    let a = Atlas.empty()
+    defer a.close()
+    let out: [f32; 1326] = [1.0f32; 1326]
+    let board = svan.poker.set_of((svan.poker.parse_cards("AsKd7c2h9s") ?? []).view_of())
+    a.shares(board, true, mut out)
+    for v in out { assert v == 0.0 }
+}

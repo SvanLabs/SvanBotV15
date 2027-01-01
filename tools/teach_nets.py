@@ -92,6 +92,10 @@ def teach(live_dir, old_path, out):
     extra = []
     if os.environ.get('LARGE_RAISE_WEIGHT'): extra.append(f"large={os.environ['LARGE_RAISE_WEIGHT']}")
     if os.environ.get('LARGE_RAISE_X8'): extra.append(f"x8={os.environ['LARGE_RAISE_X8']}")
+    if os.environ.get('ROBUST_SCALE'): extra.append(f"robust={os.environ['ROBUST_SCALE']}")
+    if os.environ.get('HARD_WEIGHT'): extra.append(f"hard={os.environ['HARD_WEIGHT']}")
+    if os.environ.get('REPLAY_SHARE'): extra.append(f"replay={os.environ['REPLAY_SHARE']}")
+    if os.environ.get('TEMP_SCALE'): extra.append(f"temp={os.environ['TEMP_SCALE']}")
     def start(name):
         n = names.index(name) + 1
         return subprocess.Popen([teacher, f'{out}/learn.jsonl', f'{out}/{name}', str(PASSES), str(int(began) % 100000 * 10 + n), 'on', f'models/{name}', RATE, str(len(learn)), *extra],

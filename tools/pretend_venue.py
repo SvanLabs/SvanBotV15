@@ -69,7 +69,7 @@ class Table:
         s.rng, s.line, s.seated, s.seq, s.told = random.Random(venue.seed * 10 + i), None, False, 0, []
         s.hand, s.hand_id, s.token, s.used, s.answer, s.here = None, '', '', set(), None, asyncio.Event()
         s.last, s.spoilt, s.took = [], 0, []
-        s.n = collections.Counter(); s.slowest = 0.0; s.asked = 0.0; s.faults = []; s.dealt = {}; s.acts = []
+        s.n = collections.Counter(); s.slowest = 0.0; s.asked = 0.0; s.faults = []; s.dealt = {}; s.acts = []; s.trace = []
     def fault(s, what):
         s.faults.append(f'{s.name}, hand {s.hand_id}: {what}' + ('' if s.faults else ''.join(f'\n   {x}' for x in s.trace)))
     def note(s, way, text):
@@ -353,14 +353,14 @@ class Venue:
             for w, k in why.items(): print(f'    played safe {k} times: {w}')
             if t.n['hands'] < s.enough(): faults.append(f'{t.name} played only {t.n["hands"]} hands')
             if blind > t.n['left in a turn'] and not s.has & {'cut', 'kill', 'late'} and not ('rubbish' in s.has and not t.i): faults.append(f'{t.name} played {blind} turns safe with nothing wrong at its table')
-            if s.mode == 'kill' and why['history incomplete']: faults.append(f'{t.name} forgot the hand it was in {why["history incomplete"]} times')
+            if 'kill' in s.has and why['history incomplete']: faults.append(f'{t.name} forgot the hand it was in {why["history incomplete"]} times')
             if t.n['answers lost'] > t.n['answered again'] + 1: faults.append(f'{t.name} left lost answers alone')
         said = open(f'{folder}/said').read()
         for w, k in collections.Counter(l.split(': ', 1)[1] for l in said.splitlines() if 'leaving' in l or 'warning' in l or 'short stack' in l).items(): print(f'said {k} times: {w}')
         print('kills:', s.kills, ' hands in all:', s.hands, *(f' {n}: {v}' for n, v in (('disk full', s.fills), ('files damaged', s.spoils), ('ended together', s.n_together)) if v))
         if 'panic' in said.lower() or 'trap' in said.lower(): faults.append('the program crashed: ' + said[-300:])
         if 'kill' in s.has and not s.kills: faults.append('nothing was killed: play longer')
-        if s.mode == 'soak' and len(s.memory) > 20:
+        if 'soak' in s.has and len(s.memory) > 20:
             m = s.memory[len(s.memory) // 3:]; half = len(m) // 2
             a, b = (sum(x[1] for x in p) / len(p) for p in (m[:half], m[half:])); more = (sum(x[0] for x in m[half:]) - sum(x[0] for x in m[:half])) / half
             s.parts()

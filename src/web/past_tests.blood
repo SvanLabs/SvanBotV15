@@ -69,3 +69,33 @@ test "our cards are found by rank, by suit and in either order" {
     assert !holds("AhKh", "äö") && !holds("äö", "AK")
     assert day_of(0) == "" && day_of(300_000_000_000_000) == ""
 }
+
+test "hands whose timestamp no date can show are left out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", "${line("good", 100)}${line("huge", 9_223_372_036_855)}")?
+        let found = hands_json(dir.path(), Wanted {}, ["me"])
+        assert found.contains("\"id\":\"good\"") && !found.contains("huge")
+        assert hand_json(dir.path(), "One", "huge").is_none()
+        // A negative time is no date either.
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", "${line("good", 100).replace("\"t\":100", "\"t\":-5")}${line("good2", 100)}")?
+        let found = hands_json(dir.path(), Wanted {}, ["me"])
+        assert found.contains("\"id\":\"good2\"") && !found.contains("\"id\":\"good\"")
+    }
+}
+
+test "pagination keeps every hand sharing the boundary timestamp" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = ""
+        for i in 1u64..=2 { text.push(line("b$i", 500)) }
+        for i in 1u64..=55 { text.push(line("a$i", 1000)) }
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", text)?
+        let first = hands_json(dir.path(), Wanted {}, ["me"])
+        assert first.ends_with(r#""more":true}"#) && first.contains("a1") && first.contains("a55") && !first.contains("b1")
+        let second = hands_json(dir.path(), Wanted.from("before=1000"), ["me"])
+        assert second.contains("b1") && second.contains("b2") && !second.contains("a1") && second.ends_with(r#""more":false}"#)
+    }
+}

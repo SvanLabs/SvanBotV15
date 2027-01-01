@@ -10,7 +10,6 @@ namespace svan.engine
 const TREE_MOST: u64 = 262144
 const NOWHERE: u32 = 0xffff_ffff
 
-@derive(Copy)
 struct Fork {
     g: Game
     /// Where each action leads, `NOWHERE` while nobody went there.
@@ -86,7 +85,7 @@ fn Tree.full(t: Tree) -> bool { t.forks.len() >= TREE_MOST }
 /// Moves on over streets on which nobody can act: only the last cards matter then.
 fn run_out(mut g: Game) {
     while g.t.actor == g.t.n && g.t.street < 3 && !g.t.won_early() {
-        let on = g
+        let on = g.clone()
         on.next_street()
         if on.t.actor < on.t.n { return }
         g = on
@@ -100,10 +99,10 @@ fn Scene.curve(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, 
 
 fn Scene.curve_with(s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], g: Game, out: u64, push: [f32]) -> [f32; 192] {
     let view = s.outs.view_of()[out].views[g.t.street]
-    if g.t.actor != s.hero { return b.heard(s.voice, g, view, looks[g.t.actor], push) }
+    if g.t.actor != s.hero { return b.heard_ctx(s.voice, g, view, looks[g.t.actor], s.ctxs[g.t.actor], push) }
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
-    own.run(inputs(g, view, company(g.t, looks, s.hero)), mut h1, mut h2)
+    own.run(inputs(g, view, company(g.t, looks, s.hero), b.pos_fix), mut h1, mut h2)
 }
 
 /// Notes a situation and says where.
@@ -112,9 +111,9 @@ fn Tree.note(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6]
 }
 
 fn Tree.note_with(mut t: Tree, s: Scene, b: Brain, own: Policy, looks: [[f32; 19]; 6], start: Game, out: u64, push: [f32]) -> u32 {
-    let g = start
+    let g = start.clone()
     run_out(mut g)
-    let f = Fork { g, next: [NOWHERE; 10], curve: NOWHERE, deal: NOWHERE }
+    let f = Fork { g: g.clone(), next: [NOWHERE; 10], curve: NOWHERE, deal: NOWHERE }
     if g.t.actor < g.t.n && !g.t.won_early() {
         f.curve = t.curves.len().to_u32()
         t.curves.push(s.curve_with(b, own, looks, g, out, push))
@@ -168,19 +167,19 @@ fn walk_tree(forks: [Fork], curves: [[f32; 192]], deals: [u32], s: Scene, b: Bra
             if row >= deals.len { return .Done(0.0) }
             let next = deals[row]
             if next == NOWHERE {
-                let g = forks[at].g
+                let g = forks[at].g.clone()
                 g.next_street()
                 return .MissDeal(row, at, g)
             }
             at = next.to_u64()
             continue
         }
-        let g_now = forks[at].g
+        let g_now = forks[at].g.clone()
         let i = g_now.t.actor
         let cidx = curve.to_u64()
         if i >= 6 || cidx >= curves.len { return .Done(0.0) }
         let facing = g_now.t.to_call() > 0
-        let p = choose(curves[cidx], traits_at(g_now.t.street, place, ca, cb, hands[i]), facing, g_now.t.can_raise())
+        let p = choose(curves[cidx], traits_at(g_now.t.street, place, ca, cb, hands[i]), Allowed { can_fold: facing, can_raise: g_now.t.can_raise() })
         let act = draw(p, rng.unit())
         if act >= 10 { return .Done(0.0) }
         if act == 0 && i == hero { return .Done((g_now.t.stack[i] - hero_start).to_f32()) }

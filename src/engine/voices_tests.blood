@@ -43,7 +43,7 @@ test "one net per deal changes nothing when all nets are the same" {
 }
 
 test "nets lie apart only by more than luck explains" {
-    let q: [Tally; 2] = [Tally { sum: [0.0f64; 11], count: 10.0 }; 2]
+    let q: [Tally; 2] = [Tally { sum: [0.0f64; 11], count: 10.0 }, Tally { sum: [0.0f64; 11], count: 10.0 }]
     q[0].sum[1] = 100.0
     q[1].sum[1] = 300.0
     // 10 and 30 chips a deal: 14.14 apart.

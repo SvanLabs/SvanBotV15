@@ -15,6 +15,7 @@ struct Holdings {
     traits: Vec<[f32; 16]>
     /// 1 where we win at showdown, 0.5 for a tie, 0 where we lose.
     beats: Vec<f32>
+    ctxs: [[f32; 8]; 6] = [[0.0f32; 8]; 6]
 }
 
 /// Our chips from here on, times the reach they come with.
@@ -47,12 +48,12 @@ fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], vie
     if i == g.t.n { return s.showdown(g.t, reach) }
     if i == s.hero {
         let best = total(reach) * (g.t.stack[i] - s.before).to_f32()
-        let on = g
+        let on = g.clone()
         on.call()
         best = std.f32.max(best, s.worth(b, looks, push, view, on, reach, depth))
         if depth == 0 || !g.t.can_raise() { return best }
         for kind in REPLIES {
-            let up = g
+            let up = g.clone()
             up.raise_to(size_to_ev(g.t, kind, b.ev_size_adjust))
             best = std.f32.max(best, s.worth(b, looks, push, view, up, reach, depth - 1))
         }
@@ -62,17 +63,17 @@ fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], vie
     let n = reach.len
     let facing = g.t.to_call() > 0
     let can_raise = g.t.can_raise()
-    let curve = b.curve(g, view, looks[i], push)
+    let curve = b.curve_ctx(g, view, looks[i], s.ctxs[i], push)
     let went: Vec<f32> = Vec.filled(n * ACTIONS, 0.0f32)
     for h in 0..n {
         if reach[h] == 0.0 { continue }
-        let p = choose(curve, s.traits[h], facing, can_raise)
+        let p = choose(curve, s.traits[h], Allowed { can_fold: facing, can_raise })
         for a in 0..ACTIONS { went[a * n + h] = reach[h] * p[a] }
     }
     let sum: f32 = 0.0
     for a in 0..ACTIONS {
         if a == 0 && !facing || a > 1 && !can_raise { continue }
-        let next = g
+        let next = g.clone()
         if a == 0 { next.fold() } else if a == 1 { next.call() } else { next.raise_to(size_to_ev(g.t, a - 2, b.ev_size_adjust)) }
         sum += s.worth(b, looks, push, view, next, went[a * n..a * n + n], depth)
     }
@@ -82,12 +83,12 @@ fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], vie
 /// Fills in what each option of `t` is worth. False if no hand of theirs fits.
 fn Brain.count_river(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
     // TKT-0173: try the exact CFR river solver first; fall back to rollout if it doesn't fit.
-    if b.solve_river(k, hand, mut t, 80, .None) { return true }
+    if b.solve_river(k, hand, mut t, SOLVE_ROUNDS, .None) { return true }
     let hero = k.g.t.actor
     let foe: u64 = 0
     while foe == hero || !k.g.t.live(foe) { foe += 1 }
     let mine = b.combos.mask[hand]
-    let s = Holdings { hero, before: k.g.t.stack[hero], traits: [], beats: [] }
+    let s = Holdings { hero, before: k.g.t.stack[hero], traits: [], beats: [], ctxs: k.ctxs }
     let reach: Vec<f32> = []
     let own = svan.poker.evaluate(k.seen | mine)
     let all: f32 = 0.0
@@ -105,7 +106,7 @@ fn Brain.count_river(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
     }
     if !(all > 0.0) { return false }
     for m in 1..t.count {
-        let g = k.g
+        let g = k.g.clone()
         if m == 1 { g.call() } else { g.raise_to(t.to[m]) }
         t.chips[m] = s.worth(b, k.looks, k.push, k.view, g, reach, DEPTH) / all
         if t.chips[m] > t.chips[t.best] { t.best = m }

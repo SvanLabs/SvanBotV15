@@ -19,12 +19,13 @@ test "older hands don't move the exam" {
 }
 
 test "a net's origin names its hands, and changes with them" {
-    let a = origin("1\n2\n", std.bytes.of_str("abc"), 41639, 36609, 28, 3)
     // The well-known SHA-256 of "abc".
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let a = origin_sum("1\n2\n", abc, 41639, 36609, 28, 3)
     assert a.contains("hands ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n")
     assert a.contains("exam from 36609\n")
     assert a.contains("seed 3\n")
-    assert a != origin("1\n3\n", std.bytes.of_str("abc"), 41639, 36609, 28, 3)
+    assert a != origin_sum("1\n3\n", abc, 41639, 36609, 28, 3)
 }
 
 test "large_raise_x catches shoves and >=3x-pot raises" {
@@ -51,4 +52,52 @@ test "load_hands deduplicates hand ids and normalizes millisecond timestamps" {
     assert got[0].players[0].name == "c"
     assert got[1].players[0].name == "a"
     assert got[1].acts.len() == 1
+}
+
+priv fn hand_line(id: str, t: str, name: str, extra: str) -> str {
+    "{\"id\":\"$id\",\"t\":$t,\"bb\":20,\"deal\":{\"btn\":0,\"seats\":[[0,\"$name\",1990,10],[1,\"b\",1980,20]]},\"cuts\":[],\"a\":[[0,\"f\",0]],\"b\":\"\",\"sd\":{}$extra}\n"
+}
+
+test "load_hands_file streams lines, skips bad ones, and matches load_hands" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("train")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let pad = "x"
+        for _ in 0..70_000 { pad.push("x") }
+        let long = hand_line("long", "1700000001000", "l", ",\"pad\":\"$pad\"")
+        let h1 = hand_line("h1", "1700000010000", "a", "")
+        let dup = hand_line("h1", "1700000020", "z", "")
+        let h2 = hand_line("h2", "1700000005000", "c", "")
+        let h3 = hand_line("h3", "1700000007000", "d", "")
+        let text = "$long$h1{\"broken\":$dup$h2\n\n${h3.trim()}"
+        let path = "${dir.path()}/hands.jsonl"
+        std.sys.write_text(path, text)?
+        let want = load_hands(std.bytes.of_str(text))
+        let got = load_hands_file(path)?
+        assert got == want
+        assert got.len() == 4
+        assert got[0].players[0].name == "l" && got[1].players[0].name == "c"
+        assert got[2].players[0].name == "d" && got[3].players[0].name == "a"
+        let (summed, sum) = load_hands_file_sum(path)?
+        assert summed == want
+        assert sum == svan.update.hex(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+    }
+}
+
+test "metadata finds t and id after the hand, and keeps a malformed time at zero" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("train-meta")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let head = "{\"deal\":{\"btn\":0,\"seats\":[[0,\"NAME\",1990,10],[1,\"b\",1980,20]]},\"bb\":20,\"b\":\"\",\"a\":[[0,\"f\",0]],\"cuts\":[],\"sd\":{},\"won\":[1]"
+        let first = "$head,\"t\":1700000015000,\"id\":\"tail\"}\n"
+        let dup = "$head,\"t\":1700000010,\"id\":\"tail\"}\n"
+        let bad_time = "$head,\"t\":\"oops\",\"id\":\"early\"}\n"
+        let text = "${first.replace("NAME", "tail")}${dup.replace("NAME", "skip")}${bad_time.replace("NAME", "early")}"
+        let path = "${dir.path()}/hands.jsonl"
+        std.sys.write_text(path, text)?
+        let got = load_hands_file(path)?
+        assert got == load_hands(std.bytes.of_str(text))
+        assert got.len() == 2
+        assert got[0].players[0].name == "early" && got[1].players[0].name == "tail"
+    }
 }

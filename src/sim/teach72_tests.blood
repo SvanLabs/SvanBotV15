@@ -1,0 +1,8 @@
+namespace svan.sim.teach72
+
+test "Policy72 header and weight count match 72->64->48->160" {
+    assert svan.engine.IN_72 == 72
+    assert svan.engine.POLICY72_WEIGHTS == 15632
+    let p = svan.engine.Policy72.new(3)
+    assert p.w.len() == svan.engine.POLICY72_WEIGHTS
+}

@@ -12,11 +12,16 @@ const TURN_SAMPLES: u64 = 2
 /// Fills in what each option of `t` is worth. False if the spot doesn't fit.
 pub fn Brain.solve_turn(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
     if !SOLVE_TURN { return false }
+    b.solve_turn_work(k, hand, mut t)
+}
+
+/// The turn solve itself, without the switch, so tests and gates can call it.
+fn Brain.solve_turn_work(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
     if k.g.t.street != 2 { return false }
+    if k.g.t.live_count() != 2 { return false }
     let hero = k.g.t.actor
     let foe: u64 = 0
     while foe == hero || !k.g.t.live(foe) { foe += 1 }
-    if k.g.t.live_count() != 2 { return false }
 
     // Candidate river cards: those not in our cards or on the board.
     let mine = b.combos.mask[hand]
@@ -30,10 +35,6 @@ pub fn Brain.solve_turn(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
 
     // Save state to restore after sampling.
     let orig_seen = k.seen
-    let hero = k.g.t.actor
-    let foe: u64 = 0
-    while foe == hero || !k.g.t.live(foe) { foe += 1 }
-    let .Some(theirs) = b.river_side(k, foe, .None) else { return false }
     let kt = k
 
     // Accumulators for averaging across sampled river cards.
@@ -48,28 +49,28 @@ pub fn Brain.solve_turn(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool {
         let idx = (s * 7 + 3) % avail.len()
         let r = avail[idx]
         let m = svan.poker.card_bit(r.to_u8())
-        // Promote to a river position.
+        // Promote to a river position; the river side is rebuilt on this board by solve_river.
         kt.seen = orig_seen | m
         kt.g.t.street = 3
 
         // Reset t chips to original before this sample's solve.
         for mm in 0..t.count { t.chips[mm] = orig_chips[mm] }
 
-        if b.solve_river(kt, hand, mut t, 20, .Some(theirs.clone())) {
+        if b.solve_river(kt, hand, mut t, 20, .None) {
             for mm in 0..t.count { accum[mm] += t.chips[mm].to_f64() }
             win_sum += t.win.to_f64()
             samples += 1
         }
     }
 
-    // Restore state.
     // restore not needed: kt is a copy
 
     if samples == 0 { return false }
 
     let inv = 1.0 / samples.to_f64()
-    for m in 0..t.count {
-        t.chips[m] = (accum[m] * inv).to_f32()
+    for m in 0..t.count { t.chips[m] = (accum[m] * inv).to_f32() }
+    t.best = if t.facing { 0 } else { 1 }
+    for m in 1..t.count {
         if t.chips[m] > t.chips[t.best] { t.best = m }
     }
     t.win = (win_sum * inv).to_f32()

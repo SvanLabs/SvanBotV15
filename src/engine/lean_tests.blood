@@ -79,3 +79,41 @@ test "Lean.load rejects non-finite, huge, and negative variance values" {
     neg_words[4] = "-10"
     assert Lean.load(neg_words.view_of()).is_none()
 }
+test "lean push rows use 192-wide curves for each player and kind" {
+    let l = Lean.new()
+    l.base[3 * PUSHES] = 0.5
+    l.grow[3 * PUSHES] = 0.25
+    l.polar[3 * PUSHES] = 0.1
+    let push = pushes([Lean.new(), l.clone()])
+    assert push.len() == 2 * PUSH
+    let curve: [f32; 192] = [0.0f32; 192]
+    lean_on_at(mut curve, push.view_of(), 1, 5, PUSH, 192)
+    let want: [f32; 192] = [0.0f32; 192]
+    l.bend(mut want, (3, 7))
+    assert curve == want
+    assert LEAN_PUSH_LAYOUT_FIX == true
+}
+
+test "Brain.curve follows its lean_layout field" {
+    let l = Lean.new()
+    l.base[3 * PUSHES] = 0.5
+    l.grow[3 * PUSHES] = 0.25
+    let push = pushes([Lean.new(), l])
+    let t = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
+    t.street = 1
+    t.actor = 1
+    t.high = 100
+    t.stack[0] = 1000
+    t.stack[1] = 1000
+    t.street_in[0] = 0
+    t.street_in[1] = 0
+    let g = Game.new(t)
+    let view: [f32; 8] = [0.0f32; 8]
+    let look: [f32; 19] = [0.0f32; 19]
+    let b_off = Brain { policy: Policy.new(7), more: [], own: .None, combos: Combos.new(), lean_layout: false }
+    let b_on = Brain { policy: Policy.new(7), more: [], own: .None, combos: Combos.new(), lean_layout: true }
+    assert !b_off.lean_layout && b_on.lean_layout
+    let c_off = b_off.curve(g.clone(), view, look, push.view_of())
+    let c_on = b_on.curve(g.clone(), view, look, push.view_of())
+    assert c_off != c_on
+}

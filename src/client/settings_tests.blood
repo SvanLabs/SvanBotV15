@@ -12,6 +12,7 @@ test "one bad line in the keys file does not stop the others, and no key is repe
     assert k.notes[3] == "keys file line 9 has the same key as line 3: left out"
     for note in k.notes { assert !note.contains("sk-") }
     assert !valid_bot_name("bot:1") && !valid_bot_name("bot*2") && !valid_bot_name("bot?3") && valid_bot_name("Svan_15")
+    assert !valid_bot_name("#comment") && !valid_bot_name("a".repeat(129)) && valid_bot_name("a".repeat(128))
 }
 
 test "a bad buy-in plays with the default" {

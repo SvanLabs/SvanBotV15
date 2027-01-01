@@ -48,3 +48,54 @@ test "recency weights newer hands more without dropping old ones" {
     assert std.f32.abs(old - 1.009375) < 0.001
     assert old > 1.0
 }
+
+test "hard_factor is identity at default and monotonic above 1" {
+    assert hard_factor(0.0, 1.0) == 1.0
+    assert hard_factor(5.0, 1.0) == 1.0
+    assert hard_factor(0.0, 1.5) == 1.0
+    let mid = hard_factor(1.0, 1.5)
+    let high = hard_factor(2.0, 1.5)
+    let cap = hard_factor(10.0, 1.5)
+    assert mid > 1.0 && high > mid && std.f32.abs(cap - 1.5) < 0.000001
+}
+
+test "robust_stats keeps binary slots at (0, 1) and floors continuous IQR at 0.1" {
+    let moves: Vec<Move> = []
+    for k in 0..8u64 {
+        let x: [f32; 64] = [0.0f32; 64]
+        x[0] = if k % 2 == 0 { 1.0 } else { 0.0 } // binary slot
+        x[12] = k.to_f32() * 0.25 // continuous slot: 0.0..1.75
+        x[13] = 0.5 // constant continuous slot -> IQR floored at 0.1
+        moves.push(Move { x, did: 1, can_fold: false, can_raise: true, street: 0, row: 0 })
+    }
+    let (med, scale) = robust_stats(moves.view_of())
+    assert med[0] == 0.0 && scale[0] == 1.0
+    assert std.f32.abs(med[12] - 1.0) < 0.0001
+    assert scale[12] >= 0.75
+    assert std.f32.abs(med[13] - 0.5) < 0.0001
+    assert std.f32.abs(scale[13] - 0.1) < 0.0001
+}
+
+test "fit_temperature cools overconfident logits and sharpens underconfident ones" {
+    let items: Vec<CalMove> = []
+    // Predicts strong preference for action 1 (logit diff = 4.0) but actual is 50/50 -> overconfident, needs T > 1.
+    for k in 0..10u64 {
+        let logits: [f32; 10] = [0.0f32; 10]
+        logits[1] = 4.0
+        items.push(CalMove { logits, did: if k < 5 { 1 } else { 0 }, can_fold: true, can_raise: false })
+    }
+    let over_1 = cal_nll(items.view_of(), 1.0)
+    let over_hot = cal_nll(items.view_of(), 1.6)
+    assert over_hot < over_1
+
+    // Predicts mild preference for action 1 (logit diff = 0.5) but actual is always 1 -> underconfident, needs T < 1.
+    let easy: Vec<CalMove> = []
+    for _ in 0..10u64 {
+        let logits: [f32; 10] = [0.0f32; 10]
+        logits[1] = 0.5
+        easy.push(CalMove { logits, did: 1, can_fold: true, can_raise: false })
+    }
+    let under_1 = cal_nll(easy.view_of(), 1.0)
+    let under_cool = cal_nll(easy.view_of(), 0.6)
+    assert under_cool < under_1
+}

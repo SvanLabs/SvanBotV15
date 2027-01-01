@@ -1,0 +1,249 @@
+/// Table regime detection (TKT-0235): a pure, bounded, deterministic read of the table's current
+/// session-level action, volatility, pace and liquidity, from per-bot recent hands and the seated
+/// opponents' Book habits. Default off until a fresh-table gate proves it; the existing
+/// `Engine.table_worth` path stays bit-identical.
+namespace svan.engine
+
+/// Master switch. Default false: live play uses the static table worth unchanged. A test build
+/// flips it or uses the compare token `regime=1` for one side.
+pub const REGIME: bool = false
+
+/// Recent hands the detector reads. Older ones are ignored.
+pub const REGIME_WINDOW: u64 = 20
+/// Fewer hands than this is cold start: neutral labels, zero adjustment.
+pub const REGIME_COLD: u64 = 8
+/// Largest adjustment in chips a hand, however extreme the regime.
+pub const REGIME_MAX_ADJUST: f32 = 30.0
+
+@derive(Copy, Eq, Show)
+pub enum Aggression {
+    Passive
+    Mixed
+    Aggressive
+    Maniac
+}
+
+@derive(Copy, Eq, Show)
+pub enum Volatility {
+    Calm
+    Volatile
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pace {
+    Slow
+    Steady
+    Fast
+}
+
+@derive(Copy, Eq, Show)
+pub enum Liquidity {
+    Low
+    Normal
+    High
+}
+
+/// One finished hand at the table, newest first. `raises` counts all raise actions in the hand,
+/// `players` is how many were dealt in, and `at_ms` is when it finished (Unix milliseconds).
+@derive(Copy, Show)
+pub struct RegimeHand {
+    pub pot: i64
+    pub net: i64
+    pub raises: u64
+    pub players: u64
+    pub at_ms: i64
+}
+
+/// The table's regime, compact and printable.
+@derive(Copy, Show)
+pub struct Regime {
+    pub cold: bool,
+    pub hands: u64,
+    pub aggression: Aggression,
+    pub volatility: Volatility,
+    pub pace: Pace,
+    pub liquidity: Liquidity,
+    /// Effective raise pressure per hand (recent actions plus seated Book habits).
+    pub aggro: f32,
+    /// Standard deviation of our hand net, over the average pot.
+    pub vol: f32,
+    /// Hands per hour from the recent timestamps; 0 when unknown.
+    pub hph: f32,
+    /// Share of recent hands with three or more players dealt in.
+    pub multiway: f32,
+    /// Mean pot size in chips.
+    pub avg_pot: f32,
+    /// Mean players dealt in per hand.
+    pub active: f32,
+    /// Newer half minus older half raise pressure, normalized to [-1, 1].
+    pub drift: f32,
+    /// Seated opponents' Book aggression excess (centered like `Stats.look`).
+    pub book_aggro: f32,
+    /// Risk- and pace-adjusted change to table worth, in chips a hand, clamped to
+    /// [-REGIME_MAX_ADJUST, REGIME_MAX_ADJUST]. Zero at cold start.
+    pub adjust: f32,
+}
+
+pub fn Regime.neutral() -> Regime {
+    Regime {
+        cold: true, hands: 0,
+        aggression: Aggression.Mixed, volatility: Volatility.Calm, pace: Pace.Steady, liquidity: Liquidity.Normal,
+        aggro: 0.0, vol: 0.0, hph: 0.0, multiway: 0.0, avg_pot: 0.0, active: 0.0, drift: 0.0, book_aggro: 0.0, adjust: 0.0,
+    }
+}
+
+@inline
+fn lim(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.0 }
+    std.f32.clamp(v, lo, hi)
+}
+
+/// Detects the recent table regime from `hands` (newest first) and seated Book aggression
+/// `book_aggr` (centered excess, around [-2, 2]). Pure, deterministic and bounded; fewer than
+/// REGIME_COLD hands gives the neutral regime with zero adjustment.
+pub fn detect(hands: [RegimeHand], book_aggr: f32) -> Regime {
+    let total = hands.len()
+    let count = std.num.min(total, REGIME_WINDOW)
+    let book = lim(book_aggr, -2.0, 2.0)
+    if count < REGIME_COLD {
+        let r = Regime.neutral()
+        r.hands = count
+        r.book_aggro = book
+        return r
+    }
+    let c = count.to_f32()
+    let sum_pot: f32 = 0.0
+    let sum_net: f32 = 0.0
+    let sum_net2: f32 = 0.0
+    let sum_raises: f32 = 0.0
+    let sum_active: f32 = 0.0
+    let multi: f32 = 0.0
+    let recent_raises: f32 = 0.0
+    let recent_n: f32 = 0.0
+    let older_raises: f32 = 0.0
+    let older_n: f32 = 0.0
+    let newest: i64 = 0
+    let oldest: i64 = 0
+    let timed: u64 = 0
+    let n: u64 = 0
+    while n < count {
+        let h = hands[n]
+        let pot = lim(std.num.clamp(h.pot, 1, 10_000_000).to_f32(), 1.0, 10_000_000.0)
+        let net = lim(std.num.clamp(h.net, -10_000_000, 10_000_000).to_f32(), -10_000_000.0, 10_000_000.0)
+        let raises = lim(std.num.clamp(h.raises, 0, 200).to_f32(), 0.0, 200.0)
+        let players = lim(std.num.clamp(h.players, 2, 10).to_f32(), 2.0, 10.0)
+        sum_pot += pot
+        sum_net += net
+        sum_net2 += net * net
+        sum_raises += raises
+        sum_active += players
+        if players >= 3.0 { multi += 1.0 }
+        if h.at_ms > 0 {
+            timed += 1
+            if h.at_ms > newest { newest = h.at_ms }
+            if oldest == 0 || h.at_ms < oldest { oldest = h.at_ms }
+        }
+        if n < count / 2 { recent_raises += raises; recent_n += 1.0 }
+        else { older_raises += raises; older_n += 1.0 }
+        n += 1
+    }
+    let avg_pot = sum_pot / c
+    let mean_net = sum_net / c
+    let variance = std.f32.max(sum_net2 / c - mean_net * mean_net, 0.0)
+    let sd = std.f32.sqrt(variance)
+    let vol = lim(sd / std.f32.max(avg_pot, 1.0), 0.0, 8.0)
+    let hand_aggro = lim(sum_raises / c, 0.0, 60.0)
+    let aggro = lim(hand_aggro + 0.75 * book, 0.0, 80.0)
+    let multiway = lim(multi / c, 0.0, 1.0)
+    let active = lim(sum_active / c, 2.0, 10.0)
+    let drift_raw = (recent_raises / std.f32.max(recent_n, 1.0) - older_raises / std.f32.max(older_n, 1.0))
+    let drift = lim(drift_raw / std.f32.max(older_raises / std.f32.max(older_n, 1.0) + 1.0, 1.0), -1.0, 1.0)
+    let hph: f32 = 0.0
+    if timed >= 2 && newest > oldest && oldest > 0 {
+        let span = (newest - oldest).to_f32()
+        if span > 0.0 { hph = lim((timed - 1).to_f32() * 3_600_000.0 / span, 0.0, 600.0) }
+    }
+    let aggression = if aggro <= 1.5 { Aggression.Passive } else if aggro <= 3.0 { Aggression.Mixed } else if aggro <= 5.5 { Aggression.Aggressive } else { Aggression.Maniac }
+    let volatility = if vol >= 0.50 { Volatility.Volatile } else { Volatility.Calm }
+    let pace = if hph <= 0.0 { Pace.Steady } else if hph < 45.0 { Pace.Slow } else if hph > 75.0 { Pace.Fast } else { Pace.Steady }
+    let liq_score = lim(multiway * 0.6 + std.f32.clamp(avg_pot / 300.0, 0.0, 1.0) * 0.4, 0.0, 1.0)
+    let liquidity = if liq_score < 0.35 { Liquidity.Low } else if liq_score > 0.65 { Liquidity.High } else { Liquidity.Normal }
+    let adj: f32 = 0.0
+    if pace == Pace.Fast { adj += 12.0 } else if pace == Pace.Slow { adj -= 10.0 }
+    if liquidity == Liquidity.High { adj += 10.0 } else if liquidity == Liquidity.Low { adj -= 8.0 }
+    if volatility == Volatility.Volatile { adj -= 15.0 }
+    if aggression == Aggression.Passive { adj += 4.0 } else if aggression == Aggression.Aggressive { adj += 4.0 } else if aggression == Aggression.Maniac { adj -= 14.0 }
+    if drift > 0.25 { adj -= 8.0 } else if drift < -0.25 { adj += 4.0 }
+    Regime {
+        cold: false, hands: count, aggression, volatility, pace, liquidity,
+        aggro, vol, hph, multiway, avg_pot, active, drift, book_aggro: book,
+        adjust: lim(adj, -REGIME_MAX_ADJUST, REGIME_MAX_ADJUST),
+    }
+}
+
+/// Seated opponents' Book aggression excess, centered like `Stats.look`, backed off by how much
+/// was seen of each player. Unknown players count as the field average (zero excess).
+pub fn Engine.book_aggression(e: Engine, others: [svan.api.Player]) -> f32 {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for p in others {
+        let s = e.book.get(p.name)
+        let look = s.look()
+        let sure = s.hands / (s.hands + HALF_KNOWN)
+        sum += sure * (look[OPEN] + look[RERAISE] + look[BET_FLOP] + look[RAISE_POST]) * 0.25
+        n += 1.0
+    }
+    if n <= 0.0 { return 0.0 }
+    lim(sum / n, -2.0, 2.0)
+}
+
+/// Detects this table's regime from the recent hands and the seated opponents' Book habits.
+pub fn Engine.table_regime(e: Engine, hands: [RegimeHand], others: [svan.api.Player]) -> Regime {
+    detect(hands, e.book_aggression(others))
+}
+
+/// Whether the default-off regime adjustment is on for this engine build.
+pub fn Engine.regime_on(e: Engine) -> bool { e.brain.regime }
+
+/// Table worth with the regime adjustment applied only when `Brain.regime` is on. Default off
+/// returns `worth` bit-identical.
+pub fn Engine.regime_worth(e: Engine, worth: f32, r: Regime) -> f32 {
+    if !e.brain.regime || r.cold { return worth }
+    worth + r.adjust
+}
+
+pub fn Aggression.label(a: Aggression) -> str {
+    match a {
+        .Passive => "passive",
+        .Mixed => "mixed",
+        .Aggressive => "aggressive",
+        .Maniac => "maniac",
+    }
+}
+
+pub fn Volatility.label(v: Volatility) -> str {
+    match v {
+        .Calm => "calm",
+        .Volatile => "volatile",
+    }
+}
+
+pub fn Pace.label(p: Pace) -> str {
+    match p {
+        .Slow => "slow",
+        .Steady => "steady",
+        .Fast => "fast",
+    }
+}
+
+pub fn Liquidity.label(l: Liquidity) -> str {
+    match l {
+        .Low => "thin",
+        .Normal => "normal",
+        .High => "active",
+    }
+}
+
+pub fn Regime.label(r: Regime) -> str {
+    "${r.aggression.label()}/${r.volatility.label()}/${r.pace.label()}/${r.liquidity.label()}"
+}

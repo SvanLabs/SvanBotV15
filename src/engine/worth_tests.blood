@@ -91,3 +91,27 @@ test "Thought.sure never treats NaN spread as certain" {
     t.spread[1] = std.f32.NAN
     assert !t.sure()
 }
+
+test "fold versus passive uses the passive spread once the fix is on" {
+    let a = Thought {
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11],
+        count: 2, samples: 1200, best: 0, win: 0.5, facing: true,
+    }
+    a.chips[1] = -1.0
+    a.spread[1] = 10.0
+    assert a.sure_with(false)
+    assert !a.sure_with(true)
+    assert a.sure(false)
+    assert !a.sure(true)
+    let b = Thought {
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11],
+        count: 2, samples: 1200, best: 1, win: 0.5, facing: true,
+    }
+    b.chips[1] = 10.0
+    b.spread[1] = 10.0
+    assert b.sure_with(false)
+    assert !b.sure_with(true)
+    assert b.sure(false)
+    assert !b.sure(true)
+    assert SURE_FOLD_SPREAD == false
+}

@@ -1,0 +1,85 @@
+/// Measures policy-net inference on one core, reproducibly:
+/// `blood run --release svan.sim.netbench.main -- models [calls] [seed]`.
+/// Prints ns a call (median of 5 runs), calls a second and a checksum over the same 32 inputs
+/// for a single opponent net and for the whole ensemble (`Brain.field`). No play logic changes.
+namespace svan.sim.netbench
+
+/// How many different inputs the benchmark cycles through, so branches and active masks vary.
+const MANY: u64 = 32
+/// Runs whose median is reported; one noisy run is not a measurement.
+const TRIALS: u64 = 5
+
+priv fn median5(xs: [u64; 5]) -> u64 {
+    let a = xs
+    for i in 1..5u64 {
+        let v = a[i]
+        let j = i
+        while j > 0 && a[j - 1] > v {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = v
+    }
+    a[2]
+}
+
+priv fn inputs(seed: u64) -> [[f32; 64]; 32] {
+    let out: [[f32; 64]; 32] = [[0.0f32; 64]; 32]
+    let r = svan.poker.Rng.new(seed)
+    for q in 0..MANY {
+        for i in 0..64u64 {
+            // Roughly the sparsity of real public inputs: about two fifths zero, the rest spread.
+            let u = r.unit()
+            out[q][i] = if u < 0.4 { 0.0 } else { (u - 0.7) * 3.0 }
+        }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { work()? }
+}
+
+priv fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: netbench MODELS_DIR [CALLS] [SEED]\n")?
+        return
+    }
+    let dir = args[0].clone()
+    let calls = std.num.parse_u64(if args.len() > 1 { args[1].clone() } else { "20000" }) ?? 20000
+    let seed = std.num.parse_u64(if args.len() > 2 { args[2].clone() } else { "12345" }) ?? 12345
+    let b = svan.sim.arena.load_brain("$dir/policy.net")?
+    let xs = inputs(seed)
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let nets = b.voices()
+    let weights = b.policy.w.len()
+    let one: [u64; 5] = [0u64; 5]
+    let all: [u64; 5] = [0u64; 5]
+    let chk_one: f64 = 0.0
+    let chk_all: f64 = 0.0
+    for t in 0..TRIALS {
+        let t0 = std.perf.now_ns()
+        let acc: f64 = 0.0
+        for k in 0..calls {
+            let curve = b.policy.run(xs[k & 31], mut h1, mut h2)
+            acc += curve[0].to_f64() + curve[100].to_f64() + curve[159].to_f64()
+        }
+        one[t] = (std.perf.now_ns() - t0) / calls
+        if t == 0 { chk_one = acc }
+        let t1 = std.perf.now_ns()
+        let acc2: f64 = 0.0
+        for k in 0..calls {
+            let curve = b.field(xs[k & 31])
+            acc2 += curve[0].to_f64() + curve[100].to_f64() + curve[159].to_f64()
+        }
+        all[t] = (std.perf.now_ns() - t1) / calls
+        if t == 0 { chk_all = acc2 }
+    }
+    let n1 = median5(one)
+    let na = median5(all)
+    std.sys.Stdio.write_out("nets $nets, weights a net $weights, calls $calls, seed $seed\n")?
+    std.sys.Stdio.write_out("policy.net: $n1 ns a call, ${if n1 > 0 { 1000000000 / n1 } else { 0 }} a second, sums $chk_one\n")?
+    std.sys.Stdio.write_out("Brain.field ($nets nets): $na ns a call, ${if na > 0 { 1000000000 / na } else { 0 }} a second, sums $chk_all\n")?
+}

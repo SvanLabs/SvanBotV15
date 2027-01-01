@@ -1,0 +1,82 @@
+/// Shared-trunk scalar value/auxiliary head challenger (C2, TKT-0211).
+/// Shares the exact 64 -> 64 -> 48 `Policy` trunk and adds 49 scalar weights (48 + bias)
+/// predicting expected value in pot units. Default path stays untouched and bit-identical.
+namespace svan.engine
+
+pub const VALUE_HEAD_HEADER: str = "svan valuehead v1 48"
+pub const VALUE_HEAD_WEIGHTS: u64 = 49
+
+pub struct ValueHead {
+    pub policy: Policy
+    pub vw: [f32; 48]
+    pub vb: f32
+}
+
+pub fn ValueHead.new(policy: Policy, seed: u64) -> ValueHead {
+    let r = svan.poker.Rng.new(seed)
+    let vw: [f32; 48] = [0.0f32; 48]
+    for i in 0..48u64 { vw[i] = (r.unit() * 2.0 - 1.0) * 0.05 }
+    ValueHead { policy: policy.clone(), vw, vb: 0.0 }
+}
+
+/// Evaluates both the policy curves and the scalar value head in a single shared-trunk forward pass.
+/// Policy output is bit-identical to `vh.policy.run(x, ...)`.
+pub fn ValueHead.run_both(vh: ValueHead, x: [f32; 64], mut h1: [f32; 64], mut h2: [f32; 48]) -> ([f32; 192], f32) {
+    let curves = vh.policy.run(x, mut h1, mut h2)
+    let val = vh.vb
+    for i in 0..48u64 { val += vh.vw[i] * h2[i] }
+    (curves, val)
+}
+
+/// Updates the scalar value head (and optionally the shared trunk when `trunk_scale > 0.0`) with
+/// one MSE step toward `target` (clamped to [-4, 4] pot units). Returns squared error.
+pub fn ValueHead.learn_value(mut vh: ValueHead, x: [f32; 64], h1: [f32; 64], h2: [f32; 48], target: f32, rate: f32, trunk_scale: f32) -> f32 {
+    let tgt = std.f32.clamp(target, -4.0, 4.0)
+    let pred = vh.vb
+    for i in 0..48u64 { pred += vh.vw[i] * h2[i] }
+    let err = pred - tgt
+    let grad = std.f32.clamp(2.0 * err, -4.0, 4.0)
+    vh.vb -= rate * grad
+    for i in 0..48u64 { vh.vw[i] -= rate * grad * h2[i] }
+    if trunk_scale > 0.0 {
+        let g: Vec<f32> = Vec.filled(POLICY_WEIGHTS, 0.0f32)
+        let d2: [f32; 48] = [0.0f32; 48]
+        let d1: [f32; 64] = [0.0f32; 64]
+        let w = vh.policy.w.view_of()
+        for i in 0..P2 { if h2[i] > 0.0 { d2[i] = grad * vh.vw[i] } }
+        axpy(mut g, PB2, 1.0, d2, 0, P2)
+        for i in 0..P1 {
+            if h1[i] > 0.0 {
+                axpy(mut g, PW2 + i * P2, h1[i], d2, 0, P2)
+                d1[i] = dot(d2, w, PW2 + i * P2, P2)
+            }
+        }
+        axpy(mut g, PB1, 1.0, d1, 0, P1)
+        for i in 0..IN { if x[i] != 0.0 { axpy(mut g, i * P1, x[i], d1, 0, P1) } }
+        let step = rate * trunk_scale
+        for i in 0..PW3 { vh.policy.w[i] -= step * g[i] }
+    }
+    err * err
+}
+
+pub fn ValueHead.save_head(vh: ValueHead) -> str {
+    let out: str = "$VALUE_HEAD_HEADER\n"
+    for i in 0..48u64 { out.push("${vh.vw[i]}\n") }
+    out.push("${vh.vb}\n")
+    out
+}
+
+pub fn ValueHead.load_head(policy: Policy, text: str) -> Option<ValueHead> {
+    let lines = text.lines()
+    if lines.len() != VALUE_HEAD_WEIGHTS + 1 { return .None }
+    if lines[0] != VALUE_HEAD_HEADER { return .None }
+    let vw: [f32; 48] = [0.0f32; 48]
+    for i in 0..48u64 {
+        let v = (std.num.parse_f64(lines[i + 1]) ?? std.f64.NAN).to_f32()
+        if !std.f32.is_finite(v) { return .None }
+        vw[i] = v
+    }
+    let vb = (std.num.parse_f64(lines[49]) ?? std.f64.NAN).to_f32()
+    if !std.f32.is_finite(vb) { return .None }
+    .Some(ValueHead { policy: policy.clone(), vw, vb })
+}

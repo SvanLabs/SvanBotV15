@@ -15,8 +15,12 @@ code does so as another user, in a checkout of their own, and never touches the 
      `tools/make_signer.sh` makes the key, and with `trust` hands it to the updater (needs sudo). To undo: `sudo rm /etc/svan/signer`.
      This keeps out versions nobody checked. It does not keep out somebody who can become root or read the key.
    - copies the version to `releases/<id>`, checks every file, and lets each program test itself;
-   - waits until every bot is between hands (at most ten minutes), and never restarts from half an hour
-     before to half an hour after a season change;
+   - waits until every bot is between hands: first it asks them to rest through `<data>/web/paused`
+     (unless the owner already paused them or stopped the service), lets them finish the hand in
+     progress, and if they are still busy after 20 seconds stops them and switches anyway; the
+     pause it set is removed once the new programs are up so the normal trial counts them. An
+     owner's pause is never removed. It never restarts from half an hour before to half an hour
+     after a season change;
    - moves the link `current` and asks the bots to stop; systemd starts them again from there;
    - watches: the bots must run for a minute without a stop, as many must be connected as before, and the
      website must answer, all within five minutes;

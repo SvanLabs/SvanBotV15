@@ -1,0 +1,68 @@
+namespace svan.sim.lab
+
+const NETS: str = "# The nets\n\n| Net | SHA | Role | Taught | Hands | Passes | Seed |\n| `policy.net` | `71f6995869d0` | Opponents, 1 of 6 | 2026-12-31 (#266) | Hands B | 16 | 51 |\n| `own.net` | `abc` | short row, dropped |\n| `own.net` | `0123456789ab` | Us | 2026-12-31 (#266) | Hands B | 16 | 52 |\n"
+
+const PLAN: str = "{\"experiments\":[{\"name\":\"x\",\"verdict\":\"kept\"}],\"gates\":[{\"name\":\"g\",\"state\":\"green\"}]}"
+const KNOWN: str = "{\"at\":123,\"rows\":[[\"limp\",10,9,1.0,2.0,0.5,0.4,0.0,\"\"]]}"
+
+test "net rows match the server script's regex and strips" {
+    let rows = nets_of(NETS)
+    assert rows.len() == 2
+    assert rows[0] == ["policy.net", "71f6995869d0", "Opponents, 1 of 6", "2026-12-31 (#266)", "Hands B", "16", "51"]
+    assert rows[1] == ["own.net", "0123456789ab", "Us", "2026-12-31 (#266)", "Hands B", "16", "52"]
+    // Exact table shape: no spaces in the net name, at least one char before `.net`.
+    assert is_net_row("| `policy.net` | x |")
+    assert is_net_row("| `policy.net` |")
+    assert !is_net_row("| `bad name.net` | x |")
+    assert !is_net_row("| `.net` | x |")
+    assert !is_net_row("| `policy.net` x |")
+    assert !is_net_row(" `policy.net` | x |")
+    assert !is_net_row("| `policy.net`")
+    // Whitespace padding in later cells still strips clean.
+    let padded = "| `policy.net` |  `SHA` |  Role  |  D  |  H  |  1  |  2  |\n"
+    let r = nets_of(padded)
+    assert r.len() == 1 && r[0][1] == "SHA" && r[0][2] == "Role"
+    // Eight cells are dropped, as Python len(n) == 7 does.
+    assert nets_of("| `a.net` | 1 | 2 | 3 | 4 | 5 | 6 | 7 |\n").is_empty()
+}
+
+test "build merges the registry, adds or replaces knowledge, and pins at" {
+    let .Some(lab) = build(NETS, PLAN, .Some(KNOWN), 4242) else { assert false; return }
+    assert lab.nets == 2 && lab.experiments == 1 && lab.gates == 1
+    let .Ok(v) = try std.json.Value.parse(lab.json) else { assert false; return }
+    if v.get_view("at") is .Some(x) { assert x.as_i64() == .Some(4242) } else { assert false }
+    if v.get_view("knowledge") is .Some(k) {
+        if k.get_view("at") is .Some(x) { assert x.as_i64() == .Some(123) } else { assert false }
+    } else { assert false }
+    assert lab.json.contains("\"name\":\"x\"") && lab.json.contains("\"state\":\"green\"")
+    assert lab.json.contains("1.0,2.0,0.5,0.4,0.0")
+}
+
+test "missing or damaged knowledge leaves the key out, and a registry knowledge stays" {
+    let .Some(broken) = build(NETS, PLAN, .Some("{broken"), 7) else { assert false; return }
+    assert !broken.json.contains("knowledge")
+    let .Some(missing) = build(NETS, PLAN, .None, 7) else { assert false; return }
+    assert !missing.json.contains("knowledge")
+    let had = "{\"experiments\":[],\"gates\":[],\"knowledge\":{\"old\":true}}"
+    let .Some(kept) = build(NETS, had, .Some("{broken"), 7) else { assert false; return }
+    assert kept.json.contains("\"knowledge\":{\"old\":true}")
+    let .Some(replaced) = build(NETS, had, .Some("{\"new\":1}"), 7) else { assert false; return }
+    assert replaced.json.contains("\"knowledge\":{\"new\":1}") && !replaced.json.contains("old")
+}
+
+test "a non-object registry or one without the lists fails instead of writing junk" {
+    assert build(NETS, "[1,2]", .None, 7).is_none()
+    assert build(NETS, "{\"experiments\":[]}", .None, 7).is_none()
+    assert build(NETS, "{\"experiments\":{},\"gates\":[]}", .None, 7).is_none()
+    assert build(NETS, "{broken", .None, 7).is_none()
+}
+
+test "other registry keys and unicode values round-trip through the build" {
+    let plan = "{\"experiments\":[],\"gates\":[1,2],\"batch\":\"\u{b1}\",\"deep\":{\"n\":1.5}}"
+    let .Some(lab) = build(NETS, plan, .None, 99) else { assert false; return }
+    assert lab.experiments == 0 && lab.gates == 2
+    assert lab.json.starts_with("{\"at\":99,\"nets\":[")
+    let .Ok(v) = try std.json.Value.parse(lab.json) else { assert false; return }
+    if v.get_view("batch") is .Some(b) { assert b.as_str() == .Some("\u{b1}") } else { assert false }
+    assert lab.json.contains("\"n\":1.5")
+}

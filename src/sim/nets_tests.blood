@@ -1,0 +1,97 @@
+namespace svan.sim.nets
+
+const SHA_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const SHA_B: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "provenance lines validate and keep their order, unknown lines are ignored" {
+    let text = "net $SHA_A\nhands $SHA_B\nseed 42\n\nsome unknown line\nlearned from 3\n"
+    let pairs = parse_from(text, SHA_A) ?? fail std.NotFound {}
+    assert pairs.len() == 3
+    assert pairs[0] == ("hands_sha256", SHA_B) && pairs[1] == ("seed", "42") && pairs[2] == ("learned_from", "3")
+    // The net line must name the source file, counts must be digits, the hands SHA-256 lowercase hex.
+    assert parse_from("net $SHA_B\nseed 1\n", SHA_A).is_none()
+    assert parse_from("seed 1\n", SHA_A).is_none()
+    assert parse_from("net $SHA_A\nseed 4x\n", SHA_A).is_none()
+    assert parse_from("net $SHA_A\nhands ${SHA_B}0\n", SHA_A).is_none()
+    assert parse_from("net $SHA_A\nhands AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n", SHA_A).is_none()
+    assert parse_from("", SHA_A).is_none()
+}
+
+test "numbered nets must be exactly policy, policy-2, policy-3, ..., own" {
+    assert names_of_nums(mut [3u64, 2]) == .Some(["policy", "policy-2", "policy-3", "own"])
+    let empty: Vec<u64> = []
+    assert names_of_nums(mut empty) == .Some(["policy", "own"])
+    assert names_of_nums(mut [3u64]).is_none()
+    assert names_of_nums(mut [2u64, 4]).is_none()
+    assert names_of_nums(mut [2u64, 2]).is_none()
+    assert names_of_nums(mut [0u64]).is_none()
+}
+
+test "nets.md rows parse only in the exact table shape" {
+    let text = "| `policy.net` | `0123456789ab` | 1 |\nnot a row\n| `own.net` | `XYZ` |\n| `own.net` | `0123456789abc` | 13 digits\n| `bad name.net` | `0123456789ab` |\n| `policy-2.net` | `aaaaaaaaaaaaaaaa` | 16 digits\n"
+    let rows = rows_of(text)
+    assert rows.len() == 1 && rows.lookup("policy.net") == .Some("0123456789ab")
+}
+
+test "an embedded literal is the packed net, quoted" {
+    let net = svan.engine.Policy.new(7)
+    let blob = svan.engine.encode_pack(net, "name=policy\n") ?? fail std.NotFound {}
+    let lit = embed_literal(blob.view_of())
+    assert lit.starts_with("\"SVANNET1\\n") && lit.ends_with("\"") && lit.len() > 1000
+    let .Some(loaded) = svan.engine.Policy.load_bin(blob.view_of(), "policy") else { assert false; return }
+    assert std.f32.to_bits(loaded.policy.w[100]) == std.f32.to_bits(net.w[100])
+}
+
+priv fn zero_net() -> str {
+    let out: str = ""
+    for _ in 0..15120u64 { out.push("0.0\n") }
+    out
+}
+
+priv fn sha_of(text: str) -> str { svan.update.hex(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+
+test "build then check on a fixture root, tampering is caught, provenance is required" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/models")?
+        std.sys.Fs.make_dir_all("$root/docs")?
+        std.sys.Fs.make_dir_all("$root/src/engine")?
+        let net = zero_net()
+        let sha = sha_of(net)
+        std.sys.write_text("$root/models/policy.net", net)?
+        std.sys.write_text("$root/models/own.net", net)?
+        let from_text = "net $sha\nlearned from 12\nexam from 34\nseed 7\n"
+        std.sys.write_text("$root/models/policy.net.from", from_text)?
+        let short = sha[0..12].clone()
+        std.sys.write_text("$root/docs/nets.md", "| `policy.net` | `$short` | x |\n| `own.net` | `$short` | y |\n")?
+        assert do_build(root) == 0
+        assert std.sys.Fs.exists("$root/models/policy.bnet")? && std.sys.Fs.exists("$root/models/own.bnet")?
+        let learned = std.sys.Fs.read_text("$root/src/engine/learned.blood")?
+        assert learned.starts_with("/// What the field does with which hands: the first net.\n/// Written by `svan.sim.nets`")
+        assert learned.contains("pub const FIELD_POLICY: str = \"SVANNET1\\n")
+        assert std.sys.Fs.read_text("$root/src/engine/voices.blood")?.contains("pub const MORE_POLICIES: [str; 0] = [\n]\n")
+        assert do_check(root) == 0
+        // A flipped byte in a pack is caught; rebuilding restores it.
+        let blob = std.sys.Fs.read("$root/models/policy.bnet")?
+        let mid = blob.len() / 2
+        let tampered = blob.clone()
+        tampered[mid] = tampered[mid] ^ 1u8
+        std.sys.Fs.write("$root/models/policy.bnet", tampered)?
+        assert do_check(root) == 1
+        assert do_build(root) == 0 && do_check(root) == 0
+        // An edited generated file is caught.
+        std.sys.write_text("$root/src/engine/learned.blood", "$learned// edited\n")?
+        assert do_check(root) == 1
+        assert do_build(root) == 0 && do_check(root) == 0
+        // Policy nets must carry provenance.
+        std.sys.Fs.remove("$root/models/policy.net.from")?
+        assert do_check(root) == 1
+        std.sys.write_text("$root/models/policy.net.from", from_text)?
+        assert do_check(root) == 0
+        // A docs row for another file is caught.
+        std.sys.write_text("$root/docs/nets.md", "| `policy.net` | `000000000000` | x |\n| `own.net` | `$short` | y |\n")?
+        assert do_check(root) == 1
+    }
+}

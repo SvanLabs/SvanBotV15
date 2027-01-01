@@ -54,7 +54,7 @@ const COMMANDS = () => [
 ];
 
 /* ---- the box ---- */
-const PAGE_WORDS = { home: "season bots leaderboard days", table: "live cards thinking", players: "opponents rivals", hands: "replay history search", stats: "results place street version luck opponents", health: "errors backup memory trouble time", updates: "version install rollback", lab: "nets experiments gates versions leaks", setup: "settings install tune specs cpu ram uninstall keys", help: "keys words questions", about: "what is this source", command: "command centre full screen tables" };
+const PAGE_WORDS = { home: "season bots leaderboard days", table: "live cards thinking", players: "opponents rivals", hands: "replay history search", stats: "results place street version luck opponents", health: "errors backup memory trouble time", updates: "version install rollback", lab: "nets experiments gates versions leaks", fixes: "fix prompts copy repair health incidents leaks", setup: "settings install tune specs cpu ram uninstall keys", help: "keys words questions", about: "what is this source", command: "command centre full screen tables" };
 let sought = 0, lately = [], seekTimer = 0, seekAbort = null;
 try { lately = JSON.parse(localStorage.getItem("lately") ?? "[]").filter(x => typeof x === "string").slice(0, 5); } catch { /* private window */ }
 function seek() {
@@ -84,7 +84,7 @@ async function find_() {
   clearTimeout(seekTimer);
   seekAbort?.abort();
   // A hand's number: letters a to f, digits and dashes.
-  if (!state.owner || !/^[0-9a-f-]{6,}$/.test(text)) return;
+  if (!state.owner || !/^[0-9a-f-]{6,64}$/.test(text)) return;
   seekTimer = setTimeout(async () => {
     const ctrl = seekAbort = new AbortController();
     try {

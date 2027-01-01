@@ -1,0 +1,31 @@
+namespace svan.sim.opp_bench
+
+test "player_bucket is deterministic and case-insensitive" {
+    assert player_bucket("Alice") == player_bucket("alice")
+    assert player_bucket("Bob_123") < 100
+    let held: u64 = 0
+    for i in 0..100u64 {
+        if is_held_out_player("player-$i") { held += 1 }
+    }
+    assert held >= 8 && held <= 35
+}
+
+test "oppv2 compare switch toggles Brain.opp_v2 cleanly and defaults false" {
+    let b = svan.engine.Brain { policy: svan.engine.Policy.new(1), more: [], own: .None, combos: svan.engine.Combos.new() }
+    assert !b.opp_v2
+    assert svan.sim.compare.switch_on(mut b, "oppv2=1")
+    assert b.opp_v2
+    assert svan.sim.compare.switch_on(mut b, "oppv2=0")
+    assert !b.opp_v2
+}
+
+test "field_with_spread reports zero spread for single net and positive spread for differing nets" {
+    let single = svan.engine.Brain { policy: svan.engine.Policy.new(1), more: [], own: .None, combos: svan.engine.Combos.new() }
+    let x: [f32; 64] = [0.0f32; 64]
+    x[0] = 0.5
+    let (_, s0) = single.field_with_spread(x)
+    assert s0 == 0.0
+    let ens = svan.engine.Brain { policy: svan.engine.Policy.new(1), more: [svan.engine.Policy.new(2), svan.engine.Policy.new(3)], own: .None, combos: svan.engine.Combos.new() }
+    let (_, s1) = ens.field_with_spread(x)
+    assert s1 > 0.0 && std.f32.is_finite(s1)
+}

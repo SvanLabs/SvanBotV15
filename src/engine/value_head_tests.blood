@@ -1,0 +1,54 @@
+namespace svan.engine
+
+test "ValueHead.run_both matches Policy.run bit-identically and is deterministic by seed" {
+    let p = Policy.new(31)
+    let a = ValueHead.new(p, 99)
+    let b = ValueHead.new(p, 99)
+    let x: [f32; 64] = [0.0f32; 64]
+    x[0] = 1.0
+    x[12] = 0.4
+    let h1a: [f32; 64] = [0.0f32; 64]
+    let h2a: [f32; 48] = [0.0f32; 48]
+    let h1b: [f32; 64] = [0.0f32; 64]
+    let h2b: [f32; 48] = [0.0f32; 48]
+    let h1p: [f32; 64] = [0.0f32; 64]
+    let h2p: [f32; 48] = [0.0f32; 48]
+    let (ca, va) = a.run_both(x, mut h1a, mut h2a)
+    let (cb, vb) = b.run_both(x, mut h1b, mut h2b)
+    let cp = p.run(x, mut h1p, mut h2p)
+    assert va == vb
+    for k in 0..192u64 { assert ca[k] == cp[k] && ca[k] == cb[k] }
+}
+
+test "ValueHead save_head/load_head round trip and validation" {
+    let p = Policy.new(31)
+    let vh = ValueHead.new(p, 7)
+    vh.vb = 0.25
+    let text = vh.save_head()
+    assert text.starts_with(VALUE_HEAD_HEADER)
+    let .Some(back) = ValueHead.load_head(p, text) else { fail std.NotFound {} }
+    assert back.vb == vh.vb
+    for i in 0..48u64 { assert back.vw[i] == vh.vw[i] }
+    assert ValueHead.load_head(p, "bad header\n").is_none()
+    assert ValueHead.load_head(p, "$VALUE_HEAD_HEADER\nnan\n").is_none()
+}
+
+test "ValueHead.learn_value cuts error and keeps trunk frozen when trunk_scale is zero" {
+    let p = Policy.new(37)
+    let orig_w = p.w.clone()
+    let vh = ValueHead.new(p, 11)
+    let x: [f32; 64] = [0.0f32; 64]
+    x[1] = 1.0
+    x[12] = 0.6
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let (_, before_v) = vh.run_both(x, mut h1, mut h2)
+    let e0 = std.f32.abs(before_v - 0.8)
+    for _ in 0..40u64 {
+        let _ = vh.run_both(x, mut h1, mut h2)
+        let _ = vh.learn_value(x, h1, h2, 0.8, 0.02, 0.0)
+    }
+    let (_, after_v) = vh.run_both(x, mut h1, mut h2)
+    assert std.f32.abs(after_v - 0.8) < e0 * 0.25
+    for i in 0..POLICY_WEIGHTS { assert vh.policy.w[i] == orig_w[i] }
+}

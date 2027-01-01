@@ -12,6 +12,32 @@ test "Policy save/load round trip" {
     assert q.w.len() == POLICY_WEIGHTS
 }
 
+test "v2 remap drops padding and save is compact" {
+    // A 192-wide file: the hidden layers are 0.5, each output row has 160 live entries of 1.0
+    // followed by 32 padding floats of 2.0. Loading keeps only the live entries, and saving
+    // writes the compact 160-wide layout.
+    let text = ""
+    for _ in 0..7280u64 { text.push("0.5\n") }
+    for _ in 0..P2 + 1 {
+        for _ in 0..ACTIONS * TRAITS { text.push("1.0\n") }
+        for _ in 0..32u64 { text.push("2.0\n") }
+    }
+    let .Some(net) = Policy.load(text) else { fail std.NotFound {} }
+    assert net.w.len() == POLICY_WEIGHTS
+    assert net.w[0] == 0.5
+    for r in 0..P2 + 1 {
+        for a in 0..ACTIONS {
+            for k in 0..TRAITS {
+                assert net.w[PW3 + r * PO + cell(a, k)] == 1.0
+            }
+        }
+    }
+    let compact = Policy.save(net)
+    assert compact.lines().len() == POLICY_WEIGHTS
+    let .Some(back) = Policy.load(compact) else { fail std.NotFound {} }
+    for i in 0..POLICY_WEIGHTS { assert back.w[i] == net.w[i] }
+}
+
 test "cell layout" {
     assert cell(0, 0) == 0
 }
@@ -51,7 +77,7 @@ test "paired-board blocker trait" {
 test "choose sums to 1" {
     let curve: [f32; 192] = [0.0f32; 192]
     let t: [f32; 16] = [1.0f32, 0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
-    let c = choose(curve, t, true, true)
+    let c = choose(curve, t, Allowed { can_fold: true, can_raise: true })
     let s: f32 = 0.0
     for v in c { s += v }
     assert s > 0.99 && s < 1.01

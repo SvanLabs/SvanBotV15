@@ -92,6 +92,8 @@ check_safe_path "--bin-dir" "$BIN_DIR"
 check_safe_path "--config-dir" "$CONFIG_DIR"
 check_safe_path "--data-dir" "$DATA_DIR"
 refuse_broad_dir "--prefix" "$PREFIX"
+refuse_broad_dir "--bin-dir" "$BIN_DIR"
+refuse_broad_dir "--config-dir" "$CONFIG_DIR"
 refuse_broad_dir "--data-dir" "$DATA_DIR"
 
 case "$PROFILE" in
@@ -195,10 +197,13 @@ fi
 
 if [ "$BUILD" = "1" ]; then
     "$SRC_DIR/tools/setup.sh"
-elif [ ! -f "$SRC_DIR/target/svan" ] && [ ! -f "$SRC_DIR/target/svan-web" ]; then
-    echo "No built binaries found in $SRC_DIR/target/ with --no-build." >&2
-    exit 1
 fi
+for bin in svan svan-web; do
+    [ -f "$SRC_DIR/target/$bin" ] || {
+        echo "No built $SRC_DIR/target/$bin$([ "$BUILD" = "1" ] || echo " with --no-build")." >&2
+        exit 1
+    }
+done
 
 umask 077
 mkdir -p "$PREFIX" "$BIN_DIR"
@@ -210,6 +215,8 @@ BIN_DIR=$(cd "$BIN_DIR" && pwd -P)
 CONFIG_DIR=$(cd "$CONFIG_DIR" && pwd -P)
 DATA_DIR=$(cd "$DATA_DIR" && pwd -P)
 refuse_broad_dir "--prefix" "$PREFIX"
+refuse_broad_dir "--bin-dir" "$BIN_DIR"
+refuse_broad_dir "--config-dir" "$CONFIG_DIR"
 refuse_broad_dir "--data-dir" "$DATA_DIR"
 case "$DATA_DIR/" in
     "$PREFIX/"*)
@@ -242,8 +249,10 @@ done
 rm -rf "$PREFIX/app/page"
 cp -R "$SRC_DIR/src/web/page" "$PREFIX/app/page"
 record "dir:$PREFIX/app/page"
-install -m 755 "$SRC_DIR/tools/uninstall.sh" "$PREFIX/bin/svan-uninstall"
-record "file:$PREFIX/bin/svan-uninstall"
+uninst_real="$PREFIX/bin/svan-uninstall"
+[ "$BIN_DIR/svan-uninstall" != "$uninst_real" ] || uninst_real="$PREFIX/bin/svan-uninstall.real"
+install -m 755 "$SRC_DIR/tools/uninstall.sh" "$uninst_real"
+record "file:$uninst_real"
 
 ENV_FILE="$CONFIG_DIR/svan.env"
 cat > "$ENV_FILE" <<EOF
@@ -330,7 +339,7 @@ EOF
 write_launcher "svan" "$PREFIX/app/svan"
 write_launcher "svan-web" "$PREFIX/app/svan-web"
 
-q_uninst=$(sh_quote "$PREFIX/bin/svan-uninstall")
+q_uninst=$(sh_quote "$uninst_real")
 q_prefix=$(sh_quote "$PREFIX")
 q_config=$(sh_quote "$CONFIG_DIR")
 q_bin=$(sh_quote "$BIN_DIR")
@@ -431,7 +440,7 @@ cat > "$PATHS_FILE" <<EOF
   $PREFIX/app/svan
   $PREFIX/app/svan-web
   $PREFIX/app/page/
-  $PREFIX/bin/svan-uninstall
+  $uninst_real
   $PREFIX/install-manifest.txt
   $BIN_DIR/svan
   $BIN_DIR/svan-web

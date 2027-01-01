@@ -1,0 +1,355 @@
+/// Blood-native live candidate self-training pipeline (TKT-0214).
+/// Reads copied live `hands-*.jsonl` logs + prior history, deduplicates and time-splits
+/// learn/exam with zero overlap, optionally continues the six opponent nets into
+/// `target/candidates/<stamp>/` with provenance and held-out forecast report.
+/// NEVER reads bots' private keys, NEVER edits `models/` or live bots.
+///
+/// Usage:
+///   blood run --release svan.sim.feed.main -- --live DIR --old HANDS.jsonl --models models
+///       --out target/candidates/<stamp> --until EPOCH_S [--min-new N] [--passes P]
+///       [--rate R] [--seed S] [--dry-run]
+namespace svan.sim.feed
+
+const CHUNK: u64 = 65_536
+const LEARN_WARMUP: u64 = 10_000
+const EXAM_KNOWN: u64 = 6
+const NET_NAMES: [str; 6] = ["policy.net", "policy-2.net", "policy-3.net", "policy-4.net", "policy-5.net", "policy-6.net"]
+
+pub struct FeedConfig {
+    pub live_dir: str
+    pub old_path: str
+    pub models_dir: str = "models"
+    pub out_dir: str
+    pub until: i64 = 0
+    pub min_new: u64 = 2000
+    pub passes: u64 = 6
+    pub rate: f32 = 0.0003
+    pub seed: u64 = 100
+    pub dry_run: bool = false
+}
+
+pub struct SplitReport {
+    pub old_count: u64
+    pub live_count: u64
+    pub learn_count: u64
+    pub exam_count: u64
+    pub learn_total: u64
+    pub exam_total: u64
+    pub bad_lines: u64
+    pub dup_lines: u64
+    pub overlap_count: u64
+    pub learn_from_ts: i64
+    pub learn_until_ts: i64
+    pub exam_from_ts: i64
+    pub exam_until_ts: i64
+    pub learn_sha256: str
+    pub exam_sha256: str
+    pub elapsed_ms: u64
+}
+
+struct RawHand {
+    time_s: i64
+    key: str
+    line: str
+}
+
+priv fn meta(line: [u8]) -> (i64, str, bool) {
+    let raw_time: i64 = 0
+    let id: str = ""
+    let saw_time = false
+    let saw_id = false
+    let c = std.json.Cursor.new(line)
+    while !(saw_time && saw_id) {
+        let next = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+        if next is .None { break }
+        let f = match next { .Some(f) => f, .None => break }
+        if !saw_time && std.json.key_eq(f.key_raw, "t") {
+            saw_time = true
+            raw_time = f.value.as_i64() ?? 0
+        } else if !saw_id && std.json.key_eq(f.key_raw, "id") {
+            saw_id = true
+            id = f.value.as_str() ?? ""
+        }
+    }
+    let ts = if raw_time > 100_000_000_000 { raw_time / 1000 } else { raw_time }
+    (ts, id, saw_time && raw_time > 0)
+}
+
+priv fn line_key(id: str, line: [u8]) -> str {
+    if !id.is_empty() { return id.clone() }
+    svan.update.hex(std.crypto.sha256(line))
+}
+
+priv fn read_raw_file(path: str, mut seen: Map<str, bool>, mut out: Vec<RawHand>, mut bad: u64, mut dups: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    let line = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let added: u64 = 0
+    loop {
+        chunk.clear()
+        let got = std.sys.Fs.read_at(fd, at, CHUNK, mut chunk)?
+        if got == 0 { break }
+        at += got
+        let b = chunk.view_of()
+        let from: u64 = 0
+        for i in 0u64..b.len {
+            if b[i] != '\n' { continue }
+            if line.is_empty() {
+                if take_raw(b[from..i], mut seen, mut out, mut bad, mut dups) { added += 1 }
+                from = i + 1
+                continue
+            }
+            line.push_bytes(b[from..i])
+            if take_raw(line.view_of(), mut seen, mut out, mut bad, mut dups) { added += 1 }
+            line.clear()
+            from = i + 1
+        }
+        if from < b.len { line.push_bytes(b[from..b.len]) }
+    }
+    if !line.is_empty() {
+        if take_raw(line.view_of(), mut seen, mut out, mut bad, mut dups) { added += 1 }
+    }
+    added
+}
+
+priv fn trim_ws(b: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi = b.len
+    while lo < hi && (b[lo] == ' ' || b[lo] == '\t' || b[lo] == '\r') { lo += 1 }
+    while hi > lo && (b[hi - 1] == ' ' || b[hi - 1] == '\t' || b[hi - 1] == '\r') { hi -= 1 }
+    b[lo..hi]
+}
+
+priv fn take_raw(raw: [u8], mut seen: Map<str, bool>, mut out: Vec<RawHand>, mut bad: u64, mut dups: u64) -> bool {
+    let b = trim_ws(raw)
+    if b.len == 0 { return false }
+    let (ts, id, has_time) = meta(b)
+    if !has_time { bad += 1; return false }
+    let parsed = try svan.engine.read_hand(b)
+    if parsed is .Err(_) { bad += 1; return false }
+    let key = line_key(id, b)
+    if seen.get_view(key) is .Some(_) { dups += 1; return false }
+    seen.insert(key.clone(), true)
+    let text = std.text.from_utf8_slice(b) ?? { bad += 1; return false }
+    out.push(RawHand { time_s: ts, key, line: text.clone() })
+    true
+}
+
+priv fn sort_hands(mut hands: Vec<RawHand>) {
+    hands.sort_by { a, b =>
+        let tc = a.time_s.cmp(b.time_s)
+        if tc is .Equal { a.key.cmp(b.key) } else { tc }
+    }
+}
+
+priv fn write_lines_and_sha(path: str, items: [RawHand]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: str = ""
+    for it in items {
+        out.push(it.line)
+        out.push("\n")
+    }
+    let bytes = std.bytes.of_str(out)
+    let sum = svan.update.hex(std.crypto.sha256(bytes.view_of()))
+    std.sys.write_text(path, out)?
+    sum
+}
+
+priv fn check_models_dir(models_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..NET_NAMES.len {
+        let p = "$models_dir/${NET_NAMES[i]}"
+        if !(std.sys.Fs.exists(p)?) { fail std.sys.io(std.sys.IoKind.NotFound, "missing model: $p") }
+    }
+    let own = "$models_dir/own.net"
+    if !(std.sys.Fs.exists(own)?) { fail std.sys.io(std.sys.IoKind.NotFound, "missing model: $own") }
+}
+
+/// Deterministic scan, deduplication, and zero-overlap time split. Writes `learn.jsonl` and
+/// `exam.jsonl` into `cfg.out_dir`.
+pub fn prepare_split(cfg: FeedConfig) -> SplitReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let began = std.perf.now_ns()
+    if !(std.sys.Fs.exists(cfg.live_dir)?) { fail std.sys.io(std.sys.IoKind.NotFound, "missing live_dir: ${cfg.live_dir}") }
+    if !cfg.old_path.is_empty() && !(std.sys.Fs.exists(cfg.old_path)?) { fail std.sys.io(std.sys.IoKind.NotFound, "missing old_path: ${cfg.old_path}") }
+    check_models_dir(cfg.models_dir)?
+    let entries = std.sys.Fs.list(cfg.live_dir)?
+    let live_files: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("hands-") && e.name.ends_with(".jsonl") {
+            live_files.push(e.name.clone())
+        }
+    }
+    live_files.sort_by { a, b => a.cmp(b) }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let before: Vec<RawHand> = []
+    let live_all: Vec<RawHand> = []
+    let bad: u64 = 0
+    let dups: u64 = 0
+    let old_count: u64 = 0
+    if !cfg.old_path.is_empty() {
+        old_count = read_raw_file(cfg.old_path, mut seen, mut before, mut bad, mut dups)?
+    }
+    let live_count: u64 = 0
+    for f in live_files {
+        live_count += read_raw_file("${cfg.live_dir}/$f", mut seen, mut live_all, mut bad, mut dups)?
+    }
+    sort_hands(mut before)
+    sort_hands(mut live_all)
+    let fresh: Vec<RawHand> = []
+    for h in move live_all {
+        if h.time_s <= cfg.until { before.push(move h) } else { fresh.push(move h) }
+    }
+    sort_hands(mut before)
+    if fresh.len() < cfg.min_new {
+        fail std.sys.io(std.sys.IoKind.Invalid, "only ${fresh.len()} new hands after ${cfg.until}, need ${cfg.min_new}")
+    }
+    let split = fresh.len() - fresh.len() / 4
+    while split > 0 && split < fresh.len() && fresh[split].time_s <= fresh[split - 1].time_s { split += 1 }
+    if split == 0 || split >= fresh.len() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "empty learn ($split) or exam (${fresh.len() - split}) split")
+    }
+    let learn_new: Vec<RawHand> = []
+    let exam_new: Vec<RawHand> = []
+    let train_keys: Map<str, bool> = Map.new<str, bool>()
+    for h in before.view_of() { train_keys.insert(h.key.clone(), true) }
+    for i in 0..fresh.len() {
+        if i < split {
+            train_keys.insert(fresh[i].key.clone(), true)
+            learn_new.push(fresh[i].clone())
+        } else {
+            exam_new.push(fresh[i].clone())
+        }
+    }
+    let overlap: u64 = 0
+    for h in exam_new.view_of() {
+        if train_keys.get_view(h.key) is .Some(_) { overlap += 1 }
+    }
+    if overlap > 0 { fail std.sys.io(std.sys.IoKind.Invalid, "$overlap exam hands overlap training") }
+
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+    let learn_items: Vec<RawHand> = []
+    let warm_start = if before.len() > LEARN_WARMUP { before.len() - LEARN_WARMUP } else { 0 }
+    for i in warm_start..before.len() { learn_items.push(before[i].clone()) }
+    for h in learn_new.view_of() { learn_items.push(h.clone()) }
+
+    let exam_items: Vec<RawHand> = []
+    let hist_len = before.len() + learn_new.len()
+    let exam_warm = EXAM_KNOWN * exam_new.len()
+    let ew_start = if hist_len > exam_warm { hist_len - exam_warm } else { 0 }
+    for i in ew_start..hist_len {
+        if i < before.len() { exam_items.push(before[i].clone()) }
+        else { exam_items.push(learn_new[i - before.len()].clone()) }
+    }
+    for h in exam_new.view_of() { exam_items.push(h.clone()) }
+
+    let learn_sha = write_lines_and_sha("${cfg.out_dir}/learn.jsonl", learn_items.view_of())?
+    let exam_sha = write_lines_and_sha("${cfg.out_dir}/exam.jsonl", exam_items.view_of())?
+    let elapsed_ms = (std.perf.now_ns() - began) / 1_000_000
+    SplitReport {
+        old_count, live_count,
+        learn_count: learn_new.len(), exam_count: exam_new.len(),
+        learn_total: learn_items.len(), exam_total: exam_items.len(),
+        bad_lines: bad, dup_lines: dups, overlap_count: overlap,
+        learn_from_ts: learn_new[0].time_s, learn_until_ts: learn_new[learn_new.len() - 1].time_s,
+        exam_from_ts: exam_new[0].time_s, exam_until_ts: exam_new[exam_new.len() - 1].time_s,
+        learn_sha256: learn_sha, exam_sha256: exam_sha, elapsed_ms,
+    }
+}
+
+priv fn summary_json(cfg: FeedConfig, r: SplitReport, status: str, lead_know: f32, err_know: f32, lead_hab: f32, err_hab: f32, total_ms: u64) -> str {
+    "{\n  \"status\": \"$status\",\n  \"dry_run\": ${if cfg.dry_run { "true" } else { "false" }},\n  \"until\": ${cfg.until},\n  \"old_count\": ${r.old_count},\n  \"live_count\": ${r.live_count},\n  \"learn_count\": ${r.learn_count},\n  \"exam_count\": ${r.exam_count},\n  \"bad_lines\": ${r.bad_lines},\n  \"dup_lines\": ${r.dup_lines},\n  \"overlap_count\": ${r.overlap_count},\n  \"learn_from_ts\": ${r.learn_from_ts},\n  \"learn_until_ts\": ${r.learn_until_ts},\n  \"exam_from_ts\": ${r.exam_from_ts},\n  \"exam_until_ts\": ${r.exam_until_ts},\n  \"learn_sha256\": \"${r.learn_sha256}\",\n  \"exam_sha256\": \"${r.exam_sha256}\",\n  \"habits_lead_nats\": $lead_hab,\n  \"habits_ci95_nats\": $err_hab,\n  \"knowing_lead_nats\": $lead_know,\n  \"knowing_ci95_nats\": $err_know,\n  \"elapsed_ms\": $total_ms\n}\n"
+}
+
+/// Runs the full candidate feed pipeline into `cfg.out_dir`. Never touches `models/` or bots.
+pub fn run_feed(cfg: FeedConfig) -> SplitReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let began = std.perf.now_ns()
+    let r = prepare_split(cfg)?
+    if cfg.dry_run {
+        let rep = "# Feed dry-run report\n\n- Learn: ${r.learn_count} new (${r.learn_total} with warmup), ts ${r.learn_from_ts}..${r.learn_until_ts}, sha256 `${r.learn_sha256}`\n- Exam: ${r.exam_count} strictly later (${r.exam_total} with warmup), ts ${r.exam_from_ts}..${r.exam_until_ts}, sha256 `${r.exam_sha256}`\n- Bad/corrupt lines skipped: ${r.bad_lines}; duplicates skipped: ${r.dup_lines}; overlap: ${r.overlap_count}\n- No nets trained (dry-run). `models/` untouched.\n"
+        std.sys.write_text("${cfg.out_dir}/exam.report.md", rep)?
+        std.sys.write_text("${cfg.out_dir}/summary.json", summary_json(cfg, r, "dry_run", 0.0, 0.0, 0.0, 0.0, (std.perf.now_ns() - began) / 1_000_000))?
+        return r
+    }
+    let learn_path = "${cfg.out_dir}/learn.jsonl"
+    let (learn_hands, learn_sum) = svan.sim.train.load_hands_file_sum(learn_path)?
+    let c = svan.engine.Combos.new()
+    let places = svan.sim.places.Places.kept(c, learn_hands, "$learn_path.places")
+    for idx in 0..NET_NAMES.len {
+        let name = NET_NAMES[idx]
+        let src = "${cfg.models_dir}/$name"
+        let src_text = try { std.sys.Fs.read_text(src)? } catch { std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "bad utf8: $src"), e => fail e }
+        let src_sha = svan.update.hex(std.crypto.sha256(std.bytes.of_str(src_text).view_of()))
+        let init = svan.sim.arena.load_net(src)?
+        let net_seed = cfg.seed * 10 + idx + 1
+        let trained = svan.sim.teach.continue_net(c, places, learn_hands, init, r.learn_count, cfg.passes, cfg.rate, net_seed)
+        let out_text = trained.save()
+        let out_path = "${cfg.out_dir}/$name"
+        std.sys.write_text(out_path, out_text)?
+        let meta = svan.sim.train.origin_sum(out_text, learn_sum, learn_hands.len(), r.learn_count, cfg.passes, net_seed)
+        meta.push("went on from $src_sha\nrate ${cfg.rate}\nlearned until ${r.learn_until_ts}\n")
+        std.sys.write_text("$out_path.from", meta)?
+    }
+    let own_text = try { std.sys.Fs.read_text("${cfg.models_dir}/own.net")? } catch { std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "bad utf8: own.net"), e => fail e }
+    std.sys.write_text("${cfg.out_dir}/own.net", own_text)?
+
+    // Exam on strictly-later unseen hands against incumbent models.
+    let exam_hands = svan.sim.train.load_hands_file("${cfg.out_dir}/exam.jsonl")?
+    let from = if exam_hands.len() > r.exam_count { exam_hands.len() - r.exam_count } else { 0 }
+    let cand_b = svan.sim.arena.load_brain("${cfg.out_dir}/policy.net")?
+    let old_b = svan.sim.arena.load_brain("${cfg.models_dir}/policy.net")?
+    let data = svan.sim.people.sort_hands(c, exam_hands)
+    let hab_a = svan.sim.people.meet(cand_b, exam_hands, data, from, false)
+    let hab_b = svan.sim.people.meet(old_b, exam_hands, data, from, false)
+    let (lh, eh, _) = svan.sim.arena.sum_up(svan.sim.forecast.ahead(hab_a, hab_b))
+    let ch_a = svan.sim.forecast.calibration(hab_a)
+    let ch_b = svan.sim.forecast.calibration(hab_b)
+    let kn_a = svan.sim.people.meet(cand_b, exam_hands, data, from, true)
+    let kn_b = svan.sim.people.meet(old_b, exam_hands, data, from, true)
+    let (lk, ek, _) = svan.sim.arena.sum_up(svan.sim.forecast.ahead(kn_a, kn_b))
+    let ck_a = svan.sim.forecast.calibration(kn_a)
+    let ck_b = svan.sim.forecast.calibration(kn_b)
+    let err_h = 1.96 * eh
+    let err_k = 1.96 * ek
+    let verdict = if lk > err_k { "BETTER: worth candidate_check.sh" } else if lk < -err_k { "WORSE: drop candidate" } else { "NOT PROVEN: keep incumbent" }
+    let total_ms = (std.perf.now_ns() - began) / 1_000_000
+    let rep = "# Feed candidate exam report\n\n$verdict\n\n- Learn: ${r.learn_count} new (${r.learn_total} with warmup), ts ${r.learn_from_ts}..${r.learn_until_ts}, sha256 `${r.learn_sha256}`\n- Exam: ${r.exam_count} strictly later, ts ${r.exam_from_ts}..${r.exam_until_ts}, sha256 `${r.exam_sha256}`\n- Bad/corrupt lines skipped: ${r.bad_lines}; duplicates skipped: ${r.dup_lines}; overlap: ${r.overlap_count}\n- by habits alone: $lh ± $err_h nats/hand (ECE ${ch_a.ece.to_f32()} vs ${ch_b.ece.to_f32()})\n- knowing the person: $lk ± $err_k nats/hand (ECE ${ck_a.ece.to_f32()} vs ${ck_b.ece.to_f32()})\n- Elapsed: $total_ms ms\n- `models/` untouched. Promotion requires `tools/candidate_check.sh` and a reviewed PR.\n"
+    std.sys.write_text("${cfg.out_dir}/exam.report.md", rep)?
+    std.sys.write_text("${cfg.out_dir}/summary.json", summary_json(cfg, r, "done", lk, err_k, lh, err_h, total_ms))?
+    r
+}
+
+fn parse_args(args: [str]) -> Option<FeedConfig> {
+    let cfg = FeedConfig { live_dir: "", old_path: "", out_dir: "" }
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i]
+        if a == "--dry-run" { cfg.dry_run = true; i += 1; continue }
+        if i + 1 >= args.len { return .None }
+        let v = args[i + 1]
+        if a == "--live" { cfg.live_dir = v.clone() }
+        else if a == "--old" { cfg.old_path = v.clone() }
+        else if a == "--models" { cfg.models_dir = v.clone() }
+        else if a == "--out" { cfg.out_dir = v.clone() }
+        else if a == "--until" { cfg.until = std.num.parse_i64(v) ?? return .None }
+        else if a == "--min-new" { cfg.min_new = std.num.parse_u64(v) ?? return .None }
+        else if a == "--passes" { cfg.passes = std.num.parse_u64(v) ?? return .None }
+        else if a == "--rate" { cfg.rate = (std.num.parse_f64(v) ?? return .None).to_f32() }
+        else if a == "--seed" { cfg.seed = std.num.parse_u64(v) ?? return .None }
+        else { return .None }
+        i += 2
+    }
+    if cfg.live_dir.is_empty() || cfg.out_dir.is_empty() { return .None }
+    .Some(cfg)
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let .Some(cfg) = parse_args(args.view_of()) else {
+            std.sys.Stdio.write_out("usage: feed --live DIR --old HANDS --models models --out DIR --until EPOCH_S [--min-new N] [--passes P] [--rate R] [--seed S] [--dry-run]\n")?
+            fail std.sys.io(std.sys.IoKind.Invalid, "bad args")
+        }
+        let r = run_feed(cfg)?
+        std.sys.Stdio.write_out("feed ok (${if cfg.dry_run { "dry-run" } else { "trained" }}): learn=${r.learn_count} exam=${r.exam_count} bad=${r.bad_lines} dup=${r.dup_lines} overlap=${r.overlap_count} ms=${r.elapsed_ms}\n")?
+    }
+}

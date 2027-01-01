@@ -26,6 +26,10 @@ pub struct Settings {
     pub atlas: bool = true,
     /// The version that runs, as the updater names it. Empty when started by hand.
     pub version: str = "",
+    /// Folder of `.bnet` model packs. Falls back to compiled-in embedded nets when absent.
+    pub models_dir: str = "models",
+    /// True when `SVAN_MODELS` was explicitly set; `--doctor` fails if that folder is incomplete or corrupt.
+    pub models_explicit: bool = false,
     /// Current season number (0 = unspecified); triggers a one-time 50% book decay on change.
     pub season: u64 = 0,
 }
@@ -103,6 +107,7 @@ fn Player.remember_with(mut p: Player, boards_idx: svan.engine.AtlasIndex, board
         false
     } }
     if has_own {
+        let malformed = false
         let read = try { std.sys.Fs.read_text(own)? } catch {
             std.sys.IoError { kind, path } => {
                 p.saves = false
@@ -110,11 +115,12 @@ fn Player.remember_with(mut p: Player, boards_idx: svan.engine.AtlasIndex, board
                 ""
             },
             std.Malformed { .. } => {
+                malformed = true
                 p.set_aside(own)
                 ""
             },
         }
-        if p.saves {
+        if p.saves && !malformed {
             text = read
             if svan.engine.Book.sound(text) { p.marks = marks_of(text) } else { p.set_aside(own) }
         }
@@ -124,14 +130,15 @@ fn Player.remember_with(mut p: Player, boards_idx: svan.engine.AtlasIndex, board
         p.older = text
     }
     p.behind = true
-    p.catch_up_with(boards_idx, boards_raw)
-    // Seed already-saved hand IDs from our own log before recalling the live view / running hand.
+    // Seed already-saved hand IDs and restore our venue/profile names before learning from the logs:
+    // other bots' logs must recognise the hands we sat in.
     let saved = saved_hand_ids("${p.cfg.data_dir}/hands-${p.bot.name}.jsonl", FINISHED)
     p.saved_ids = saved.clone()
     p.session.remember_saved(saved)
     // Nothing has been published yet, so this is still the last picture before the restart.
     p.session.recall(std.sys.Fs.read_text(p.view_path()) ?? "")
     p.session.resume(std.sys.Fs.read_text(p.running_path()) ?? "", std.sys.Clock.wall().ns / 1_000_000, now_ms())
+    p.catch_up_with(boards_idx, boards_raw)
 }
 
 /// Every log is learned: last, whatever an older memory or our other bots know better.
@@ -237,7 +244,9 @@ pub fn run_bot_with(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.At
 {
     let prefix = "v15-${std.sys.Clock.now()}-${bot.name}"
     let buy_in = cfg.buy_in
-    let p = Player { bot, cfg, i, session: Session.new(buy_in, prefix), engine: svan.engine.Engine.new() }
+    let (engine, pack_report) = svan.engine.Engine.from_dir(cfg.models_dir, cfg.models_explicit)
+    let p = Player { bot, cfg, i, session: Session.new(buy_in, prefix), engine: move engine }
+    say(p.bot.name, "models: ${pack_report.detail}")
     if p.cfg.atlas && boards_raw.len == 0 {
         say(p.bot.name, "no table of boards: every board is ranked anew, which is slower")
     }
@@ -245,7 +254,8 @@ pub fn run_bot_with(i: u64, move bot: Bot, move cfg: Settings, stop: std.sync.At
     let door = Door {}
     loop {
         let resting = paused(p.cfg.data_dir)
-        let next = std.sync.Mutex.with(crew) { mut c => door.next(mut c, i, asked_to_stop(stop), resting, now_ms()) }
+        let halt: Halt = if asked_to_stop(stop) { .Stop } else if resting { .Paused } else { .Run }
+        let next = std.sync.Mutex.with(crew) { mut c => door.next(mut c, i, halt, now_ms()) }
         match next {
             .Stop => break,
             .Rest => p.rest(stop, crew),
@@ -360,13 +370,31 @@ priv fn Player.serve(mut p: Player, mut ws: http.WsConn, stop: std.sync.Atomic<b
                     p.session.ours = roll_call(crew, p.session.called.lower(), p.session.profile.lower())
                     outs = p.session.handle(text, now_ms())
                 },
-                .Closed(_) => return "closed by the venue",
+                .Closed(c) => return format_ws_closed(c),
                 _ => {},
             }
         } else if ws.phase() == http.WsPhase.Closed {
             return "closed by the venue"
         }
         if now_ms() >= p.session.seat.due { outs.append_move(p.session.wake(now_ms())) }
+    }
+}
+
+/// Formats a WebSocket close event, preserving any venue close code and sanitized reason string.
+pub fn format_ws_closed(closed: http.WsClosed) -> str {
+    match closed {
+        .Clean(c) => match c {
+            .Status { code, reason } => {
+                let clean = reason.trim().replace("\r", " ").replace("\n", " ")
+                if clean.is_empty() { "closed by the venue ($code)" }
+                else {
+                    let short = if clean.len() > 120 { clean[0..120].clone() } else { clean }
+                    "closed by the venue ($code: $short)"
+                }
+            },
+            .NoStatus => "closed by the venue",
+        },
+        .Abnormal => "closed by the venue",
     }
 }
 
@@ -398,6 +426,22 @@ priv fn Player.note_unthought(p: Player, hand: str, why: str) needs { std.sys.Fs
     try { append_line("${p.cfg.data_dir}/decisions-${p.bot.name}.jsonl", line)? } catch { e => say(p.bot.name, "decision log: $e") }
 }
 
+/// True when `flag_path` exists and lists any of `names` on a non-comment line (case-insensitive).
+/// Used for bot-scoped canary switches (`LIVE_VERIFICATION_PROTOCOL.md`, e.g. `data/canary-oppv2-xctrl`).
+pub fn canary_active(flag_path: str, names: [str]) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(flag_path) ?? false) { return false }
+    let text = std.sys.Fs.read_text(flag_path) ?? ""
+    for raw in text.lines() {
+        let line = raw.trim().lower()
+        if line.is_empty() || line.starts_with("#") { continue }
+        for nm in names {
+            let want = nm.trim().lower()
+            if !want.is_empty() && line == want { return true }
+        }
+    }
+    false
+}
+
 /// Carries out what the session asked for. Returns why the socket must be dropped.
 priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) -> Option<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, http.Client, tls.Tls }
@@ -421,7 +465,13 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
                     } else {
                         let no_reads = std.sys.Fs.exists("${p.cfg.data_dir}/no-reads") ?? false
                         let no_refine = std.sys.Fs.exists("${p.cfg.data_dir}/no-refinement") ?? false
+                        let bot_names = [p.bot.name.clone(), p.session.called.clone(), p.session.profile.clone()]
+                        let opp_canary = !no_reads && canary_active("${p.cfg.data_dir}/canary-oppv2-xctrl", bot_names)
+                        let bdamp_canary = canary_active("${p.cfg.data_dir}/canary-bdamp", bot_names)
                         p.engine.set_personal(!no_reads)
+                        p.engine.set_opp_v2(opp_canary)
+                        p.engine.set_exploit_ctrl(opp_canary)
+                        p.engine.set_bluff_damp(if bdamp_canary { svan.engine.BLUFF_DAMP_DEFAULT } else { 0.0 })
                         p.engine.refine = !no_refine
                         let began = std.sys.Clock.now()
                         let choice = p.engine.decide_wide_with(spot, p.cfg.workers, boards_idx, boards_raw)
@@ -438,8 +488,15 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
                 .Done(id, record, hole, net) => {
                     p.finished(id, move record, hole, net, boards_idx, boards_raw)
                     // Only what is known of everyone in public goes into this.
-                    let worth = p.engine.table_worth(p.session.others(), p.session.stack(), (p.session.table.hero ?? 0).to_u64())
-                    next.append_move(p.session.weigh(worth, now_ms()))
+                    let others = p.session.others()
+                    let worth = p.engine.table_worth(others, p.session.stack(), (p.session.table.hero ?? 0).to_u64())
+                    if p.engine.regime_on() {
+                        let r = p.engine.table_regime(p.session.regime_recent, others)
+                        let adjusted = p.engine.regime_worth(worth, r)
+                        next.append_move(p.session.weigh_regime(adjusted, r, now_ms()))
+                    } else {
+                        next.append_move(p.session.weigh(worth, now_ms()))
+                    }
                 },
                 .Balance => {
                     if p.season_entry() is .Some(entry) {
@@ -458,13 +515,14 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
 
 fn Player.finished(mut p: Player, id: str, move record: svan.api.Record, hole: str, net: Option<i64>, boards_idx: svan.engine.AtlasIndex, boards_raw: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } {
     let path = "${p.cfg.data_dir}/hands-${p.bot.name}.jsonl"
-    // A lagging or restarted process must not save the same hand twice: check both our memory and the file.
-    let already = !id.is_empty() && (p.saved_ids.contains(id) || saved_hand_ids(path, FINISHED).contains(id))
+    // A lagging or restarted process must not save the same hand twice: `saved_ids` holds the ids
+    // loaded from the tail of our log at startup and every id saved since, so no tail rescan is needed.
+    let already = !id.is_empty() && p.saved_ids.contains(id)
     if !already {
         let from = Source { id: id.clone(), at: std.sys.Clock.wall().ns / 1_000_000, version: p.cfg.version.clone(), hole: hole.clone(), net }
         // From the log we learn our own hand and what the others have seen meanwhile.
         try {
-            history_append(path, record, from)?
+            history_append(path, record, from, true)?
             if !id.is_empty() {
                 p.saved_ids.push(id.clone())
                 p.saved_ids = keep_last(std.mem.take(mut p.saved_ids), FINISHED)

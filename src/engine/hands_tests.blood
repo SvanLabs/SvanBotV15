@@ -39,3 +39,13 @@ test "read_hand rejects non-digit showdown keys and out-of-range stacks" {
     let bad_stack = r#"{"a":[],"b":"","bb":20,"cuts":[],"deal":{"btn":0,"seats":[[0,"a",600000000,10],[1,"b",1000,20]]},"pot":30,"sd":{},"won":[1]}"#
     assert (try read_hand(bad_stack)) is .Err(_)
 }
+
+test "read_hand rejects malformed and duplicate boards" {
+    let base = r#"{"a":[],"b":"BOARD","bb":20,"cuts":[],"deal":{"btn":0,"seats":[[0,"a",1000,10],[1,"b",1000,20]]},"pot":30,"sd":{},"won":[1]}"#
+    for bad in ["Zz", "AsAs2c", "AsKd", "2c3d4h5s6c7d"] {
+        let line = base.replace("BOARD", bad)
+        assert (try read_hand(line)) is .Err(_)
+    }
+    let good = base.replace("BOARD", "")
+    assert (try read_hand(good)) is .Ok(_)
+}

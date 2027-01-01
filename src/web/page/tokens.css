@@ -27,7 +27,7 @@
   --float: 0 1px 0 var(--glint) inset, 0 24px 70px -18px var(--shade-deep);
   --glow: 0 0 0 1px var(--beam);
   /* shape */
-  --pad: 24px; --round: 16px; --round-small: 10px; --pill: 99px;
+  --pad: 24px; --round: 16px; --round-small: 10px; --round-xsmall: 6px; --pill: 99px;
   /* room, in steps of four */
   --gap: 16px;
   /* type */
@@ -86,6 +86,6 @@
   --edge: oklch(.55 0 0); --rim: oklch(.75 0 0); --text: oklch(1 0 0); --dim: oklch(.9 0 0);
   --beam: oklch(.9 .15 200); --violet: oklch(.84 .11 300); --up: oklch(.88 .19 155); --down: oklch(.82 .12 15); --steel: oklch(.8 .05 235);
 }
-:root[data-motion="off"] { --quick: 0s; --calm: 0s; --slow: 0s }
-@media (prefers-reduced-motion: reduce) { :root { --quick: 0s; --calm: 0s; --slow: 0s } }
+:root[data-motion="off"] { --quick: 0s; --calm: 0s; --slow: 0s; --pulse: 0s; --breath: 0s }
+@media (prefers-reduced-motion: reduce) { :root { --quick: 0s; --calm: 0s; --slow: 0s; --pulse: 0s; --breath: 0s } }
 @media (max-width: 640px) { :root { --pad: 14px; --round: 14px; --gap: 12px } }

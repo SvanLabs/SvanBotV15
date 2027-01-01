@@ -12,7 +12,7 @@ case "$bots_home" in
 esac
 home=$bots_home/svanbot-v15
 next=/srv/svan/next
-[ -x "$next/svan-update" ] && [ ! -L "$next/svan-update" ] || { echo "Nothing to install in $next: run tools/ship.sh first." >&2; exit 1; }
+[ -d "$next" ] && [ ! -L "$next" ] && [ -x "$next/svan-update" ] && [ ! -L "$next/svan-update" ] || { echo "Nothing to install in $next: run tools/ship.sh first." >&2; exit 1; }
 for dir in "$home" /var/lib/svan-update; do
     [ ! -L "$dir" ] || { echo "Refusing to use symlinked directory: $dir" >&2; exit 1; }
 done

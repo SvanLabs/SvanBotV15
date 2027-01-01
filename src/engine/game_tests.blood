@@ -213,3 +213,92 @@ test "inputs IP vs OOP distinct postflop" {
     let x2 = inputs(g2, board, look)
     assert x1[28] != x2[28] || x1[29] != x2[29]
 }
+
+test "forced preflop calls do not count as entering" {
+    let rec = svan.api.Record {
+        button: 0, big_blind: 20,
+        players: [
+            svan.api.Player { seat: 0, name: "sb", stack: 1000, post: 10 },
+            svan.api.Player { seat: 1, name: "bb", stack: 1000, post: 20 },
+        ],
+        board: [],
+        acts: [
+            svan.api.Act { seat: 0, street: 0, kind: .Call, added: 10, forced: true },
+            svan.api.Act { seat: 1, street: 0, kind: .Check, added: 0, forced: false },
+        ],
+        shown: [], winners: [],
+    }
+    let b = Book.new()
+    b.learn(rec)
+    assert b.get("sb").hit[ENTER] == 0.0
+    assert b.get("bb").hit[ENTER] == 0.0
+}
+
+test "shown strength refuses impossible boards" {
+    let hole = svan.poker.parse_cards("KhQd") ?? []
+    assert shown_strength([0u8, 0, 0], hole.view_of()) == 0.5
+    let six = svan.poker.parse_cards("2c3d4h5s6c7d") ?? []
+    assert shown_strength(six.view_of(), hole.view_of()) == 0.5
+    let bad: [u8] = [0u8, 52u8, 4u8]
+    assert shown_strength(bad, hole.view_of()) == 0.5
+}
+
+test "position flags mark the player acting last as in position" {
+    let t1 = svan.poker.Table.deal([1000i32, 1000i32, 1000i32], [10i32, 20i32, 0i32], 0, 20)
+    t1.button = 0
+    t1.aggressor = 1
+    t1.prev_aggressor = 1
+    let (ip, oop) = position_flags(t1, 0, true)
+    assert ip == 1.0 && oop == 0.0
+    let (was_ip, was_oop) = position_flags(t1, 0, POSITION_FLAG_FIX)
+    assert was_ip == 0.0 && was_oop == 1.0
+    let t2 = svan.poker.Table.deal([1000i32, 1000i32, 1000i32], [10i32, 20i32, 0i32], 0, 20)
+    t2.button = 0
+    t2.aggressor = 0
+    t2.prev_aggressor = 0
+    let (ip2, oop2) = position_flags(t2, 1, true)
+    assert ip2 == 0.0 && oop2 == 1.0
+    let t3 = svan.poker.Table.deal([1000i32, 1000i32, 1000i32], [10i32, 20i32, 0i32], 0, 20)
+    t3.street = 1
+    t3.actor = 0
+    t3.button = 0
+    t3.aggressor = 1
+    t3.prev_aggressor = 1
+    let look: [f32; 19] = [0.0f32; 19]
+    let board: [f32; 8] = [0.0f32; 8]
+    let g = Game.new(t3)
+    let off = inputs(g, board, look, false)
+    let on = inputs(g, board, look, true)
+    assert off[28] == 0.0 && off[29] == 1.0
+    assert on[28] == 1.0 && on[29] == 0.0
+    assert POSITION_FLAG_FIX == false
+}
+
+test "sizing candidates can clamp up to the minimum legal raise" {
+    let t = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
+    t.street = 1
+    t.actor = 0
+    t.button = 0
+    t.high = 500
+    t.step = 500
+    t.street_in[0] = 0
+    t.street_in[1] = 500
+    t.stack[0] = 1000
+    t.stack[1] = 1000
+    t.pot = 600
+    let raw = raise_candidate(t, 0.33, 1100.0, false)
+    assert raw < t.min_to()
+    let clamped = raise_candidate(t, 0.33, 1100.0, true)
+    assert clamped == t.min_to() && clamped >= raw && clamped <= t.max_to()
+    let open_off = Thought.open(t, 0, 0, false)
+    let open_on = Thought.open(t, 0, 0, true)
+    assert open_off.to[2] < t.min_to()
+    for m in 2..open_on.count { assert open_on.to[m] >= t.min_to() && open_on.to[m] <= t.max_to() }
+    assert CLAMP_RAISE_MIN == false
+}
+
+test "all-in sizing stays all-in when EV sizing is enabled" {
+    let t = svan.poker.Table.deal([1000i32, 1000i32], [0i32, 0i32], 0, 20)
+    assert size_to_ev(t, 7, false) == t.max_to()
+    assert size_to_ev(t, 7, true) == t.max_to()
+}

@@ -1,0 +1,203 @@
+/// What the website's Lab page shows: the nets from `docs/nets.md`, and experiments and gates from
+/// the experiments registry, into one lab JSON (TKT-0232). Parsed-equal to its kept Python twin
+/// `tools/lab_build.py`; the server `~/bin/svan-lab` runs this binary.
+/// Usage: `svan.sim.lab.main -- OUT [--nets-md PATH] [--experiments PATH] [--known PATH] [--at MS]`
+namespace svan.sim.lab
+
+const USAGE: str = "usage: svan.sim.lab.main -- OUT [--nets-md PATH] [--experiments PATH] [--known PATH] [--opp PATH] [--at MS]"
+
+priv fn quote(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+/// Python `s.strip(chars)` for one ASCII byte at both ends.
+priv fn trim_byte(s: str, ch: u8) -> str {
+    let bytes = std.bytes.of_str(s).view_of()
+    let start: u64 = 0
+    let end: u64 = bytes.len
+    while start < end && bytes[start] == ch { start += 1 }
+    while end > start && bytes[end - 1] == ch { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+/// Matches Python `re.match(r"\| `\S+\.net` \|", line)`: the first cell is a non-whitespace
+/// token ending in `.net` (at least one char before it) inside backticks.
+pub fn is_net_row(line: str) -> bool {
+    if !line.starts_with("| `") { return false }
+    let rest = line[3..line.len()]
+    let bytes = std.bytes.of_str(rest).view_of()
+    let end: u64 = 0
+    while end < bytes.len && !is_space(bytes[end]) { end += 1 }
+    let k: u64 = 5
+    while k < end {
+        if rest[0..k].ends_with(".net") && rest[k..rest.len()].starts_with("` |") { return true }
+        k += 1
+    }
+    false
+}
+
+/// The 7-column net rows of `docs/nets.md`, backticks and pipes stripped, as on the server.
+pub fn nets_of(doc: str) -> Vec<Vec<str>> {
+    let nets: Vec<Vec<str>> = []
+    for line in doc.lines() {
+        if !is_net_row(line) { continue }
+        let cells = trim_byte(line, 124).split("|")
+        let row: Vec<str> = []
+        for cell in cells { row.push(trim_byte(std.text.trim(cell), 96)) }
+        if row.len() == 7 { nets.push(row) }
+    }
+    nets
+}
+
+pub struct Lab {
+    json: str = ""
+    nets: u64 = 0
+    experiments: u64 = 0
+    gates: u64 = 0
+}
+
+/// `plan_text` is the experiments registry object; `known_text` is the optional knowledge rows
+/// file (unreadable or damaged leaves its key as the registry had it, as `tools/lab_build.py`
+/// does). `None` means the registry is not an object or lacks the experiments/gates lists.
+pub fn build(nets_doc: str, plan_text: str, known_text: Option<str>, at: i64, opp_text: Option<str> = .None) -> Option<Lab> {
+    let .Ok(plan) = try std.json.Value.parse(plan_text) else { return .None }
+    let .Object { keys, values } = plan else { return .None }
+    let known: Option<std.json.Value> = match known_text {
+        .Some(text) => try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None },
+        .None => .None,
+    }
+    let opp: Option<std.json.Value> = match opp_text {
+        .Some(text) => try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None },
+        .None => .None,
+    }
+    let nets = nets_of(nets_doc)
+    let rows: Vec<str> = []
+    for row in nets {
+        let cells: Vec<str> = []
+        for cell in row { cells.push(quote(cell)) }
+        rows.push("[${std.text.join(cells, ",")}]")
+    }
+    let out: str = "{\"at\":$at,\"nets\":[${std.text.join(rows, ",")}]"
+    let replace_known = known.is_some()
+    let replace_opp = opp.is_some()
+    let exp_count: Option<u64> = .None
+    let gate_count: Option<u64> = .None
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        if key == "knowledge" && replace_known { continue }
+        if key == "opponent_v2" && replace_opp { continue }
+        let v = values.get(i)
+        if key == "experiments" {
+            if !v.is_array() { return .None }
+            exp_count = .Some(v.len())
+        }
+        if key == "gates" {
+            if !v.is_array() { return .None }
+            gate_count = .Some(v.len())
+        }
+        out.push(",${quote(key)}:")
+        out.push(values.get(i).encode())
+    }
+    if known is .Some(k) {
+        out.push(",\"knowledge\":")
+        out.push(k.encode())
+    }
+    if opp is .Some(o) {
+        out.push(",\"opponent_v2\":")
+        out.push(o.encode())
+    }
+    out.push("}")
+    let .Some(experiments) = exp_count else { return .None }
+    let .Some(gates) = gate_count else { return .None }
+    .Some(Lab { json: out, nets: nets.len(), experiments, gates })
+}
+
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let out_path: Option<str> = .None
+    let nets_md: Option<str> = .None
+    let experiments: Option<str> = .None
+    let known: Option<str> = .None
+    let opp: Option<str> = .None
+    let at: i64 = std.sys.Clock.wall().ns / 1000000
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--nets-md" || flag == "--experiments" || flag == "--known" || flag == "--opp" || flag == "--at" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("lab_build: $flag needs a value")
+                return 1
+            }
+            let value = args[i + 1].clone()
+            if flag == "--nets-md" {
+                nets_md = .Some(value)
+            } else if flag == "--experiments" {
+                experiments = .Some(value)
+            } else if flag == "--known" {
+                known = .Some(value)
+            } else if flag == "--opp" {
+                opp = .Some(value)
+            } else {
+                let parsed: Option<i64> = try { .Some(std.num.parse_i64(value)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+                let .Some(n) = parsed else {
+                    std.sys.Stdio.eprintln("lab_build: --at needs an integer, got $value")
+                    return 1
+                }
+                at = n
+            }
+            i += 2
+        } else if out_path.is_none() && !flag.starts_with("-") {
+            out_path = .Some(flag.clone())
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("lab_build: unknown option $flag")
+            return 1
+        }
+    }
+    let .Some(out) = out_path else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 1
+    }
+    let home = std.sys.home_dir() ?? ""
+    let nets_path: str = nets_md ?? "docs/nets.md"
+    let plan_path: str = experiments ?? "$home/brain/v15-repo-docs/plan/experiments.json"
+    let known_path: str = known ?? "$home/reports/known.json"
+    let .Some(nets_doc) = read_text(nets_path) else {
+        std.sys.Stdio.eprintln("lab_build: cannot read $nets_path")
+        return 1
+    }
+    let .Some(plan_text) = read_text(plan_path) else {
+        std.sys.Stdio.eprintln("lab_build: cannot read $plan_path")
+        return 1
+    }
+    let known_text = read_text(known_path)
+    let opp_text: Option<str> = match opp { .Some(p) => read_text(p), .None => .None }
+    let .Some(lab) = build(nets_doc, plan_text, known_text, at, opp_text) else {
+        std.sys.Stdio.eprintln("lab_build: cannot build from $plan_path")
+        return 1
+    }
+    let tmp = "$out.tmp"
+    let written = try {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.Truncate, 420)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 420)?
+        let bytes = std.bytes.of_str(lab.json)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !written {
+        std.sys.Stdio.eprintln("lab_build: cannot write $tmp")
+        return 1
+    }
+    let renamed = try { std.sys.Fs.rename(tmp, out)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        std.sys.Stdio.eprintln("lab_build: cannot replace $out")
+        return 1
+    }
+    try { std.sys.Stdio.write_out("${lab.nets} nets, ${lab.experiments} experiments, ${lab.gates} gates\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}

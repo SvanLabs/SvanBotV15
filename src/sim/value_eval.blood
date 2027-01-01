@@ -1,0 +1,104 @@
+/// Offline residual/calibration report for the shared-trunk scalar value head (C2, TKT-0211)
+/// against exact search EV on real hands from `data/hands.jsonl`.
+/// Usage: blood run --release svan.sim.value_eval.main -- data/hands.jsonl models/policy.net [spots] [seed]
+namespace svan.sim.value_eval
+
+struct Sample {
+    x: [f32; 64]
+    target: f32
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.write_out("usage: value_eval HANDS POLICY_NET [SPOTS] [SEED]\n")?
+            return
+        }
+        let want = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 240 } else { 240 }
+        let seed = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 2027 } else { 2027 }
+        let (hands, hands_sum) = svan.sim.train.load_hands_file_sum(args[0])?
+        let b = svan.sim.arena.load_brain(args[1])?
+        let all_setups = svan.sim.arena.setups(hands, 0)
+        let stride = std.num.max(all_setups.len() / std.num.max(want, 1), 1)
+        let samples: Vec<Sample> = []
+        let eff = svan.engine.Effort { boards: 16, samples: 240, runs: 4 }
+        let idx: u64 = 0
+        while idx < all_setups.len() && samples.len() < want {
+            let s = all_setups[idx]
+            idx += 1
+            if s.t.n < 2 || s.hero >= s.t.n || s.t.actor != s.hero { continue }
+            if idx % std.num.max(stride / 4, 1) != 0 { continue }
+            let k = svan.engine.Track.new(b, s.t, s.looks, seed + idx)
+            let hand = (seed * 31 + idx * 97) % svan.engine.COMBOS
+            let t = b.think(k, hand, eff, seed + idx * 13 + 1)
+            if t.samples == 0 { continue }
+            let denom = std.f32.max(s.t.pot.to_f32(), s.t.big_blind.to_f32())
+            if !(denom > 0.0) { continue }
+            let target = std.f32.clamp(t.chips[t.best] / denom, -4.0, 4.0)
+            let x = svan.engine.inputs(k.g, k.view, s.looks[s.hero], b.pos_fix)
+            samples.push(Sample { x, target })
+        }
+        let n = samples.len()
+        if n < 20 {
+            std.sys.Stdio.write_out("too few samples: $n\n")?
+            return
+        }
+        let split = (n * 3) / 4
+        let vh = svan.engine.ValueHead.new(b.policy, seed)
+        let h1: [f32; 64] = [0.0f32; 64]
+        let h2: [f32; 48] = [0.0f32; 48]
+        for epoch in 0..30u64 {
+            let rate = 0.01f32 * (1.0 - epoch.to_f32() / 30.0)
+            for i in 0..split {
+                let s = samples[i]
+                let _ = vh.run_both(s.x, mut h1, mut h2)
+                let _ = vh.learn_value(s.x, h1, h2, s.target, rate, 0.0)
+            }
+        }
+        let saved = vh.save_head()
+        let rt_ok = match svan.engine.ValueHead.load_head(b.policy, saved) { .Some(_) => true, .None => false }
+
+        // Evaluate on held-out exam slice.
+        let sum_y: f64 = 0.0
+        let exam_n = n - split
+        for i in split..n { sum_y += samples[i].target.to_f64() }
+        let mean_y = sum_y / exam_n.to_f64()
+        let ss_tot: f64 = 0.0
+        let ss_res: f64 = 0.0
+        let abs_err: f64 = 0.0
+        let sign_ok: u64 = 0
+        for i in split..n {
+            let s = samples[i]
+            let (_, pred) = vh.run_both(s.x, mut h1, mut h2)
+            let d = pred.to_f64() - s.target.to_f64()
+            ss_res += d * d
+            let dt = s.target.to_f64() - mean_y
+            ss_tot += dt * dt
+            abs_err += std.f64.abs(d)
+            if (pred >= 0.0) == (s.target >= 0.0) { sign_ok += 1 }
+        }
+        let r2 = if ss_tot > 1.0e-9 { 1.0 - ss_res / ss_tot } else { 0.0 }
+        let rmse = std.f64.sqrt(ss_res / exam_n.to_f64())
+        let mae = abs_err / exam_n.to_f64()
+        let sign_acc = sign_ok.to_f64() / exam_n.to_f64()
+
+        // Latency overhead: 20,000 calls policy-only vs run_both.
+        let sx = samples[0].x
+        let t0 = std.perf.now_ns()
+        let sink: f32 = 0.0
+        for _ in 0..20000u64 { sink += b.policy.run(sx, mut h1, mut h2)[0] }
+        let ns_pol = (std.perf.now_ns() - t0) / 20000
+        let t1 = std.perf.now_ns()
+        for _ in 0..20000u64 {
+            let (c, v) = vh.run_both(sx, mut h1, mut h2)
+            sink += c[0] + v
+        }
+        let ns_both = (std.perf.now_ns() - t1) / 20000
+
+        std.sys.Stdio.write_out("hands_sha256=$hands_sum seed=$seed roundtrip=$rt_ok\n")?
+        std.sys.Stdio.write_out("samples: total=$n train=$split exam=$exam_n\n")?
+        std.sys.Stdio.write_out("exam_metrics: r2=${r2.to_f32()} rmse=${rmse.to_f32()} mae=${mae.to_f32()} sign_acc=${sign_acc.to_f32()}\n")?
+        std.sys.Stdio.write_out("infer_ns: policy=$ns_pol run_both=$ns_both overhead_ns=${ns_both - ns_pol} head_weights=${svan.engine.VALUE_HEAD_WEIGHTS} sink=$sink\n")?
+    }
+}

@@ -68,6 +68,11 @@ if (($Prefix.TrimEnd('\') + '\').StartsWith($DataDir.TrimEnd('\') + '\', [String
 if (-not $NoBuild) {
     & (Join-Path $PSScriptRoot "setup.ps1")
 }
+foreach ($exe in "svan.exe", "svan-web.exe") {
+    if (-not (Test-Path (Join-Path $root "target\$exe"))) {
+        throw "No built target\$exe in $root. Run without -NoBuild or build first."
+    }
+}
 
 New-Item -ItemType Directory -Force -Path "$Prefix\app", $BinDir, $ConfigDir, $DataDir, "$DataDir\secrets" | Out-Null
 $pathsFile = Join-Path $DataDir "svanbot-paths.txt"

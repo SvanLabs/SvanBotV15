@@ -1,0 +1,132 @@
+/// Drift watch (TKT-0218): cumulative-sum checks on the promise gaps the daily jobs report, so a
+/// slow slide (a habit the nets foresee worse every day, a kind of spot bringing steadily less than
+/// said) opens one deduplicated incident instead of hiding in daily numbers. The keeper feeds it
+/// each new `fit.json` (habit gaps, in points) and lab report (kind gaps, in tenths of a chip) once
+/// per report, keyed by the report's `at`. Thresholds below are pre-registered constants: nothing
+/// here edits them. State lives in the keeper's memory only; a restart rebuilds it over the next
+/// reports (the minimum count below keeps that quiet).
+namespace svan.web
+
+/// Slack per report, in standard errors: a steady gap under half a standard error never alarms.
+const CUSUM_K: f64 = 0.5
+/// Alarm level in standard errors, reached only after the minimum count.
+const CUSUM_H: f64 = 5.0
+/// Reports of one series before it may alarm: a fresh start or a noisy week says nothing yet.
+const CUSUM_MIN_N: u64 = 5
+/// One wild report cannot decide everything: its evidence is worth at most this many standard errors.
+const Z_MAX: f64 = 10.0
+/// A 95% margin is this many standard errors wide.
+const CI_95: f64 = 1.96
+/// One hour in Unix milliseconds.
+const HOUR_MS: i64 = 3_600_000
+
+/// One series' cumulative sums, in standard-error units, and its last gap with its 95% margin
+/// (points for `fit:` series, tenths of a chip for `lab:` series).
+@derive(Copy)
+struct Cusum {
+    plus: f64 = 0.0,
+    /// Negative or zero: the downward sum.
+    minus: f64 = 0.0,
+    n: u64 = 0,
+    gap: f64 = 0.0,
+    ci: f64 = 0.0,
+}
+
+/// Takes in one report's gap with its 95% margin. A gap without a usable margin says nothing.
+fn Cusum.add(mut c: Cusum, gap: f64, margin: f64) {
+    if !std.f64.is_finite(gap) || !std.f64.is_finite(margin) || margin <= 0.0 { return }
+    let z = std.num.clamp(gap / (margin / CI_95), -Z_MAX, Z_MAX)
+    c.plus = std.f64.max(0.0, c.plus + z - CUSUM_K)
+    c.minus = std.f64.min(0.0, c.minus + z + CUSUM_K)
+    c.n += 1
+    c.gap = gap
+    c.ci = margin
+}
+
+/// Drifted far enough, on enough reports.
+fn Cusum.alarms(c: Cusum) -> bool {
+    c.n >= CUSUM_MIN_N && (c.plus > CUSUM_H || c.minus < -CUSUM_H)
+}
+
+/// Every series the daily reports have fed, and which report each source was last read at.
+pub struct Drift {
+    fit_at: i64 = 0,
+    lab_at: i64 = 0,
+    by: Map<str, Cusum> = Map.new<str, Cusum>(),
+}
+
+priv fn Drift.observe(mut d: Drift, name: str, gap: f64, margin: f64) {
+    let c = d.by.lookup(name.clone()) ?? Cusum {}
+    c.add(gap, margin)
+    d.by.insert(name.clone(), c)
+}
+
+/// Feeds the habits of one `fit.json` (`{"at":..,"hands":..,"habits":[[name,seen,said,gap,±,times],..]}`).
+/// True when this report was new. A missing or damaged file changes nothing.
+pub fn Drift.ingest_fit(mut d: Drift, text: str) -> bool {
+    let .Ok(v) = try std.json.Value.parse(text) else { return false }
+    let at = int_at(v, "at", 0)
+    if at <= 0 || at == d.fit_at { return false }
+    d.fit_at = at
+    if v.get_view("habits") is .Some(habits) {
+        let i: u64 = 0
+        loop {
+            let .Some(row) = habits.at_view(i) else { break }
+            i += 1
+            let label: str = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+            if label.is_empty() { continue }
+            d.observe("fit:$label", num_of(row, 3, 0.0), num_of(row, 4, 0.0))
+        }
+    }
+    true
+}
+
+/// Feeds the kinds of one lab report's knowledge rows (`[kind,count,hands,said,got,got±,gap±,lead,leak]`,
+/// chips in tenths). Folds are skipped, as in `svan.sim.knowledge`: their gap is no evidence.
+pub fn Drift.ingest_lab(mut d: Drift, text: str) -> bool {
+    let .Ok(v) = try std.json.Value.parse(text) else { return false }
+    let at = int_at(v, "at", 0)
+    if at <= 0 || at == d.lab_at { return false }
+    d.lab_at = at
+    if v.get_view("knowledge") is .Some(know) {
+        if know.get_view("rows") is .Some(rows) {
+            let i: u64 = 0
+            loop {
+                let .Some(row) = rows.at_view(i) else { break }
+                i += 1
+                let kind: str = if row.at_view(0) is .Some(x) { x.as_str() ?? "" } else { "" }
+                if kind.is_empty() || kind.ends_with("fold") { continue }
+                d.observe("lab:$kind", num_of(row, 4, 0.0) - num_of(row, 3, 0.0), num_of(row, 6, 0.0))
+            }
+        }
+    }
+    true
+}
+
+/// What has drifted, as (kind, words) for `Incidents.hear`: one kind per series, so the same drift
+/// stays one open incident until it recovers.
+pub fn Drift.wrong(d: Drift) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, c) in d.by.entries() {
+        if !c.alarms() { continue }
+        let side = if c.plus > CUSUM_H { "above" } else { "below" }
+        out.push(("drift:$name", "$name drifts $side what was said: last gap ${tenth(c.gap)} ± ${tenth(c.ci)}, CUSUM ${tenth(c.plus)}/${tenth(c.minus)} over ${c.n} reports"))
+    }
+    out
+}
+
+/// The drift section of the ops snapshot: thresholds, every series (name, count, sums, last gap
+/// ± 95%), and the alarming ones.
+pub fn Drift.json(d: Drift) -> str {
+    let series: Vec<(str, Cusum)> = []
+    for (name, c) in d.by.entries() { series.push((name.clone(), c)) }
+    series.sort_by { a, b => a.0.cmp(b.0) }
+    let rows: Vec<str> = []
+    let alarms: Vec<str> = []
+    for (name, c) in series {
+        let unit = if name.starts_with("fit:") { "points" } else { "tenths of a chip" }
+        rows.push("[${quote(name)},${c.n},${tenth(c.plus)},${tenth(c.minus)},${tenth(c.gap)},${tenth(c.ci)},${quote(unit)}]")
+        if c.alarms() { alarms.push(quote(name)) }
+    }
+    "{\"k\":${tenth(CUSUM_K)},\"h\":${tenth(CUSUM_H)},\"min_n\":$CUSUM_MIN_N,\"series\":[${std.text.join(rows, ",")}],\"alarms\":[${std.text.join(alarms, ",")}]}"
+}

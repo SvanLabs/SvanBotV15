@@ -41,6 +41,8 @@ test "setup.env round-trips and keys never leak from setup_json" {
         assert add_bot_key(keys, "bad/name", "sk-one").is_some()
         assert add_bot_key(keys, "bad:name", "sk-one").is_some()
         assert add_bot_key(keys, "TooLong", "k".repeat(513)).is_some()
+        assert add_bot_key(keys, "#ops", "sk-secret-1").is_some()
+        assert add_bot_key(keys, "a".repeat(129), "sk-secret-1").is_some()
         assert add_bot_key(keys, "BotOne", "sk-secret-1").is_none()
         assert add_bot_key(keys, "BotOne", "sk-secret-2").is_some()
         assert add_bot_key(keys, "botone", "sk-secret-2").is_some()

@@ -101,14 +101,30 @@ def panel(data_dir, window_min, now_ms=None):
 def parse_args(argv):
     window = DEFAULT_WINDOW_MIN
     now_ms = None
-    if "--window-min" in argv:
-        window = int(argv[argv.index("--window-min") + 1])
-    if "--now-ms" in argv:
-        now_ms = int(argv[argv.index("--now-ms") + 1])
+    i = 2
+    while i < len(argv):
+        flag = argv[i]
+        if flag in ("--window-min", "--now-ms"):
+            if i + 1 >= len(argv):
+                raise SystemExit(f"ops_panel.py: {flag} needs a value")
+            try:
+                value = int(argv[i + 1])
+            except ValueError:
+                raise SystemExit(f"ops_panel.py: {flag} needs an integer, got {argv[i + 1]!r}")
+            if flag == "--window-min":
+                window = value
+            else:
+                now_ms = value
+            i += 2
+        else:
+            raise SystemExit(f"ops_panel.py: unknown option {flag}")
     return window, now_ms
 
 
 def main(argv):
+    if len(argv) > 1 and argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
     if len(argv) < 2:
         print(__doc__)
         return 2

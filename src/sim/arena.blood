@@ -30,6 +30,12 @@ pub struct Setup {
     /// Which record it comes from.
     pub record: u64
     pub looks: [[f32; 19]; 6]
+    /// Per-seat Book v2 context habits (`Stats.look_context()`), used when `Brain.p72` is set.
+    pub ctxs: [[f32; 8]; 6] = [[0.0f32; 8]; 6]
+    /// Deviation reads from the Book stats, one per seat. See `svan.engine.Read`.
+    pub reads: [svan.engine.Read; 6]
+    /// Unified Opponent Intelligence V2 beliefs per seat. See `svan.engine.OpponentBelief`.
+    pub beliefs: Vec<svan.engine.OpponentBelief> = []
     /// What the engine knows of each person, and how the stand-ins really are. Empty for nothing.
     pub leans: Vec<svan.engine.Lean> = []
     pub truth: Vec<svan.engine.Lean> = []
@@ -43,12 +49,20 @@ pub fn setups(hands: [svan.api.Record], from: u64) -> Vec<Setup> {
         if x >= from {
             if svan.engine.Replay.start(hands[x].players, hands[x].button, hands[x].big_blind) is .Some(r) {
                 let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
+                let ctxs: [[f32; 8]; 6] = [[0.0f32; 8]; 6]
+                let blank = svan.engine.Read.none()
+                let reads: [svan.engine.Read; 6] = [blank; 6]
+                let beliefs: Vec<svan.engine.OpponentBelief> = []
                 let hero: u64 = 99
                 for i in 0..hands[x].players.len() {
                     if svan.sim.train.ours(hands[x].players[i].name) { hero = i }
-                    looks[i] = book.get(hands[x].players[i].name).look()
+                    let st = book.get(hands[x].players[i].name)
+                    looks[i] = st.look()
+                    ctxs[i] = st.look_context()
+                    reads[i] = svan.engine.Read.of(st)
+                    beliefs.push(svan.engine.OpponentBelief.of(st, book.lean(hands[x].players[i].name)))
                 }
-                if hero < 6 && r.t.actor < r.t.n { out.push(Setup { t: r.t, hero, record: x, looks }) }
+                if hero < 6 && r.t.actor < r.t.n { out.push(Setup { t: r.t, hero, record: x, looks, ctxs, reads, beliefs }) }
             }
         }
         book.learn(hands[x])
@@ -60,7 +74,7 @@ pub fn setups(hands: [svan.api.Record], from: u64) -> Vec<Setup> {
 pub fn stand_in(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, push: [f32], mut rng: svan.poker.Rng) -> (u64, i32) {
     let i = k.g.t.actor
     let t = svan.engine.traits(k.g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
-    let p = svan.engine.choose(b.curve(k.g, k.view, k.looks[i], push), t, k.g.t.to_call() > 0, k.g.t.can_raise())
+    let p = svan.engine.choose(b.curve(k.g, k.view, k.looks[i], push), t, svan.engine.Allowed { can_fold: k.g.t.to_call() > 0, can_raise: k.g.t.can_raise() })
     let a = svan.engine.draw(p, rng.unit())
     if a > 1 { (2, svan.engine.size_to(k.g.t, a - 2)) } else { (a, 0) }
 }
@@ -170,10 +184,27 @@ pub fn play_watched_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setu
     let dice: [svan.poker.Rng; 6] = [rng; 6]
     for i in 0..6u64 { dice[i] = svan.poker.Rng.new(rng.next()) }
     let looks = s.looks
-    if who is .Field { looks[s.hero] = [0.0f32; 19] }
-    if crowd is .Rules { looks = [[0.0f32; 19]; 6] }
+    let ctxs = s.ctxs
+    if who is .Field { looks[s.hero] = [0.0f32; 19]; ctxs[s.hero] = [0.0f32; 8] }
+    if crowd is .Rules { looks = [[0.0f32; 19]; 6]; ctxs = [[0.0f32; 8]; 6] }
     let k = svan.engine.Track.new(b, s.t, looks, rng.next())
-    if b.personal { k.know(s.leans) }
+    if b.p72.is_some() { k.know_ctxs(ctxs) }
+    k.know_reads(s.reads)
+    if (b.opp_v2 || b.exploit_ctrl) && !s.beliefs.is_empty() {
+        let bs = svan.engine.unknown_beliefs()
+        let bn = std.num.min(s.beliefs.len(), 6)
+        for i in 0..bn { bs[i] = s.beliefs[i].clone() }
+        k.know_beliefs(move bs)
+    }
+    if b.opp_v2 && !s.beliefs.is_empty() {
+        let hl: Vec<svan.engine.Lean> = []
+        let bn = std.num.min(s.beliefs.len(), 6)
+        for i in 0..bn {
+            let base_l = if i < s.leans.len() { s.leans[i].clone() } else { svan.engine.Lean.new() }
+            hl.push(svan.engine.hierarchical_lean(base_l, k.beliefs[i].archetype, k.beliefs[i].shift_score))
+        }
+        k.know(hl)
+    } else if b.personal { k.know(s.leans) }
     let truth = svan.engine.pushes(s.truth)
     let start = s.t.stack[s.hero] + s.t.street_in[s.hero]
     loop {
@@ -190,6 +221,8 @@ pub fn play_watched_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setu
         if i == s.hero {
             if who is .Mind {
                 let t = b.think_atlas(k, hands[i], effort, dice[i].next(), idx_b, raw_b)
+                b.apply_bluff_damp(k, mut t)
+                b.apply_exploit_ctrl(k, mut t)
                 watch(k, hands[i], t)
                 did = if t.best < 2 { (t.best, 0) } else { (2, t.to[t.best]) }
             } else { did = stand_in(field, k, hands[i], truth, mut dice[i]) }
@@ -352,7 +385,7 @@ pub fn payout_from_evals(t: svan.poker.Table, hero: u64, evals: [[u32; 6]]) -> f
 
 /// Approximate terminal net chips for `hero` after action `a` using current-street `evals`.
 fn action_approx_ev(t: svan.poker.Table, hero: u64, start: i32, a: u64, evals: [[u32; 6]]) -> f64 {
-    let tn = t
+    let tn = t.clone()
     if a == 0 { tn.fold() }
     else if a == 1 { tn.call() }
     else { tn.raise_to(svan.engine.size_to(tn, a - 2)) }
@@ -361,7 +394,7 @@ fn action_approx_ev(t: svan.poker.Table, hero: u64, start: i32, a: u64, evals: [
     let hero_turn_facing = tn.actor == hero && tn.to_call() > 0
     if hero_turn_facing {
         let v_fold = (tn.stack[hero] - start).to_f64()
-        let tc = tn
+        let tc = tn.clone()
         tc.call()
         let sum: f64 = 0.0
         for ev in evals {
@@ -392,7 +425,7 @@ pub fn action_cv(t: svan.poker.Table, hero: u64, start: i32, p: [f32; 10], chose
 pub fn stand_in_probs(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, push: [f32]) -> [f32; 10] {
     let i = k.g.t.actor
     let t = svan.engine.traits(k.g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
-    svan.engine.choose(b.curve(k.g, k.view, k.looks[i], push), t, k.g.t.to_call() > 0, k.g.t.can_raise())
+    svan.engine.choose(b.curve(k.g, k.view, k.looks[i], push), t, svan.engine.Allowed { can_fold: k.g.t.to_call() > 0, can_raise: k.g.t.can_raise() })
 }
 
 /// Exact action probability distribution of `by_rule`, mapping effective illegal raises to call (1).
@@ -452,10 +485,27 @@ pub fn play_aivat_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup,
     let dice: [svan.poker.Rng; 6] = [rng; 6]
     for i in 0..6u64 { dice[i] = svan.poker.Rng.new(rng.next()) }
     let looks = s.looks
-    if who is .Field { looks[s.hero] = [0.0f32; 19] }
-    if crowd is .Rules { looks = [[0.0f32; 19]; 6] }
+    let ctxs = s.ctxs
+    if who is .Field { looks[s.hero] = [0.0f32; 19]; ctxs[s.hero] = [0.0f32; 8] }
+    if crowd is .Rules { looks = [[0.0f32; 19]; 6]; ctxs = [[0.0f32; 8]; 6] }
     let k = svan.engine.Track.new(b, s.t, looks, rng.next())
-    if b.personal { k.know(s.leans) }
+    if b.p72.is_some() { k.know_ctxs(ctxs) }
+    k.know_reads(s.reads)
+    if (b.opp_v2 || b.exploit_ctrl) && !s.beliefs.is_empty() {
+        let bs = svan.engine.unknown_beliefs()
+        let bn = std.num.min(s.beliefs.len(), 6)
+        for i in 0..bn { bs[i] = s.beliefs[i].clone() }
+        k.know_beliefs(move bs)
+    }
+    if b.opp_v2 && !s.beliefs.is_empty() {
+        let hl: Vec<svan.engine.Lean> = []
+        let bn = std.num.min(s.beliefs.len(), 6)
+        for i in 0..bn {
+            let base_l = if i < s.leans.len() { s.leans[i].clone() } else { svan.engine.Lean.new() }
+            hl.push(svan.engine.hierarchical_lean(base_l, k.beliefs[i].archetype, k.beliefs[i].shift_score))
+        }
+        k.know(hl)
+    } else if b.personal { k.know(s.leans) }
     let truth = svan.engine.pushes(s.truth)
     let start = s.t.stack[s.hero] + s.t.street_in[s.hero]
     let mc_rng = svan.poker.Rng.new(seed ^ rot.wrapping_mul(0x517c_c1b7_2722_0a95) ^ 0xA17A_7001)
@@ -506,6 +556,8 @@ pub fn play_aivat_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup,
         if i == s.hero {
             if who is .Mind {
                 let t = b.think_atlas(k, hands[i], effort, dice[i].next(), idx_b, raw_b)
+                b.apply_bluff_damp(k, mut t)
+                b.apply_exploit_ctrl(k, mut t)
                 did = if t.best < 2 { (t.best, 0) } else { (2, t.to[t.best]) }
             } else { did = stand_in(field, k, hands[i], truth, mut dice[i]) }
         } else if aivat && k.g.t.live(s.hero) {
@@ -556,20 +608,43 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 /// A net from a file. A damaged one is an error: a random net in its place would be measured as
 /// if it were the build.
 pub fn load_net(path: str) -> svan.engine.Policy needs { std.sys.Fs } fails { std.sys.IoError } {
-    svan.engine.Policy.load(std.bytes.to_str(std.sys.Fs.read(path)?) ?? "") ?? fail std.sys.io(std.sys.IoKind.Invalid, path)
+    svan.engine.Policy.load_bytes(std.sys.Fs.read(path)?.view_of()) ?? fail std.sys.io(std.sys.IoKind.Invalid, path)
+}
+
+/// Loads a `Policy72` net from `path`.
+pub fn load_p72_net(path: str) -> svan.engine.Policy72 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.bytes.to_str(std.sys.Fs.read(path)?) ?? ""
+    svan.engine.Policy72.load(text) ?? fail std.sys.io(std.sys.IoKind.Invalid, path)
+}
+
+/// Attaches a `Policy72` ensemble (`policy72.net` + optional `policy72-2.net`..`policy72-9.net`)
+/// from `dir` onto `b`.
+pub fn load_p72_dir(mut b: svan.engine.Brain, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    b.p72 = .Some(load_p72_net("$dir/policy72.net")?)
+    let more72: Vec<svan.engine.Policy72> = []
+    for i in 2..10u64 {
+        let next = "$dir/policy72-$i.net"
+        let there = try std.sys.Fs.stat(next)
+        if move there is .Ok(_) { more72.push(load_p72_net(next)?) } else { break }
+    }
+    b.more72 = move more72
 }
 
 pub fn load_brain(path: str) -> svan.engine.Brain needs { std.sys.Fs } fails { std.sys.IoError } {
     let policy = load_net(path)?
+    let ext = if path.ends_with(".bnet") { ".bnet" } else { ".net" }
+    let base_name = "policy$ext"
     // Our own net lies beside the opponents' net. Without it the engine weighs its later moves itself.
-    let beside = "${path.replace("policy.net", "")}own.net"
+    let beside = if path.ends_with(base_name) { "${path.replace(base_name, "")}own$ext" } else { "" }
     let own: Option<svan.engine.Policy> = .None
-    let found = try std.sys.Fs.stat(beside)
-    if move found is .Ok(_) { own = .Some(load_net(beside)?) }
-    // More nets for the opponents: policy-2.net and so on.
+    if !beside.is_empty() {
+        let found = try std.sys.Fs.stat(beside)
+        if move found is .Ok(_) { own = .Some(load_net(beside)?) }
+    }
+    // More nets for the opponents: policy-2.net / policy-2.bnet and so on.
     let more: Vec<svan.engine.Policy> = []
     for i in 2..10u64 {
-        let next = path.replace("policy.net", "policy-$i.net")
+        let next = path.replace(base_name, "policy-$i$ext")
         if next == path { break }
         let there = try std.sys.Fs.stat(next)
         if move there is .Ok(_) { more.push(load_net(next)?) } else { break }
@@ -579,7 +654,11 @@ pub fn load_brain(path: str) -> svan.engine.Brain needs { std.sys.Fs } fails { s
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    if args.len() < 4 {
+        std.sys.Stdio.write_out("Usage: arena <hands.jsonl> <dir> <rival.net> <tables>\n")?
+        return
+    }
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let b = load_brain("${args[1]}/policy.net")?
     let field = load_brain(args[2])?
     let count = std.num.parse_u64(args[3]) ?? 1000

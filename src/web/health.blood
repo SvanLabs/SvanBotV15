@@ -4,12 +4,16 @@
 namespace svan.web
 
 const DAY_MS: i64 = 86_400_000
+/// Checks on the Health page turn red or yellow from this recent window, not from day-old history.
+pub const RECENT_MS: i64 = 30 * 60_000
 /// A hand is over and written this long after a decision in it.
 const HAND_MS: i64 = 600_000
 /// The page lists this many of the latest troubles.
 const EVENTS: u64 = 30
 /// The copy is made every night; two hours late is late.
 const LATE_MS: i64 = 26 * 3_600_000
+/// The largest Unix millisecond time a page can show.
+const HEALTH_MOST_MS: i64 = 9_223_372_036_854
 
 /// One of our turns. `ms` is -1 when it was played safe, `why` says the reason.
 struct Turn {
@@ -34,6 +38,8 @@ pub struct Health {
     since: Map<str, i64> = Map.new<str, i64>(),
     /// When hands that appeared twice in a log were seen (Unix ms), pruned to the last day.
     doubles: Vec<i64> = [],
+    /// When a new broken line appeared in a log (bot, Unix ms), pruned to the last day.
+    broken_recent: Vec<(str, i64)> = [],
     /// The bots' names at the venue by the names of their files.
     names: Map<str, str> = Map.new<str, str>(),
     /// All logs together, in bytes.
@@ -45,6 +51,8 @@ pub struct Health {
 pub struct Machine {
     started: i64 = 0,
     used: u64 = 0,
+    /// Peak resident memory (VmHWM) of the bots' program, summed over its processes.
+    hwm: u64 = 0,
     free: u64 = 0,
     total: u64 = 0,
     /// Processor time since the computer started, all of it and the idle part, and what the bots used, in hundredths of a second.
@@ -58,14 +66,18 @@ fn Health.take(mut h: Health, bot: str, decision: bool, line: str) -> bool {
     let .Ok(v) = try std.json.Value.parse(line) else { return false }
     let c = std.json.Cursor.new(line)
     if decision {
+        let at = c.i64_or("at", 0) ?? 0
+        if at < 0 || at > HEALTH_MOST_MS { return false }
         let why = c.str_or("safe", "") ?? ""
-        let ms: i64 = if why.is_empty() { c.i64_or("ms", 0) ?? 0 } else { -1 }
+        let ms_raw: i64 = if why.is_empty() { c.i64_or("ms", 0) ?? 0 } else { -1 }
+        let ms: i64 = if why.is_empty() { std.num.clamp(ms_raw, 0, 86_400_000) } else { -1 }
         let street = std.num.clamp(c.i64_or("street", 0) ?? 0, 0, 3).to_u64()
-        let samples: i64 = if v.get_view("think") is .Some(think) && think.get_view("samples") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
-        h.turns.push(Turn { bot: bot.clone(), at: c.i64_or("at", 0) ?? 0, ms, street, hand: c.str_or("hand", "") ?? "", why, samples })
+        let samples: i64 = if v.get_view("think") is .Some(think) && think.get_view("samples") is .Some(n) { std.num.clamp(n.as_i64() ?? 0, 0, 1_000_000_000) } else { 0 }
+        h.turns.push(Turn { bot: bot.clone(), at, ms, street, hand: c.str_or("hand", "") ?? "", why, samples })
     } else {
         let id = c.str_or("id", "") ?? ""
         let at = c.i64_or("t", 0) ?? 0
+        if at < 0 || at > HEALTH_MOST_MS { return false }
         if id.is_empty() { h.since.insert(bot.clone(), std.i64.MAX) } else {
             if h.since.lookup(bot) == .Some(std.i64.MAX) { h.since.insert(bot.clone(), at) }
             if h.done.contains("$bot $id") { h.doubles.push(at) }
@@ -88,8 +100,10 @@ pub fn Health.catch_up(mut h: Health, data: str, now: i64) needs { std.sys.Fs } 
         defer std.sys.Fs.close_quiet(move fd)
         let size = std.sys.Fs.size(fd)?
         h.size += size
+        let was = h.broken.lookup(e.name) ?? 0
+        let seen_before = h.seen.contains(e.name)
         let at = h.seen.lookup(e.name) ?? 0
-        let broken = h.broken.lookup(e.name) ?? 0
+        let broken = was
         // The client began a new file.
         if size < at { at = 0; broken = 0 }
         loop {
@@ -106,6 +120,10 @@ pub fn Health.catch_up(mut h: Health, data: str, now: i64) needs { std.sys.Fs } 
             if from == 0 { break }
             at += from
             h.forget(now)
+        }
+        // Only broken lines that appear while we watch count as recent; old ones read at start stay history.
+        if seen_before && at > 0 && broken > was {
+            for _ in was..broken { h.broken_recent.push((bot.clone(), now)) }
         }
         h.seen.insert(e.name.clone(), at)
         h.broken.insert(e.name.clone(), broken)
@@ -124,6 +142,9 @@ priv fn Health.forget(mut h: Health, now: i64) {
     let doubles: Vec<i64> = []
     for at in h.doubles { if at > now - DAY_MS { doubles.push(at) } }
     h.doubles = doubles
+    let broke: Vec<(str, i64)> = []
+    for (bot, at) in h.broken_recent { if at > now - DAY_MS { broke.push((bot.clone(), at)) } }
+    h.broken_recent = broke
 }
 
 /// The nightly copy's own note, `{"at":..,"lines":..,"missing":..}`, as (when, lines, lines missing in it).
@@ -150,7 +171,15 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
         streets.push("[${quote(names[i])},${ms.len()},${pct_of(ms, 50) ?? 0},${pct_of(ms, 95) ?? 0},${pct_of(ms, 100) ?? 0}]")
     }
     let bots: Vec<str> = []
+    let recent_bots: Vec<str> = []
     let events: Vec<(i64, str)> = []
+    let rturns: u64 = 0
+    let rsafe: u64 = 0
+    let rhands: u64 = 0
+    let rmissing: u64 = 0
+    let rbroken: u64 = 0
+    let rslow: i64 = 0
+    let recent_from = now - RECENT_MS
     for (file, broken) in h.broken.entries() {
         if !file.starts_with("decisions-") { continue }
         let raw = file["decisions-".len()..file.len()].clone()
@@ -159,30 +188,57 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
         let safe: u64 = 0
         let last: i64 = 0
         let lost = Map.new<str, bool>()
+        let lost_recent = Map.new<str, bool>()
         let since = h.since.lookup(bot) ?? 0
+        let r_turns: u64 = 0
+        let r_safe: u64 = 0
+        let r_slow: i64 = 0
         for t in h.turns {
             if t.bot != bot { continue }
             turns += 1
             last = std.num.max(last, t.at)
             let name = h.names.lookup(bot) ?? bot
             let log: str = raw[0..raw.len() - ".jsonl".len()].clone()
+            let missing_now = !t.hand.is_empty() && t.at >= since && t.at < now - HAND_MS && !h.done.contains("$bot ${t.hand}")
+            if t.at >= recent_from {
+                r_turns += 1
+                if t.ms < 0 { r_safe += 1 } else { r_slow = std.num.max(r_slow, t.ms) }
+                if missing_now { lost_recent.insert(t.hand.clone(), true) }
+            }
             if t.ms < 0 {
                 safe += 1
                 // Only a hand that was saved can be shown.
                 let saved_hand: str = if h.done.contains("$bot ${t.hand}") { t.hand.clone() } else { "" }
                 events.push((t.at, "[${t.at},${quote(name)},${quote(log)},${quote(saved_hand)},${quote(t.why)}]"))
             }
-            if !t.hand.is_empty() && t.at >= since && t.at < now - HAND_MS && !h.done.contains("$bot ${t.hand}") {
+            if missing_now {
                 if !lost.contains(t.hand) { events.push((t.at, "[${t.at},${quote(name)},${quote(log)},\"\",\"hand not saved\"]")) }
                 lost.insert(t.hand.clone(), true)
             }
         }
         let hands: u64 = 0
-        for (id, at) in h.done.entries() { if at > now - DAY_MS && id.starts_with("$bot ") { hands += 1 } }
+        let r_hands: u64 = 0
+        for (id, at) in h.done.entries() {
+            if id.starts_with("$bot ") {
+                if at > now - DAY_MS { hands += 1 }
+                if at > recent_from { r_hands += 1 }
+            }
+        }
+        let r_broke: u64 = 0
+        for (b, at) in h.broken_recent { if b == bot && at > recent_from { r_broke += 1 } }
         let bad = broken + (h.broken.lookup("hands-$raw") ?? 0)
-        bots.push("[${quote(h.names.lookup(bot) ?? bot)},$turns,$safe,$hands,${lost.len()},$bad,$last]")
+        let shown = h.names.lookup(bot) ?? bot
+        bots.push("[${quote(shown)},$turns,$safe,$hands,${lost.len()},$bad,$last]")
+        recent_bots.push("[${quote(shown)},$r_turns,$r_safe,$r_hands,${lost_recent.len()},$r_broke,$r_slow]")
+        rturns += r_turns
+        rsafe += r_safe
+        rhands += r_hands
+        rmissing += lost_recent.len()
+        rbroken += r_broke
+        rslow = std.num.max(rslow, r_slow)
     }
     bots.sort()
+    recent_bots.sort()
     events.sort_by { a, b => b.0.cmp(a.0) }
     let told: Vec<str> = []
     for e in events { if told.len() < EVENTS { told.push(e.1.clone()) } }
@@ -197,7 +253,112 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
         .Some((at, lines, missing)) => "{\"at\":$at,\"lines\":$lines,\"missing\":$missing,\"late\":${now - at > LATE_MS},\"room\":${std.json.Cursor.new(saved).i64_or("room", 0) ?? 0}}",
         .None => "null",
     }
-    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"events\":[${std.text.join(told, ",")}],\"fit\":$fits,\"doubles\":${h.doubles.len()},\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total}}"
+    "{\"at\":$now,\"streets\":[${std.text.join(streets, ",")}],\"bots\":[${std.text.join(bots, ",")}],\"why\":[${std.text.join(why, ",")}],\"events\":[${std.text.join(told, ",")}],\"fit\":$fits,\"doubles\":${h.doubles.len()},\"logs\":${h.size},\"saved\":$copy,\"started\":${m.started},\"used\":${m.used},\"free\":${m.free},\"total\":${m.total},\"recent\":{\"window_ms\":$RECENT_MS,\"turns\":$rturns,\"safe\":$rsafe,\"hands\":$rhands,\"missing\":$rmissing,\"broken\":$rbroken,\"slowest\":$rslow,\"bots\":[${std.text.join(recent_bots, ",")}]}}"
+}
+
+/// The machine-readable ops snapshot (TKT-0218): `{"schema":1,"at":..,"machine":{..},"disk":{..},
+/// "bots":{bot:{turns_day,safe_day,hands_day,hands_last_hour,hands_per_hour,hands_per_hour_ci95,
+/// last_hand_age_ms,last_turn_age_ms,broken,decisions_1h,safe_1h,latency_ms,log_bytes,
+/// generation_bytes}},..},"totals":{..},"append":{..},"saved":{..} or null,"fit":{..} or null,
+/// "drift":{..},"updater":{..} or null}`. One honest field per named measure: peak memory is
+/// VmHWM, free disk is the nightly copy's `room` (Blood has no statfs), hands an hour carries a
+/// Poisson 95% half-width, and bot append errors / fsync time are `null` with a note — they are
+/// not in the logs the keeper may read, so broken lines and doubles are the visible proxy.
+/// Missing or damaged inputs read as empty or null, never as a failure.
+pub fn Health.ops_json(h: Health, m: Machine, now: i64, saved: str, fit: str, status: str, ops: Map<str, Ops>, drift: Drift, data: str) -> str needs { std.sys.Fs } {
+    let sizes = Map.new<str, u64>()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(data)? } catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        let size: u64 = try { std.sys.Fs.stat("$data/${e.name}")?.len } catch { std.sys.IoError { .. } => 0 }
+        sizes.insert(e.name.clone(), size)
+    }
+    let gens: Vec<(str, u64)> = []
+    for (name, size) in sizes.entries() {
+        if name.ends_with(".1") || name.ends_with(".gz") { gens.push((name.clone(), size)) }
+    }
+    gens.sort_by { a, b => a.0.cmp(b.0) }
+    let gen_json: Vec<str> = []
+    for (name, size) in gens { gen_json.push("[${quote(name)},$size]") }
+    let bots: Vec<(str, str)> = []
+    let broken_total: u64 = 0
+    for (file, broken) in h.broken.entries() {
+        if !file.starts_with("decisions-") || !file.ends_with(".jsonl") { continue }
+        let raw = file["decisions-".len()..file.len()].clone()
+        let log: str = raw[0..raw.len() - ".jsonl".len()].clone()
+        let bot = std.text.lower(log)
+        let turns: u64 = 0
+        let safe: u64 = 0
+        let last_turn: i64 = 0
+        for t in h.turns {
+            if t.bot != bot { continue }
+            turns += 1
+            last_turn = std.num.max(last_turn, t.at)
+            if t.ms < 0 { safe += 1 }
+        }
+        let hands_day: u64 = 0
+        let hands_hour: u64 = 0
+        let last_hand: i64 = 0
+        for (id, at) in h.done.entries() {
+            if !id.starts_with("$bot ") { continue }
+            if at > now - DAY_MS { hands_day += 1 }
+            if at > now - HOUR_MS { hands_hour += 1 }
+            last_hand = std.num.max(last_hand, at)
+        }
+        let venue = h.names.lookup(bot.clone()) ?? bot.clone()
+        let o = ops.lookup(venue) ?? Ops {}
+        let p50: str = match o.p50 { .Some(v) => "$v", .None => "null" }
+        let p95: str = match o.p95 { .Some(v) => "$v", .None => "null" }
+        let p99: str = match o.p99 { .Some(v) => "$v", .None => "null" }
+        let last_hand_age: str = if last_hand > 0 { "${now - last_hand}" } else { "null" }
+        let last_turn_age: str = if last_turn > 0 { "${now - last_turn}" } else { "null" }
+        let hand_file = "hands-$log.jsonl"
+        let log_bytes = (sizes.lookup(file.clone()) ?? 0) + (sizes.lookup(hand_file.clone()) ?? 0)
+        let generation_bytes = (sizes.lookup("$file.1") ?? 0) + (sizes.lookup("$file.1.gz") ?? 0) + (sizes.lookup("$file.2.gz") ?? 0)
+            + (sizes.lookup("$hand_file.1") ?? 0) + (sizes.lookup("$hand_file.1.gz") ?? 0) + (sizes.lookup("$hand_file.2.gz") ?? 0)
+        let bad = broken + (h.broken.lookup(hand_file.clone()) ?? 0)
+        broken_total += bad
+        let wide = 1.96 * std.f64.sqrt(hands_hour.to_f64())
+        bots.push((bot.clone(), "{\"turns_day\":$turns,\"safe_day\":$safe,\"hands_day\":$hands_day,\"hands_last_hour\":$hands_hour,\"hands_per_hour\":$hands_hour,\"hands_per_hour_ci95\":${tenth(wide)},\"last_hand_age_ms\":$last_hand_age,\"last_turn_age_ms\":$last_turn_age,\"broken\":$bad,\"decisions_1h\":${o.decisions},\"safe_1h\":${o.safe_turns},\"latency_ms\":{\"p50\":$p50,\"p95\":$p95,\"p99\":$p99},\"log_bytes\":$log_bytes,\"generation_bytes\":$generation_bytes}"))
+    }
+    bots.sort_by { a, b => a.0.cmp(b.0) }
+    let bot_json: Vec<str> = []
+    for (bot, text) in bots { bot_json.push("${quote(bot)}:$text") }
+    let safe_total: u64 = 0
+    for t in h.turns { if t.ms < 0 { safe_total += 1 } }
+    let hands_total: u64 = 0
+    for (_, at) in h.done.entries() { if at > now - DAY_MS { hands_total += 1 } }
+    let copy = match saved_of(saved) {
+        .Some((at, lines, missing)) => "{\"at\":$at,\"lines\":$lines,\"missing\":$missing,\"late\":${now - at > LATE_MS},\"room\":${std.json.Cursor.new(saved).i64_or("room", 0) ?? 0}}",
+        .None => "null",
+    }
+    let room: i64 = std.json.Cursor.new(saved).i64_or("room", 0) ?? 0
+    let free_json: str = if room > 0 { "$room" } else { "null" }
+    let fit_json: str = "null"
+    let whole = try std.json.Value.parse(fit)
+    if whole is .Ok(fv) {
+        let at = int_at(fv, "at", 0)
+        if at > 0 {
+            let habits: u64 = 0
+            if fv.get_view("habits") is .Some(hs) {
+                let i: u64 = 0
+                loop {
+                    let .Some(_) = hs.at_view(i) else { break }
+                    i += 1
+                    habits += 1
+                }
+            }
+            fit_json = "{\"at\":$at,\"hands\":${int_at(fv, "hands", 0)},\"habits\":$habits}"
+        }
+    }
+    let up_json: str = "null"
+    let upd = try std.json.Value.parse(status)
+    if upd is .Ok(sv) {
+        let phase = str_at(sv, "phase", "")
+        if !phase.is_empty() || !str_at(sv, "live", "").is_empty() {
+            up_json = "{\"phase\":${quote(phase)},\"since\":${int_at(sv, "since", 0)},\"live\":${quote(str_at(sv, "live", ""))},\"auto\":${bool_at(sv, "auto")},\"installed\":${int_at(sv, "installed", 0)},\"refused\":${int_at(sv, "refused", 0)}}"
+        }
+    }
+    "{\"schema\":1,\"at\":$now,\"machine\":{\"started_ms\":${m.started},\"rss_bytes\":${m.used},\"hwm_bytes\":${m.hwm},\"mem_free_bytes\":${m.free},\"mem_total_bytes\":${m.total},\"cpu_ticks\":${m.ticks},\"bots_ticks\":${m.own}},\"disk\":{\"free_bytes\":$free_json,\"source\":\"saved.json room (nightly copy note); Blood has no statfs\",\"logs_bytes\":${h.size},\"generations\":[${std.text.join(gen_json, ",")}]},\"bots\":{${std.text.join(bot_json, ",")}},\"totals\":{\"turns_day\":${h.turns.len()},\"safe_day\":$safe_total,\"hands_day\":$hands_total,\"broken_lines\":$broken_total,\"doubles_day\":${h.doubles.len()}},\"append\":{\"errors\":null,\"fsync_ms\":null,\"broken_lines\":$broken_total,\"doubles_day\":${h.doubles.len()},\"note\":${quote("Bot append errors and fsync time are not in the logs the keeper reads; broken lines and doubles are the visible proxy.")}},\"saved\":$copy,\"fit\":$fit_json,\"drift\":${drift.json()},\"updater\":$up_json}"
 }
 
 /// A whole file whose length the system doesn't tell, as those in `/proc`. Capped at 1 MiB.
@@ -236,7 +397,11 @@ fn stat_field(stat: str, n: u64) -> u64 {
 /// When a process started: the 22nd field, in hundredths of a second after `boot`. 0 when there is none.
 fn start_of(stat: str, boot: u64) -> i64 {
     let ticks = stat_field(stat, 22)
-    if stat.is_empty() || ticks == 0 || boot == 0 { 0 } else if ticks > 100_000_000_000 || boot > 100_000_000 { 0 } else { (ticks * 10 + boot * 1000).to_i64() }
+    // Both products must fit signed 64-bit with room for their sum. `boot` is the epoch second
+    // of boot (about 1.8 billion today), not the number of seconds the computer has been up.
+    if stat.is_empty() || ticks == 0 || boot == 0 { 0 }
+    else if ticks > std.i64.MAX.to_u64() / 20 || boot > std.i64.MAX.to_u64() / 2000 { 0 }
+    else { (ticks * 10 + boot * 1000).to_i64() }
 }
 
 /// All processor time and the idle part of it (idle and waiting for the disk), from the first line of `/proc/stat`.
@@ -277,6 +442,7 @@ pub fn look_at_machine() -> Machine needs { std.sys.Fs } {
         if started > 0 && (m.started == 0 || started < m.started) { m.started = started }
         m.own += stat_field(stat, 14) + stat_field(stat, 15)
         m.used += number_after(status, "VmRSS:") * 1024
+        m.hwm += number_after(status, "VmHWM:") * 1024
     }
     m
 }

@@ -1,0 +1,86 @@
+namespace svan.engine
+
+test "PolicyV2.from_v1 is bit-identical to Policy on inputs_v2" {
+    let v1 = Policy.new(7)
+    let v2 = PolicyV2.from_v1(v1)
+    let tb = svan.poker.Table.deal([2000, 2000], [10, 20], 0, 20)
+    let g = Game.new(tb)
+    let board: [f32; 8] = [0.0f32; 8]
+    let look: [f32; 19] = [0.0f32; 19]
+    look[0] = 0.2
+    let ctx: [f32; 8] = [0.5, -0.3, 0.1, 0.2, 0.4, -0.2, 0.1, 0.3]
+    let rng: [f32; 4] = [0.6, 0.5, 0.2, 0.15]
+    let x1 = inputs(g, board, look)
+    let x2 = inputs_v2(g, board, look, ctx, rng)
+    for i in 0..64u64 { assert x1[i] == x2[i] }
+    for k in 0..8u64 { assert x2[64 + k] == ctx[k] }
+    for k in 0..4u64 { assert x2[76 + k] == rng[k] }
+    let h1a: [f32; 64] = [0.0f32; 64]
+    let h2a: [f32; 48] = [0.0f32; 48]
+    let h1b: [f32; 64] = [0.0f32; 64]
+    let h2b: [f32; 48] = [0.0f32; 48]
+    let o1 = v1.run(x1, mut h1a, mut h2a)
+    let o2 = v2.run(x2, mut h1b, mut h2b)
+    for k in 0..192u64 { assert o1[k] == o2[k] }
+}
+
+test "PolicyV2 save/load round trip and rejects wrong version or bad weights" {
+    let net = PolicyV2.new(19)
+    let text = net.save()
+    assert text.starts_with(POLICY_V2_HEADER)
+    let .Some(back) = PolicyV2.load(text) else { fail std.NotFound {} }
+    assert back.w.len() == POLICY_V2_WEIGHTS
+    for i in 0..POLICY_V2_WEIGHTS { assert net.w[i] == back.w[i] }
+    // Wrong header / v1 text refused.
+    assert PolicyV2.load(Policy.new(1).save()).is_none()
+    assert PolicyV2.load("svan policy v9 80 64 48 160\n").is_none()
+}
+
+test "PolicyV2 gradient matches finite differences on extension inputs" {
+    let net = PolicyV2.new(23)
+    let x: [f32; 80] = [0.0f32; 80]
+    for i in 0..80u64 { x[i] = (i % 9).to_f32() * 0.08 - 0.25 }
+    let t = traits(1, 0.65, 0.55, 48, 3)
+    let h1: [f32; 64] = [0.0f32; 64]
+    let h2: [f32; 48] = [0.0f32; 48]
+    let p = choose(net.run(x, mut h1, mut h2), t, Allowed { can_fold: true, can_raise: true })
+    let d: [f32; 192] = [0.0f32; 192]
+    for a in 0..ACTIONS { for k in 0..TRAITS { d[cell(a, k)] = (p[a] - (if a == 3 { 1.0 } else { 0.0 })) * t[k] } }
+    let g: Vec<f32> = Vec.filled(POLICY_V2_WEIGHTS, 0.0f32)
+    net.learn(x, h1, h2, d, mut g)
+    for at in [4200u64, 5130, 6200, 8260, 10000] {
+        let was = net.w[at]
+        net.w[at] = was + 0.05
+        let h1u: [f32; 64] = [0.0f32; 64]
+        let h2u: [f32; 48] = [0.0f32; 48]
+        let up = -std.f32.ln(choose(net.run(x, mut h1u, mut h2u), t, Allowed { can_fold: true, can_raise: true })[3])
+        net.w[at] = was - 0.05
+        let h1d: [f32; 64] = [0.0f32; 64]
+        let h2d: [f32; 48] = [0.0f32; 48]
+        let dn = -std.f32.ln(choose(net.run(x, mut h1d, mut h2d), t, Allowed { can_fold: true, can_raise: true })[3])
+        net.w[at] = was
+        assert std.f32.abs((up - dn) * 10.0 - g[at]) < 0.01
+    }
+}
+
+test "Stats.look_context and range_summary stay bounded and handle missing data" {
+    let empty = Stats.new()
+    let c0 = empty.look_context()
+    for k in 0..8u64 { assert c0[k] == 0.0 }
+    let s = Stats.new()
+    s.had[CBET] = 20.0
+    s.hit[CBET] = 18.0
+    let c1 = s.look_context()
+    assert c1[4] > 0.0 && c1[0] == 0.0
+
+    let weight: Vec<f32> = Vec.filled(COMBOS, 1.0f32)
+    let best: Vec<f32> = Vec.filled(COMBOS, 0.5f32)
+    let mask: Vec<u64> = Vec.filled(COMBOS, 0u64)
+    let rs = range_summary(weight.view_of(), best.view_of(), mask.view_of(), 0, 0)
+    assert std.f32.abs(rs[0] - 1.0) < 0.01
+    assert std.f32.abs(rs[1] - 0.5) < 0.01
+    assert rs[2] < 0.01 && rs[3] == 0.0
+    // Empty/zero weights return zeros cleanly.
+    let z = range_summary(Vec.filled(COMBOS, 0.0f32).view_of(), best.view_of(), mask.view_of(), 0, 0)
+    for k in 0..4u64 { assert z[k] == 0.0 }
+}

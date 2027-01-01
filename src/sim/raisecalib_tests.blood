@@ -1,0 +1,129 @@
+namespace svan.sim.raisecalib
+
+fn case_(at: i64, street: u64, did: u64, said: f64, got: f64) -> svan.sim.knowledge.Known {
+    svan.sim.knowledge.Known {
+        id: "h$at", at, bot: "b", version: "", against: "", kinds: [], place: "BTN", street, did,
+        players: 2, deep: 100.0, pot: 100, price: 0, added: 50, win: 0.5, said, got, lead: 0.0,
+    }
+}
+
+test "factors use only raises before the split, by street" {
+    let all: Vec<svan.sim.knowledge.Known> = [case_(1, 1, 3, 100.0, 60.0), case_(2, 1, 3, 100.0, 80.0), case_(3, 1, 2, 100.0, 0.0),
+        case_(20, 1, 3, 100.0, 900.0)]
+    let k = factors(all, 10)
+    assert std.f64.abs(k[1] - 0.7) < 1e-9
+    assert k[0] == 1.0 && k[2] == 1.0 && k[3] == 1.0
+}
+
+test "gap is came less the calibrated said, with a width from separate hands" {
+    let two: Vec<svan.sim.knowledge.Known> = [case_(1, 2, 3, 100.0, 40.0), case_(2, 2, 3, 100.0, 60.0)]
+    let g = gap(two, [1.0, 1.0, 0.5, 1.0])
+    assert g.count == 2 && std.f64.abs(g.mean) < 1e-9
+    assert std.f64.abs(g.half - 19.6) < 1e-6
+    let none: Vec<svan.sim.knowledge.Known> = []
+    assert gap(none, [1.0; 4]).count == 0
+}
+
+test "flips only when the shrunk best raise falls under the best other move" {
+    let line = "{\"think\":{\"move\":\"raise 40\",\"options\":[[\"fold\",0,1],[\"call\",80,2],[\"raise 40\",100,3]]}}"
+    let t = match think_of(line) { .Some(t) => t, .None => return }
+    assert flips(t, 0.75) == .Some(true)
+    assert flips(t, 0.9) == .Some(false)
+    let w = match think_of("{\"think\":{\"move\":\"call\",\"options\":[[\"call\",80,2]]}}") { .Some(t) => t, .None => return }
+    assert flips(w, 0.5) == .None
+}
+
+priv fn case_spot_(at: i64, street: u64, said: f64, got: f64, kinds: Vec<str>) -> svan.sim.knowledge.Known {
+    svan.sim.knowledge.Known {
+        id: "h$at", at, bot: "b", version: "", against: "", kinds: kinds.clone(), place: "BTN", street, did: 3,
+        players: 2, deep: 100.0, pot: 100, price: 0, added: 50, win: 0.5, said, got, lead: 0.0,
+    }
+}
+
+test "targeted factors use only their own spot before the split" {
+    let all: Vec<svan.sim.knowledge.Known> = [
+        case_spot_(1, 1, 100.0, 50.0, ["300 big blinds and more, raise"]),
+        case_spot_(2, 1, 100.0, 80.0, ["river, bluff"]),
+        case_spot_(3, 1, 100.0, 100.0, ["dry board, raise"]),
+        case_spot_(20, 1, 100.0, 0.0, ["300 big blinds and more, raise"]),
+    ]
+    let tf = factors_targeted(all, 10)
+    assert std.f64.abs(tf.deep[1] - 0.5) < 1e-9
+    assert std.f64.abs(tf.bluff[1] - 0.8) < 1e-9
+    assert std.f64.abs(tf.global[1] - 230.0 / 300.0) < 1e-9
+    assert std.f64.abs(tf.deep[0] - 1.0) < 1e-9
+}
+
+test "targeted spot/street with no pre-split raise falls back to global" {
+    let all: Vec<svan.sim.knowledge.Known> = [
+        case_spot_(1, 0, 100.0, 50.0, ["dry board, raise"]),
+        case_spot_(2, 1, 100.0, 80.0, ["300 big blinds and more, raise"]),
+        case_spot_(3, 1, 100.0, 20.0, ["river, bluff"]),
+    ]
+    let tf = factors_targeted(all, 10)
+    assert std.f64.abs(tf.global[0] - 0.5) < 1e-9
+    assert std.f64.abs(tf.deep[0] - 0.5) < 1e-9
+    assert std.f64.abs(tf.bluff[0] - 0.5) < 1e-9
+    assert std.f64.abs(tf.deep[1] - 0.8) < 1e-9
+    assert std.f64.abs(tf.bluff[1] - 0.2) < 1e-9
+}
+
+test "factor_for_spot keeps other spots on the global factor" {
+    let tf = TargetFactors { global: [1.0, 2.0, 3.0, 4.0], deep: [5.0, 6.0, 7.0, 8.0], bluff: [9.0, 10.0, 11.0, 12.0] }
+    let d = factor_for_spot("300 big blinds and more, raise", tf.global, tf)
+    assert d[0] == 5.0 && d[3] == 8.0
+    let b = factor_for_spot("river, bluff", tf.global, tf)
+    assert b[0] == 9.0 && b[3] == 12.0
+    let o = factor_for_spot("river, value bet", tf.global, tf)
+    assert o[0] == 1.0 && o[3] == 4.0
+    let both_first = first_targeted_factor(["river, value bet", "300 big blinds and more, raise"], tf.global, tf)
+    assert both_first[0] == 5.0
+    let bluff_first = first_targeted_factor(["river, bluff", "river, value bet"], tf.global, tf)
+    assert bluff_first[3] == 12.0
+    let none = first_targeted_factor(["river, value bet"], tf.global, tf)
+    assert none[1] == 2.0
+}
+
+test "count_flips attributes targeted and global flips per spot" {
+    let line = "{\"think\":{\"move\":\"raise 100\",\"options\":[[\"fold\",0,0],[\"call\",200,5],[\"raise 100\",300,6],[\"raise 150\",250,7]]}}"
+    let t = match think_of(line) { .Some(t) => t, .None => return }
+    let deep1 = (case_spot_(2_000_000_000_020, 3, 100.0, 200.0, ["300 big blinds and more, raise"]), t.clone())
+    let bluff1 = (case_spot_(2_000_000_000_021, 3, 100.0, 200.0, ["river, bluff"]), t.clone())
+    let both = (case_spot_(2_000_000_000_022, 3, 100.0, 200.0, ["300 big blinds and more, raise", "river, bluff"]), t.clone())
+    let pairs: Vec<(svan.sim.knowledge.Known, Think)> = []
+    pairs.push(deep1)
+    pairs.push(bluff1)
+    pairs.push(both)
+    let tf = TargetFactors { global: [1.0, 1.0, 1.0, 1.0], deep: [1.0, 1.0, 1.0, 0.5], bluff: [1.0, 1.0, 1.0, 0.9] }
+    let (counts, overall) = count_flips(pairs, tf.global, tf)
+    let d = counts.lookup("300 big blinds and more, raise") ?? FlipCount { raises: 0, changed: 0 }
+    assert d.raises == 2 && d.changed == 2
+    let b = counts.lookup("river, bluff") ?? FlipCount { raises: 0, changed: 0 }
+    assert b.raises == 2 && b.changed == 0
+    assert overall.raises == 3 && overall.changed == 2
+}
+
+test "gate needs both spots short and a 10% share" {
+    let short = Gap { count: 10, mean: -100.0, half: 10.0 }
+    let clear = Gap { count: 10, mean: 100.0, half: 10.0 }
+    assert gate_warranted(short, short, 100, 20)
+    assert !gate_warranted(short, clear, 100, 20)
+    assert !gate_warranted(short, short, 100, 5)
+    assert !gate_warranted(Gap { count: 0, mean: 0.0, half: 0.0 }, Gap { count: 0, mean: 0.0, half: 0.0 }, 0, 0)
+}
+
+test "parse_args accepts documented global and targeted forms" {
+    match parse_args([]) { .None => {}, .Some(_) => assert false }
+    match parse_args(["--targeted"]) { .None => {}, .Some(_) => assert false }
+    match parse_args(["--targeted", "logs"]) { .None => {}, .Some(_) => assert false }
+    match parse_args(["logs"]) { .None => {}, .Some(_) => assert false }
+    match parse_args(["", "BotA"]) { .None => {}, .Some(_) => assert false }
+    match parse_args(["logs", "BotA", "BotB"]) {
+        .Some(p) => assert !p.targeted && p.folder == "logs" && p.names.len() == 2 && p.names[0] == "bota" && p.names[1] == "botb",
+        .None => assert false,
+    }
+    match parse_args(["--targeted", "logs", "BotA"]) {
+        .Some(p) => assert p.targeted && p.folder == "logs" && p.names.len() == 1 && p.names[0] == "bota",
+        .None => assert false,
+    }
+}

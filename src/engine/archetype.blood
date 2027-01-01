@@ -1,0 +1,208 @@
+/// Population intelligence and dynamic Bayesian archetype mixture (V15.0.10 M2, TKT-0190 C3).
+/// Replaces the disconnected static priors in `src/book/prior.blood` with a sample-size-aware
+/// posterior over six canonical OpenPoker archetypes, computed from all 26 `Stats` habits
+/// (including the 8 v2 context habits: OPEN_EP/LP, RERAISE_EP/LP, CBET, CHECK_RAISE, OVERBET,
+/// SHOW_STRENGTH). Produces a hierarchical prior `Lean` that backs individual `Lean` posteriors
+/// when per-spot observations are thin, and smoothly yields as individual evidence accumulates.
+namespace svan.engine
+
+pub const ARCHETYPES: u64 = 6
+pub const ARCH_TIGHT_REG: u64 = 0
+pub const ARCH_LOOSE_STATION: u64 = 1
+pub const ARCH_MANIAC_LAG: u64 = 2
+pub const ARCH_NIT_ROCK: u64 = 3
+pub const ARCH_TRAPPER: u64 = 4
+pub const ARCH_SHORT_SHOVER: u64 = 5
+
+pub const ARCH_NAMES: [str; 6] = ["tight_reg", "loose_station", "maniac_lag", "nit_rock", "trapper", "short_shover"]
+
+/// Population priors calibrated from Season 19-20 OpenPoker field distribution.
+const ARCH_PRIOR: [f32; 6] = [0.22, 0.24, 0.16, 0.18, 0.08, 0.12]
+
+/// Diagnostic habits used to score each archetype (14 habits spanning core + v2 context).
+const DIAG_COUNT: u64 = 14
+const DIAG_HABITS: [u64; 14] = [
+    ENTER, OPEN, COLD_CALL, RERAISE, FOLD_TO_RERAISE,
+    BET_FLOP, FOLD_FLOP, RAISE_POST, FOLD_BIG, FOLD_SMALL,
+    SHOVE, CBET, CHECK_RAISE, SHOW_STRENGTH,
+]
+
+/// Expected habit probabilities theta[archetype][diag_idx] for each of the 6 archetypes.
+/// Columns: ENTER, OPEN, COLD_CALL, RERAISE, FOLD_3B, BET_FLOP, FOLD_FLOP, RAISE_POST,
+///          FOLD_BIG, FOLD_SMALL, SHOVE, CBET, CHECK_RAISE, SHOW_STRENGTH.
+const ARCH_THETA: [[f32; 14]; 6] = [
+    // 0: TightReg — disciplined VPIP, strong position/cbet, folds vs overbets, solid showdowns
+    [0.36, 0.25, 0.22, 0.08, 0.48, 0.28, 0.48, 0.16, 0.68, 0.34, 0.08, 0.42, 0.14, 0.56],
+    // 1: LooseStation — high VPIP/cold-call, rarely folds, passive postflop, weak showdowns
+    [0.68, 0.18, 0.58, 0.03, 0.25, 0.15, 0.22, 0.07, 0.30, 0.14, 0.06, 0.18, 0.06, 0.41],
+    // 2: ManiacLAG — very high VPIP/open/3bet/bet/raise/shove, low fold, wide showdowns
+    [0.72, 0.48, 0.36, 0.22, 0.28, 0.52, 0.28, 0.34, 0.36, 0.18, 0.28, 0.62, 0.28, 0.39],
+    // 3: NitRock — very tight preflop, high fold-to-bet/big, strong showdowns
+    [0.20, 0.14, 0.12, 0.03, 0.72, 0.16, 0.64, 0.08, 0.80, 0.48, 0.04, 0.24, 0.08, 0.65],
+    // 4: Trapper — moderate VPIP, low flop c-bet, high check-raise, very strong showdowns
+    [0.38, 0.20, 0.30, 0.05, 0.42, 0.12, 0.36, 0.28, 0.50, 0.22, 0.07, 0.16, 0.34, 0.63],
+    // 5: ShortShover — high shove/open-shove, low fold to big bets, aggressive preflop
+    [0.54, 0.34, 0.24, 0.16, 0.30, 0.30, 0.34, 0.20, 0.34, 0.24, 0.36, 0.36, 0.16, 0.46],
+]
+
+/// Tempering factor for correlated within-hand habit counts so posteriors stay calibrated.
+const TEMPER: f32 = 0.25
+/// Cap effective observations per diagnostic habit so one high-volume habit cannot dominate.
+const HABIT_CAP: f32 = 40.0
+/// Natural log of ARCHETYPES (6).
+const LN_ARCH: f32 = 1.7917595
+/// Hierarchical prior pseudo-evidence weight when archetype confidence is 1.0.
+const HIER_PRIOR_STRENGTH: f32 = 2.0
+/// Minimum observed hands before archetype confidence activates for hierarchical shrinkage.
+pub const MIN_ARCH_HANDS: f32 = 10.0
+/// Minimum total diagnostic habit observations before archetype confidence activates.
+pub const MIN_ARCH_OBS: f32 = 12.0
+
+/// Bayesian posterior over the six field archetypes for one opponent.
+@derive(Copy, Show)
+pub struct ArchetypePost {
+    pub weights: [f32; 6]
+    pub dominant: u64
+    /// Normalized Shannon entropy in [0, 1] (0 = certain, 1 = uniform).
+    pub entropy: f32
+    /// Sample-aware archetype confidence in [0, 1].
+    pub confidence: f32
+}
+
+pub fn ArchetypePost.prior() -> ArchetypePost {
+    let post = ArchetypePost { weights: ARCH_PRIOR, dominant: ARCH_LOOSE_STATION, entropy: 1.0, confidence: 0.0 }
+    post.entropy = normalized_entropy(post.weights)
+    post
+}
+
+priv fn normalized_entropy(w: [f32; 6]) -> f32 {
+    let h: f32 = 0.0
+    for k in 0..ARCHETYPES {
+        let p = w[k]
+        if p > 1.0e-7 { h -= p * std.f32.ln(p) }
+    }
+    std.f32.clamp(h / LN_ARCH, 0.0, 1.0)
+}
+
+/// Computes the tempered Bayesian posterior over the 6 archetypes from observed `Stats`.
+/// Pure, zero-allocation, deterministic, and safe on empty or non-finite inputs.
+pub fn ArchetypePost.of(s: Stats) -> ArchetypePost {
+    let logp: [f32; 6] = [0.0f32; 6]
+    let total_obs: f32 = 0.0
+    for k in 0..ARCHETYPES {
+        logp[k] = std.f32.ln(std.f32.max(ARCH_PRIOR[k], 1.0e-6))
+    }
+    for d in 0..DIAG_COUNT {
+        let hb = DIAG_HABITS[d]
+        let raw_had = s.had[hb]
+        let raw_hit = s.hit[hb]
+        if !std.f32.is_finite(raw_had) || !std.f32.is_finite(raw_hit) || raw_had <= 0.0 { continue }
+        let scale: f32 = if raw_had > HABIT_CAP { HABIT_CAP / raw_had } else { 1.0 }
+        let had = raw_had * scale
+        let hit = std.f32.clamp(raw_hit * scale, 0.0, had)
+        let miss = std.f32.max(had - hit, 0.0)
+        total_obs += had
+        for k in 0..ARCHETYPES {
+            let p = std.f32.clamp(ARCH_THETA[k][d], 0.02, 0.98)
+            logp[k] += TEMPER * (hit * std.f32.ln(p) + miss * std.f32.ln(1.0 - p))
+        }
+    }
+    if total_obs <= 0.0 { return ArchetypePost.prior() }
+    let best_lp = logp[0]
+    for k in 1..ARCHETYPES { if logp[k] > best_lp { best_lp = logp[k] } }
+    let w: [f32; 6] = [0.0f32; 6]
+    let sum: f32 = 0.0
+    for k in 0..ARCHETYPES {
+        let v = std.f32.exp(std.f32.clamp(logp[k] - best_lp, -30.0, 0.0))
+        w[k] = v
+        sum += v
+    }
+    let dominant: u64 = 0
+    if sum > 0.0 {
+        for k in 0..ARCHETYPES {
+            w[k] = w[k] / sum
+            if w[k] > w[dominant] { dominant = k }
+        }
+    } else {
+        return ArchetypePost.prior()
+    }
+    let ent = normalized_entropy(w)
+    let hands = if std.f32.is_finite(s.hands) && s.hands > 0.0 { s.hands } else { 0.0 }
+    let over_obs = total_obs - MIN_ARCH_OBS
+    let sample_w = if hands >= MIN_ARCH_HANDS && over_obs > 0.0 {
+        std.f32.clamp(over_obs / (over_obs + 20.0), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let confidence = std.f32.clamp((1.0 - ent) * sample_w, 0.0, 1.0)
+    ArchetypePost { weights: w, dominant, entropy: ent, confidence }
+}
+
+/// Canonical prior push deltas for each archetype across key behavioural axes:
+/// [0] fold_facing_bet, [1] raise_aggro, [2] bet_unopened, [3] shove_push, [4] strength_grow.
+const ARCH_PUSH: [[f32; 5]; 6] = [
+    // 0: TightReg — slightly tighter vs bets, disciplined raises, stronger value weighting
+    [ 0.12,  0.04,  0.06, -0.08,  0.14],
+    // 1: LooseStation — folds far less, rarely raises, calls wide
+    [-0.52, -0.30, -0.18, -0.15, -0.18],
+    // 2: ManiacLAG — folds less, raises/bets/shoves much more, weaker range on raises
+    [-0.28,  0.48,  0.42,  0.38, -0.30],
+    // 3: NitRock — folds much more, raises/bets less, very strong value range
+    [ 0.54, -0.28, -0.25, -0.24,  0.36],
+    // 4: Trapper — low flop/turn aggression, higher strength-grow on raises, low fold-small
+    [-0.12, -0.16, -0.26, -0.10,  0.32],
+    // 5: ShortShover — strong shove push, lower fold vs big bets, higher raise push
+    [-0.22,  0.22,  0.12,  0.55, -0.08],
+]
+
+/// Builds a hierarchical prior `Lean` as the posterior-weighted mixture of the 6 archetypes.
+pub fn ArchetypePost.prior_lean(a: ArchetypePost) -> Lean {
+    let fold_p: f32 = 0.0
+    let raise_p: f32 = 0.0
+    let bet_p: f32 = 0.0
+    let shove_p: f32 = 0.0
+    let grow_p: f32 = 0.0
+    for k in 0..ARCHETYPES {
+        let wk = a.weights[k]
+        fold_p += wk * ARCH_PUSH[k][0]
+        raise_p += wk * ARCH_PUSH[k][1]
+        bet_p += wk * ARCH_PUSH[k][2]
+        shove_p += wk * ARCH_PUSH[k][3]
+        grow_p += wk * ARCH_PUSH[k][4]
+    }
+    let out = Lean.new()
+    // Spot 0 (preflop unraised), 1 (preflop raised), 2 (postflop free to bet), 3 (postflop facing bet).
+    // Actions: 0 fold, 1 check/call, 2..8 raises, 9 all-in, 10 (ACTIONS) shared raise push.
+    out.base[0 * PUSHES + ACTIONS] = bet_p * 0.5
+    out.base[0 * PUSHES + 9] = shove_p * 0.6
+    out.base[1 * PUSHES + 0] = fold_p * 0.7
+    out.base[1 * PUSHES + ACTIONS] = raise_p * 0.6
+    out.base[1 * PUSHES + 9] = shove_p * 0.7
+    out.grow[1 * PUSHES + ACTIONS] = grow_p * 0.5
+    out.base[2 * PUSHES + ACTIONS] = bet_p
+    out.base[2 * PUSHES + 9] = shove_p * 0.5
+    out.grow[2 * PUSHES + ACTIONS] = grow_p * 0.6
+    out.base[3 * PUSHES + 0] = fold_p
+    out.base[3 * PUSHES + ACTIONS] = raise_p
+    out.base[3 * PUSHES + 9] = shove_p * 0.6
+    out.grow[3 * PUSHES + ACTIONS] = grow_p * 0.7
+    out
+}
+
+/// Hierarchical Bayesian shrinkage: combines an opponent's individual `Lean` with their
+/// archetype posterior prior, weighted cell-by-cell by individual evidence (`base_sure`/`grow_sure`).
+/// When `a.confidence == 0` (brand new player), returns `l` unchanged.
+pub fn hierarchical_lean(l: Lean, a: ArchetypePost, shift: f32) -> Lean {
+    let shift_clamped = std.f32.clamp(shift, 0.0, 1.0)
+    let alpha = HIER_PRIOR_STRENGTH * std.f32.clamp(a.confidence, 0.0, 1.0) * (1.0 - 0.5 * shift_clamped)
+    if alpha <= 1.0e-5 { return l }
+    let prior = a.prior_lean()
+    let out = l.clone()
+    for i in 0..LEANS {
+        let bs = std.f32.max(l.base_sure[i], 0.0)
+        let gs = std.f32.max(l.grow_sure[i], 0.0)
+        out.base[i] = (bs * l.base[i] + alpha * prior.base[i]) / (bs + alpha)
+        out.grow[i] = (gs * l.grow[i] + alpha * prior.grow[i]) / (gs + alpha)
+    }
+    out
+}

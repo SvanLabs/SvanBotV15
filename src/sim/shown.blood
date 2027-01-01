@@ -11,7 +11,6 @@
 namespace svan.sim.shown
 
 /// One player who showed.
-@derive(Copy)
 pub struct Seen {
     /// Hand number, so that players of one hand count as one piece of evidence.
     pub hand: u64
@@ -158,13 +157,13 @@ pub fn report(all: Vec<Seen>) -> str {
     let did: [str; 4] = ["checked it down", "called last", "bet or raised last", "all-in last"]
     for d in 0u64..4u64 {
         let some: Vec<Seen> = []
-        for s in all { if s.did == d { some.push(s) } }
+        for s in all { if s.did == d { some.push(s.clone()) } }
         out.push(row(did[d], some))
     }
     let streets: [str; 4] = ["before the flop", "on the flop", "on the turn", "on the river"]
     for t in 0u64..4u64 { for raised in [false, true] {
         let some: Vec<Seen> = []
-        for s in all { if s.street == t && s.did > 0 && (s.did >= 2) == raised { some.push(s) } }
+        for s in all { if s.street == t && s.did > 0 && (s.did >= 2) == raised { some.push(s.clone()) } }
         let how: str = if raised { "raise" } else { "call" }
         out.push(row("last $how ${streets[t]}", some))
     } }
@@ -172,7 +171,7 @@ pub fn report(all: Vec<Seen>) -> str {
     let sizes: [str; 4] = ["up to half the pot", "half to one pot", "one to two pots", "over two pots"]
     for raised in [false, true] { for i in 0u64..4u64 {
         let some: Vec<Seen> = []
-        for s in all { if s.street > 0 && s.did > 0 && (s.did >= 2) == raised && s.size > edges[i] && s.size <= edges[i + 1] { some.push(s) } }
+        for s in all { if s.street > 0 && s.did > 0 && (s.did >= 2) == raised && s.size > edges[i] && s.size <= edges[i + 1] { some.push(s.clone()) } }
         let how: str = if raised { "raised" } else { "called" }
         out.push(row("$how ${sizes[i]} after the flop", some))
     } }
@@ -195,7 +194,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let last = std.num.parse_u64(args[2]) ?? 4000
     let ours: Vec<str> = []
     for i in 3..args.len() { ours.push(std.text.lower(args[i])) }
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let book = svan.engine.Book.new()
     let cases: Vec<Case> = []
     for x in 0..hands.len() {
@@ -215,6 +214,6 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
     let jobs: Vec<u64> = []
     for i in 0..cases.len() { jobs.push(i) }
     let all: Vec<Seen> = []
-    for v in std.tasks.par_map_dynamic(jobs, 4, { i => study(b, cases[i], i, ours) }) { for s in v { all.push(s) } }
+    for v in std.tasks.par_map_dynamic(jobs, 4, { i => study(b, cases[i], i, ours) }) { for s in v { all.push(s.clone()) } }
     std.sys.Stdio.write_out("${hands.len()} hands, ${cases.len()} showdowns among the last $last\n${report(all)}")?
 }

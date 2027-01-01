@@ -55,9 +55,9 @@ fn worth(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, t: svan.engine.T
     let i = g.t.actor
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
-    let curve = own.run(svan.engine.inputs(g, k.view, svan.engine.company(g.t, k.looks, i)), mut h1, mut h2)
+    let curve = own.run(svan.engine.inputs(g, k.view, svan.engine.company(g.t, k.looks, i), b.pos_fix), mut h1, mut h2)
     let hold = svan.engine.traits(g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
-    let p = svan.engine.choose(curve, hold, t.facing, g.t.can_raise())
+    let p = svan.engine.choose(curve, hold, svan.engine.Allowed { can_fold: t.facing, can_raise: g.t.can_raise() })
     let sum: f32 = p[1] * t.chips[1]
     for a in 2..svan.engine.ACTIONS {
         if p[a] == 0.0 { continue }

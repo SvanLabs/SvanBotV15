@@ -8,7 +8,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
     let book = svan.engine.Book.new()
     for h in hands { book.learn(h) }

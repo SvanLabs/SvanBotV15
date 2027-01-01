@@ -59,9 +59,9 @@ pub struct Summary {
 }
 
 /// Adds probability mass `w` to action `a`, redirecting illegal fold/raise to passive (1).
-fn add_act(mut p: [f32; 10], a: u64, w: f32, can_fold: bool, can_raise: bool) {
+fn add_act(mut p: [f32; 10], a: u64, w: f32, allowed: svan.engine.Allowed) {
     if w <= 0.0 { return }
-    let idx = if a == 0 && !can_fold { 1 } else if a >= 2 && !can_raise { 1 } else if a < 10 { a } else { 1 }
+    let idx = if a == 0 && !allowed.can_fold { 1 } else if a >= 2 && !allowed.can_raise { 1 } else if a < 10 { a } else { 1 }
     p[idx] += w
 }
 
@@ -108,43 +108,44 @@ fn balanced_preflop(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos)
     let pos = pos_from_button(t)
     let can_fold = t.to_call() > 0
     let can_raise = t.can_raise()
+    let legal = svan.engine.Allowed { can_fold, can_raise }
     let blocker = hi == 12 || suited
     if t.raises == 0 {
         let w = open_width(pos)
         if t.limpers > 0 {
-            if u >= 0.76 { add_act(mut p, 6, 1.0, can_fold, can_raise) }
-            else if u >= 0.46 || (pos == 2 && !can_fold) { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-            else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+            if u >= 0.76 { add_act(mut p, 6, 1.0, legal) }
+            else if u >= 0.46 || (pos == 2 && !can_fold) { add_act(mut p, 1, 1.0, legal) }
+            else { add_act(mut p, 0, 1.0, legal) }
             return normalize(p)
         }
         if u >= 1.0 - w {
-            add_act(mut p, if pos == 1 { 6 } else { 5 }, 0.90, can_fold, can_raise)
-            add_act(mut p, 1, 0.10, can_fold, can_raise)
+            add_act(mut p, if pos == 1 { 6 } else { 5 }, 0.90, legal)
+            add_act(mut p, 1, 0.10, legal)
         } else if pos == 1 && u >= 0.48 {
-            add_act(mut p, 1, 0.50, can_fold, can_raise)
-            add_act(mut p, 0, 0.50, can_fold, can_raise)
+            add_act(mut p, 1, 0.50, legal)
+            add_act(mut p, 0, 0.50, legal)
         } else {
-            add_act(mut p, 0, 1.0, can_fold, can_raise)
+            add_act(mut p, 0, 1.0, legal)
         }
         return normalize(p)
     }
     if t.raises == 1 {
         let polar_bluff = u >= 0.78 && u < 0.82 && blocker
         let defend = if pos == 2 { 0.45 } else if pos == 0 { 0.65 } else { 0.72 }
-        if u >= 0.94 { add_act(mut p, 6, 1.0, can_fold, can_raise) }
+        if u >= 0.94 { add_act(mut p, 6, 1.0, legal) }
         else if polar_bluff {
-            add_act(mut p, 6, 0.55, can_fold, can_raise)
-            add_act(mut p, 1, 0.45, can_fold, can_raise)
-        } else if u >= defend { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-        else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+            add_act(mut p, 6, 0.55, legal)
+            add_act(mut p, 1, 0.45, legal)
+        } else if u >= defend { add_act(mut p, 1, 1.0, legal) }
+        else { add_act(mut p, 0, 1.0, legal) }
         return normalize(p)
     }
-    if u >= 0.975 { add_act(mut p, 7, 1.0, can_fold, can_raise) }
+    if u >= 0.975 { add_act(mut p, 7, 1.0, legal) }
     else if u >= 0.84 && hi == 12 {
-        add_act(mut p, 7, 0.20, can_fold, can_raise)
-        add_act(mut p, 1, 0.80, can_fold, can_raise)
-    } else if u >= 0.86 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+        add_act(mut p, 7, 0.20, legal)
+        add_act(mut p, 1, 0.80, legal)
+    } else if u >= 0.86 { add_act(mut p, 1, 1.0, legal) }
+    else { add_act(mut p, 0, 1.0, legal) }
     normalize(p)
 }
 
@@ -159,19 +160,20 @@ fn balanced_postflop(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos
     let pot = std.f32.max(t.pot.to_f32(), 1.0)
     let can_fold = call > 0.0
     let can_raise = t.can_raise()
+    let legal = svan.engine.Allowed { can_fold, can_raise }
     let size_idx: u64 = if t.street == 3 { 6 } else if t.street == 2 { 5 } else { 4 }
     let bet_frac: f32 = if size_idx == 6 { 0.95 } else if size_idx == 5 { 0.67 } else { 0.50 }
     if !can_fold {
         let value_cut: f32 = if t.street == 3 { 0.80 } else { 0.74 }
         let bluff_ratio = bet_frac / (1.0 + bet_frac)
         if u >= value_cut {
-            add_act(mut p, size_idx, 0.80, can_fold, can_raise)
-            add_act(mut p, 1, 0.20, can_fold, can_raise)
+            add_act(mut p, size_idx, 0.80, legal)
+            add_act(mut p, 1, 0.20, legal)
         } else if draw >= 0.10 || (hi == 12 && u < 0.40) {
-            add_act(mut p, size_idx, bluff_ratio, can_fold, can_raise)
-            add_act(mut p, 1, 1.0 - bluff_ratio, can_fold, can_raise)
+            add_act(mut p, size_idx, bluff_ratio, legal)
+            add_act(mut p, 1, 1.0 - bluff_ratio, legal)
         } else {
-            add_act(mut p, 1, 1.0, can_fold, can_raise)
+            add_act(mut p, 1, 1.0, legal)
         }
         return normalize(p)
     }
@@ -179,15 +181,15 @@ fn balanced_postflop(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos
     let again = t.raises.to_f32() * 0.04
     let defend_cut = std.f32.min(1.0 - mdf + again, 0.96)
     if u >= 0.92 && t.raises < 3 {
-        add_act(mut p, size_idx, 0.75, can_fold, can_raise)
-        add_act(mut p, 1, 0.25, can_fold, can_raise)
+        add_act(mut p, size_idx, 0.75, legal)
+        add_act(mut p, 1, 0.25, legal)
     } else if draw >= 0.12 && t.street < 3 && t.raises < 2 {
-        add_act(mut p, size_idx, 0.35, can_fold, can_raise)
-        add_act(mut p, 1, 0.65, can_fold, can_raise)
+        add_act(mut p, size_idx, 0.35, legal)
+        add_act(mut p, 1, 0.65, legal)
     } else if u >= defend_cut {
-        add_act(mut p, 1, 1.0, can_fold, can_raise)
+        add_act(mut p, 1, 1.0, legal)
     } else {
-        add_act(mut p, 0, 1.0, can_fold, can_raise)
+        add_act(mut p, 0, 1.0, legal)
     }
     normalize(p)
 }
@@ -204,25 +206,26 @@ fn maniac_probs(k: svan.engine.Track, hand: u64) -> [f32; 10] {
     let u = k.now[hand]
     let can_fold = t.to_call() > 0
     let can_raise = t.can_raise()
+    let legal = svan.engine.Allowed { can_fold, can_raise }
     if t.street == 0 {
         let cut: f32 = if t.raises == 0 { 0.40 } else if t.raises == 1 { 0.75 } else { 0.85 }
         if u >= cut {
-            add_act(mut p, 9, 0.06, can_fold, can_raise)
-            add_act(mut p, 7, 0.44, can_fold, can_raise)
-            add_act(mut p, 6, 0.50, can_fold, can_raise)
-        } else if u >= 0.28 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-        else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+            add_act(mut p, 9, 0.06, legal)
+            add_act(mut p, 7, 0.44, legal)
+            add_act(mut p, 6, 0.50, legal)
+        } else if u >= 0.28 { add_act(mut p, 1, 1.0, legal) }
+        else { add_act(mut p, 0, 1.0, legal) }
         return normalize(p)
     }
     if u >= 0.55 && t.raises < 3 {
-        add_act(mut p, 9, 0.06, can_fold, can_raise)
-        add_act(mut p, 7, 0.44, can_fold, can_raise)
-        add_act(mut p, 6, 0.50, can_fold, can_raise)
+        add_act(mut p, 9, 0.06, legal)
+        add_act(mut p, 7, 0.44, legal)
+        add_act(mut p, 6, 0.50, legal)
     } else if !can_fold {
-        add_act(mut p, 6, 0.35, can_fold, can_raise)
-        add_act(mut p, 1, 0.65, can_fold, can_raise)
-    } else if u >= 0.30 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+        add_act(mut p, 6, 0.35, legal)
+        add_act(mut p, 1, 0.65, legal)
+    } else if u >= 0.30 { add_act(mut p, 1, 1.0, legal) }
+    else { add_act(mut p, 0, 1.0, legal) }
     normalize(p)
 }
 
@@ -231,14 +234,15 @@ fn trapper_probs(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) ->
     let u = k.now[hand]
     let can_fold = t.to_call() > 0
     let can_raise = t.can_raise()
+    let legal = svan.engine.Allowed { can_fold, can_raise }
     if (t.street == 1 || t.street == 2) && u >= 0.90 {
         let p: [f32; 10] = [0.0f32; 10]
-        add_act(mut p, 1, 1.0, can_fold, can_raise)
+        add_act(mut p, 1, 1.0, legal)
         return normalize(p)
     }
     if t.street == 3 && u >= 0.85 {
         let p: [f32; 10] = [0.0f32; 10]
-        add_act(mut p, 7, 1.0, can_fold, can_raise)
+        add_act(mut p, 7, 1.0, legal)
         return normalize(p)
     }
     balanced_probs(k, hand, combos)
@@ -252,27 +256,28 @@ fn folder_probs(k: svan.engine.Track, hand: u64) -> [f32; 10] {
     let bb = std.num.max(t.big_blind, 1)
     let can_fold = call > 0
     let can_raise = t.can_raise()
+    let legal = svan.engine.Allowed { can_fold, can_raise }
     if t.street == 0 && !can_fold {
-        add_act(mut p, 1, 1.0, can_fold, can_raise)
+        add_act(mut p, 1, 1.0, legal)
         return normalize(p)
     }
     if t.street == 0 && call <= bb {
-        if u >= 0.18 { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-        else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+        if u >= 0.18 { add_act(mut p, 1, 1.0, legal) }
+        else { add_act(mut p, 0, 1.0, legal) }
         return normalize(p)
     }
     if !can_fold {
         if u >= 0.95 {
-            add_act(mut p, 4, 0.30, can_fold, can_raise)
-            add_act(mut p, 1, 0.70, can_fold, can_raise)
-        } else { add_act(mut p, 1, 1.0, can_fold, can_raise) }
+            add_act(mut p, 4, 0.30, legal)
+            add_act(mut p, 1, 0.70, legal)
+        } else { add_act(mut p, 1, 1.0, legal) }
         return normalize(p)
     }
     // Folds 60% vs small bets, 75% vs medium, 90% vs >120bb/>250bb pressure.
     let big_pot = t.high > 120 * bb || call > 120 * bb
     let fold_cut: f32 = if big_pot { 0.90 } else if call > bb * 6 { 0.75 } else { 0.60 }
-    if u >= fold_cut { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+    if u >= fold_cut { add_act(mut p, 1, 1.0, legal) }
+    else { add_act(mut p, 0, 1.0, legal) }
     normalize(p)
 }
 
@@ -282,14 +287,15 @@ fn caller_probs(k: svan.engine.Track, hand: u64) -> [f32; 10] {
     let u = k.now[hand]
     let can_fold = t.to_call() > 0
     let can_raise = t.can_raise()
+    let legal = svan.engine.Allowed { can_fold, can_raise }
     if u >= 0.95 && t.raises < 2 {
-        add_act(mut p, 5, 0.85, can_fold, can_raise)
-        add_act(mut p, 1, 0.15, can_fold, can_raise)
+        add_act(mut p, 5, 0.85, legal)
+        add_act(mut p, 1, 0.15, legal)
         return normalize(p)
     }
     let stay: f32 = if t.street == 0 { 0.35 } else if t.to_call() > t.pot { 0.40 } else { 0.25 }
-    if !can_fold || u >= stay { add_act(mut p, 1, 1.0, can_fold, can_raise) }
-    else { add_act(mut p, 0, 1.0, can_fold, can_raise) }
+    if !can_fold || u >= stay { add_act(mut p, 1, 1.0, legal) }
+    else { add_act(mut p, 0, 1.0, legal) }
     normalize(p)
 }
 
@@ -299,12 +305,13 @@ fn punisher_probs(k: svan.engine.Track, hand: u64, combos: svan.engine.Combos) -
     let u = k.now[hand]
     let can_fold = t.to_call() > 0
     let can_raise = t.can_raise()
+    let legal = svan.engine.Allowed { can_fold, can_raise }
     if t.street == 0 && t.raises == 0 && t.limpers > 0 && u >= 0.50 {
-        add_act(mut p, 7, 1.0, can_fold, can_raise)
+        add_act(mut p, 7, 1.0, legal)
         return normalize(p)
     }
     if t.street == 0 && t.raises == 1 && u >= 0.86 {
-        add_act(mut p, 7, 1.0, can_fold, can_raise)
+        add_act(mut p, 7, 1.0, legal)
         return normalize(p)
     }
     balanced_probs(k, hand, combos)
@@ -328,9 +335,9 @@ fn champ_probs(b: svan.engine.Brain, k: svan.engine.Track, hand: u64, seat: u64)
         let h1: [f32; 64] = [0.0f32; 64]
         let h2: [f32; 48] = [0.0f32; 48]
         let look = svan.engine.company(k.g.t, k.looks, seat)
-        let curve = own.run(svan.engine.inputs(k.g, k.view, look), mut h1, mut h2)
+        let curve = own.run(svan.engine.inputs(k.g, k.view, look, b.pos_fix), mut h1, mut h2)
         let tr = svan.engine.traits(k.g.t.street, k.best[hand], k.now[hand], b.combos.a[hand], b.combos.b[hand])
-        return svan.engine.choose(curve, tr, k.g.t.to_call() > 0, k.g.t.can_raise())
+        return svan.engine.choose(curve, tr, svan.engine.Allowed { can_fold: k.g.t.to_call() > 0, can_raise: k.g.t.can_raise() })
     }
     svan.sim.arena.stand_in_probs(b, k, hand, k.push.view_of())
 }
@@ -533,20 +540,22 @@ fn print_row(name: str, r: FieldResult) needs { std.sys.Stdio } fails { std.sys.
     std.sys.Stdio.write_out(line)?
 }
 
-fn run_arena_field(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, all: [svan.sim.arena.Setup], crowd: svan.sim.arena.Crowd, effort: svan.engine.Effort, count: u64, seed_base: u64, a_atlas: bool, b_atlas: bool, f_atlas: bool, idx: svan.engine.AtlasIndex, raw: [u8]) -> FieldResult needs { std.tasks.Tasks } {
+fn run_arena_field(a: svan.engine.Brain, b: svan.engine.Brain, field: svan.engine.Brain, all: [svan.sim.arena.Setup], crowd: svan.sim.arena.Crowd, effort: svan.engine.Effort, count: u64, seed_base: u64, atlas: svan.sim.compare.Atlases, idx: svan.engine.AtlasIndex, raw: [u8]) -> FieldResult needs { std.tasks.Tasks } {
     let jobs: Vec<u64> = []
     for i in 0..count { jobs.push(seed_base + i) }
     let t0 = std.perf.now_ns()
     let diffs = std.tasks.par_map_dynamic(jobs, 8, { s =>
         let setup = all[s * 7919 % all.len()]
         let bb = std.f64.max(setup.t.big_blind.to_f64(), 1.0)
-        let d = svan.sim.compare.difference_aivat_on(a, b, field, setup, crowd, effort, effort, s, a_atlas, b_atlas, f_atlas, idx, raw, true, false)
+        let d = svan.sim.compare.difference_aivat_on(a, b, field, setup, crowd, effort, effort, s, atlas, idx, raw, svan.sim.compare.Controls { aivat: true, dup: false })
         (d.to_f64() * 100.0 / bb).to_f32()
     })
     judge_field(diffs, (std.perf.now_ns() - t0) / 1000000)
 }
 
-fn run_synth_field(a: svan.engine.Brain, b: svan.engine.Brain, mode: FieldMode, effort: svan.engine.Effort, count: u64, seed_base: u64, a_atlas: bool, b_atlas: bool, idx: svan.engine.AtlasIndex, raw: [u8]) -> FieldResult needs { std.tasks.Tasks } {
+fn run_synth_field(a: svan.engine.Brain, b: svan.engine.Brain, mode: FieldMode, effort: svan.engine.Effort, count: u64, seed_base: u64, atlas: svan.sim.compare.Atlases, idx: svan.engine.AtlasIndex, raw: [u8]) -> FieldResult needs { std.tasks.Tasks } {
+    let a_atlas = atlas.a
+    let b_atlas = atlas.b
     let jobs: Vec<u64> = []
     for i in 0..count { jobs.push(seed_base + i) }
     let t0 = std.perf.now_ns()
@@ -572,7 +581,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         std.sys.Stdio.write_out("usage: gauntlet <hands.jsonl> <build_a> <build_b> <rival.net> [seed] [scale] [live]\n")?
         return
     }
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let a = svan.sim.compare.build(args[1])?
     let b = svan.sim.compare.build(args[2])?
     if a.own.is_none() || b.own.is_none() {
@@ -596,11 +605,12 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         return
     }
     let t_all = std.perf.now_ns()
-    let r_real = run_arena_field(a, b, field, all, .Real, effort, scaled_count(BASE_REAL, scale), seed * 100000 + 10000, a_atlas, b_atlas, f_atlas, idx, raw)
-    let r_rules = run_arena_field(a, b, field, all, .Rules, effort, scaled_count(BASE_RULES, scale), seed * 100000 + 20000, a_atlas, b_atlas, f_atlas, idx, raw)
-    let r_bal = run_synth_field(a, b, .Balanced, effort, scaled_count(BASE_BALANCED, scale), seed * 100000 + 30000, a_atlas, b_atlas, idx, raw)
-    let r_hunt = run_synth_field(a, b, .Hunters, effort, scaled_count(BASE_HUNTERS, scale), seed * 100000 + 40000, a_atlas, b_atlas, idx, raw)
-    let r_champ = run_synth_field(a, b, .Champ, effort, scaled_count(BASE_CHAMP, scale), seed * 100000 + 50000, a_atlas, b_atlas, idx, raw)
+    let atlas = svan.sim.compare.Atlases { a: a_atlas, b: b_atlas, f: f_atlas }
+    let r_real = run_arena_field(a, b, field, all, .Real, effort, scaled_count(BASE_REAL, scale), seed * 100000 + 10000, atlas, idx, raw)
+    let r_rules = run_arena_field(a, b, field, all, .Rules, effort, scaled_count(BASE_RULES, scale), seed * 100000 + 20000, atlas, idx, raw)
+    let r_bal = run_synth_field(a, b, .Balanced, effort, scaled_count(BASE_BALANCED, scale), seed * 100000 + 30000, atlas, idx, raw)
+    let r_hunt = run_synth_field(a, b, .Hunters, effort, scaled_count(BASE_HUNTERS, scale), seed * 100000 + 40000, atlas, idx, raw)
+    let r_champ = run_synth_field(a, b, .Champ, effort, scaled_count(BASE_CHAMP, scale), seed * 100000 + 50000, atlas, idx, raw)
     let results: [FieldResult; 5] = [r_real, r_rules, r_bal, r_hunt, r_champ]
     let sum = summarize(results[0..5])
     let total_ms = (std.perf.now_ns() - t_all) / 1000000

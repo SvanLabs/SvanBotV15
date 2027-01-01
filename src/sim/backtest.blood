@@ -81,7 +81,7 @@ fn judge(b: svan.engine.Brain, h: Hand, looks: [[f32; 19]; 6]) -> Vec<Point> {
                 let folded: f32 = 0.0
                 let beat: f32 = 0.0
                 if did == 2 && k.g.t.live_count() == 2 {
-                    let next = k.g
+                    let next = k.g.clone()
                     next.raise_to(to)
                     let j = next.t.actor
                     if j < next.t.n {
@@ -96,7 +96,7 @@ fn judge(b: svan.engine.Brain, h: Hand, looks: [[f32; 19]; 6]) -> Vec<Point> {
                             if b.combos.mask[c] & (k.seen | b.combos.mask[hand]) != 0 { continue }
                             let w = k.weight[j * svan.engine.COMBOS + c]
                             let t = svan.engine.traits(k.g.t.street, k.best[c], k.now[c], b.combos.a[c], b.combos.b[c])
-                            let p = svan.engine.choose(curve, t, true, next.t.can_raise())
+                            let p = svan.engine.choose(curve, t, svan.engine.Allowed { can_fold: true, can_raise: next.t.can_raise() })
                             all += w
                             gone += w * p[0]
                             stay += w * p[1]
@@ -129,6 +129,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("Usage: backtest <hands.jsonl> <policy.net>\n")?
+        return
+    }
     let b = svan.sim.arena.load_brain(args[1])?
     let hands = load(std.sys.Fs.read(args[0])?)
     let book = svan.engine.Book.new()

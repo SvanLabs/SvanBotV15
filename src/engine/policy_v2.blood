@@ -1,0 +1,122 @@
+/// Versioned 80-input policy network (feature v2, TKT-0224).
+/// Shape: 80 -> 64 -> 48 -> 160 (same hidden widths as v1; 16,144 weights).
+/// Old 64-input `Policy` nets stay untouched and bit-identical.
+namespace svan.engine
+
+pub const IN_V2: u64 = 80
+pub const INPUT_VERSION_V2: u64 = 2
+const V2_PB1: u64 = 5120
+const V2_PW2: u64 = 5184
+const V2_PB2: u64 = 8256
+const V2_PW3: u64 = 8304
+const V2_PB3: u64 = 15984
+pub const POLICY_V2_WEIGHTS: u64 = 16144
+pub const POLICY_V2_HEADER: str = "svan policy v2 80 64 48 160"
+
+pub struct PolicyV2 {
+    pub w: Vec<f32>
+}
+
+pub fn PolicyV2.new(seed: u64) -> PolicyV2 {
+    let r = svan.poker.Rng.new(seed)
+    let w: Vec<f32> = Vec.with_capacity<f32>(POLICY_V2_WEIGHTS)
+    for i in 0..POLICY_V2_WEIGHTS {
+        let scale: f32 = if i < V2_PB1 { 0.2 } else if i < V2_PW2 { 0.0 } else if i < V2_PB2 { 0.2 }
+            else if i < V2_PW3 { 0.0 } else if i < V2_PB3 { 0.05 } else { 0.0 }
+        w.push((r.unit() * 2.0 - 1.0) * scale)
+    }
+    PolicyV2 { w: turned_v2(w, false) }
+}
+
+/// Function-preserving warm start from a v1 64-input `Policy`: copies all 15,120 v1 weights and
+/// leaves the 16 new input rows (64..80) at zero, so outputs are bit-identical on slot 0..64.
+pub fn PolicyV2.from_v1(v1: Policy) -> PolicyV2 {
+    let w: Vec<f32> = Vec.filled(POLICY_V2_WEIGHTS, 0.0f32)
+    for i in 0..PB1 { w[i] = v1.w[i] }
+    for i in 0..P1 { w[V2_PB1 + i] = v1.w[PB1 + i] }
+    let tail = POLICY_WEIGHTS - PW2
+    for i in 0..tail { w[V2_PW2 + i] = v1.w[PW2 + i] }
+    PolicyV2 { w }
+}
+
+fn turned_v2(w: Vec<f32>, back: bool) -> Vec<f32> {
+    let out = w.clone()
+    for r in 0..P2 + 1 {
+        let row = V2_PW3 + r * PO
+        for a in 0..ACTIONS {
+            for k in 0..TRAITS {
+                if back { out[row + a * TRAITS + k] = w[row + cell(a, k)] }
+                else { out[row + cell(a, k)] = w[row + a * TRAITS + k] }
+            }
+        }
+    }
+    out
+}
+
+/// Forward pass over an 80-input feature vector. Matches v1 bit-identically when created via
+/// `PolicyV2.from_v1` (rows 64..80 are zero).
+pub fn PolicyV2.run(net: PolicyV2, x: [f32; 80], mut h1: [f32; 64], mut h2: [f32; 48]) -> [f32; 192] {
+    let w = net.w.view_of()
+    let on0: [u8; 64] = [0u8; 64]
+    let c0: u64 = 0
+    for i in 0..IN {
+        on0[c0 & 63] = i.to_u8()
+        c0 += if x[i] != 0.0 { 1u64 } else { 0u64 }
+    }
+    rows64(w, V2_PB1, 0, P1, x, on0, c0, mut h1, 0)
+    // Add active v2 extension inputs (64..80) after the v1 core so v1 warm-starts stay bit-identical.
+    for i in IN..IN_V2 {
+        if x[i] != 0.0 { axpy(mut h1, 0, x[i], w, i * P1, P1) }
+    }
+    let on: [u8; 64] = [0u8; 64]
+    let count = firing(mut h1, mut on)
+    rows48(w, V2_PB2, V2_PW2, P2, h1, on, count, mut h2, 0)
+    count = firing(mut h2, mut on)
+    let out: [f32; 192] = [0.0f32; 192]
+    rows64(w, V2_PB3, V2_PW3, PO, h2, on, count, mut out, 0)
+    rows64(w, V2_PB3, V2_PW3, PO, h2, on, count, mut out, 64)
+    rows32(w, V2_PB3, V2_PW3, PO, h2, on, count, mut out, 128)
+    out
+}
+
+/// Adds the gradient of one 80-input situation to `g`.
+pub fn PolicyV2.learn(net: PolicyV2, x: [f32; 80], h1: [f32; 64], h2: [f32; 48], d3: [f32; 192], mut g: [f32]) {
+    let w = net.w.view_of()
+    let d2: [f32; 48] = [0.0f32; 48]
+    let d1: [f32; 64] = [0.0f32; 64]
+    axpy(mut g, V2_PB3, 1.0, d3, 0, PO)
+    for i in 0..P2 {
+        if h2[i] > 0.0 {
+            axpy(mut g, V2_PW3 + i * PO, h2[i], d3, 0, PO)
+            d2[i] = dot(d3, w, V2_PW3 + i * PO, PO)
+        }
+    }
+    axpy(mut g, V2_PB2, 1.0, d2, 0, P2)
+    for i in 0..P1 {
+        if h1[i] > 0.0 {
+            axpy(mut g, V2_PW2 + i * P2, h1[i], d2, 0, P2)
+            d1[i] = dot(d2, w, V2_PW2 + i * P2, P2)
+        }
+    }
+    axpy(mut g, V2_PB1, 1.0, d1, 0, P1)
+    for i in 0..IN_V2 { if x[i] != 0.0 { axpy(mut g, i * P1, x[i], d1, 0, P1) } }
+}
+
+pub fn PolicyV2.save(net: PolicyV2) -> str {
+    let out: str = "$POLICY_V2_HEADER\n"
+    for w in turned_v2(net.w, true) { out.push("$w\n") }
+    out
+}
+
+pub fn PolicyV2.load(text: str) -> Option<PolicyV2> {
+    let lines = text.lines()
+    if lines.len() != POLICY_V2_WEIGHTS + 1 { return .None }
+    if lines[0] != POLICY_V2_HEADER { return .None }
+    let parsed: Vec<f32> = Vec.with_capacity<f32>(POLICY_V2_WEIGHTS)
+    for i in 1..lines.len() {
+        let v = std.num.parse_f64(lines[i]) ?? std.f64.NAN
+        if !std.f32.is_finite(v.to_f32()) { return .None }
+        parsed.push(v.to_f32())
+    }
+    .Some(PolicyV2 { w: turned_v2(parsed, false) })
+}

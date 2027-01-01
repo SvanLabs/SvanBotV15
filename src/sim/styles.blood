@@ -8,7 +8,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let b = svan.sim.arena.load_brain(args[1])?
     let count = std.num.parse_u64(args[2]) ?? 1000
     let least = std.num.max(std.num.parse_u64(args[3]) ?? 200, 1)
@@ -31,7 +31,7 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
         let look = book.get(name).look()
         let won = std.tasks.par_map_dynamic(jobs, 16, { i =>
             let s = all[i * 7919 % all.len()]
-            let mine = svan.sim.arena.Setup { t: s.t, hero: s.hero, record: s.record, looks: s.looks }
+            let mine = svan.sim.arena.Setup { t: s.t, hero: s.hero, record: s.record, looks: s.looks, reads: s.reads }
             mine.looks[s.hero] = look
             svan.sim.arena.play(b, b, mine, .Old, .Real, effort, i)
         })

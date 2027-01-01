@@ -1,0 +1,125 @@
+/// Unified opponent belief contract (V15.0.10 M2): combines population archetype posterior,
+/// sample-size confidence, continuous nonstationarity (style-shift) detection, 6-net ensemble
+/// OOD disagreement, and centered key behavioural gaps into one auditable, zero-heap value.
+namespace svan.engine
+
+/// Standardized divergence score at or above which an opponent is flagged as style-shifting.
+pub const SHIFT_THRESHOLD: f32 = 0.55
+/// Minimum observed hands before exploitation trust activates above zero.
+pub const MIN_EXPLOIT_HANDS: f32 = 25.0
+/// Half-saturation hands above `MIN_EXPLOIT_HANDS` for the smooth warm-up ramp.
+const EXPLOIT_RAMP_HANDS: f32 = 25.0
+/// Recent-window observations required before shift detection activates.
+const SHIFT_MIN_RECENT: f32 = 6.0
+/// Habits monitored for mid-session style drift.
+const SHIFT_HABITS: [u64; 8] = [ENTER, OPEN, RERAISE, BET_FLOP, FOLD_FLOP, RAISE_POST, FOLD_BIG, SHOVE]
+
+/// Complete belief state for a single opponent seat.
+@derive(Show)
+pub struct OpponentBelief {
+    pub archetype: ArchetypePost
+    pub hands: f32
+    pub lean_evidence: f32
+    /// Smooth sample-size confidence in [0, 1].
+    pub sample_conf: f32
+    /// Continuous style-shift intensity in [0, 1].
+    pub shift_score: f32
+    pub shift_detected: bool
+    /// Mean L1 disagreement across the 6 opponent policy nets (0 = full agreement).
+    pub ood_spread: f32
+    /// Bounded exploitation trust scalar in [0, 1]; collapses toward 0 on thin data, shift, or OOD.
+    pub exploit_trust: f32
+    /// Centered behavioural deviations from field average (in [-1, 1]).
+    pub fold_big_gap: f32
+    pub fold_small_gap: f32
+    pub aggro_gap: f32
+    pub show_gap: f32
+}
+
+pub fn OpponentBelief.unknown() -> OpponentBelief {
+    OpponentBelief {
+        archetype: ArchetypePost.prior(),
+        hands: 0.0, lean_evidence: 0.0, sample_conf: 0.0,
+        shift_score: 0.0, shift_detected: false, ood_spread: 0.0, exploit_trust: 0.0,
+        fold_big_gap: 0.0, fold_small_gap: 0.0, aggro_gap: 0.0, show_gap: 0.0,
+    }
+}
+
+/// Computes a continuous style-shift score in [0, 1] by comparing recent EWMA habit counts
+/// (`hit_new`/`had_new`) against the player's longer-run rate across core aggression/fold habits.
+pub fn shift_score(s: Stats) -> f32 {
+    let best_z: f32 = 0.0
+    for hb in SHIFT_HABITS {
+        let n = s.had_new[hb]
+        if !std.f32.is_finite(n) || n < SHIFT_MIN_RECENT { continue }
+        let hit_n = s.hit_new[hb]
+        if !std.f32.is_finite(hit_n) { continue }
+        let recent = std.f32.clamp(hit_n / n, 0.0, 1.0)
+        let base = std.f32.clamp(s.rate(hb), 0.02, 0.98)
+        let se = std.f32.sqrt(base * (1.0 - base) / n)
+        if se > 1.0e-5 {
+            let z = std.f32.abs(recent - base) / se
+            if z > best_z { best_z = z }
+        }
+    }
+    // Map z-score smoothly: z <= 1.2 -> 0, z >= 3.2 -> 1.0.
+    std.f32.clamp((best_z - 1.2) / 2.0, 0.0, 1.0)
+}
+
+priv fn centered_gap(s: Stats, hb: u64) -> f32 {
+    let n = s.had[hb]
+    if !std.f32.is_finite(n) || n <= 0.0 { return 0.0 }
+    let w = n / (n + 10.0)
+    std.f32.clamp((s.rate(hb) - Stats.usual(hb)) * w, -1.0, 1.0)
+}
+
+priv fn trust_of(sample_conf: f32, entropy: f32, shift: f32, ood: f32) -> f32 {
+    let arch_factor = 1.0 - 0.45 * std.f32.clamp(entropy, 0.0, 1.0)
+    let shift_factor = 1.0 - std.f32.clamp(shift, 0.0, 1.0)
+    let ood_factor = 1.0 / (1.0 + std.f32.max(ood, 0.0) * 4.0)
+    std.f32.clamp(sample_conf * arch_factor * shift_factor * ood_factor, 0.0, 1.0)
+}
+
+/// Builds a unified `OpponentBelief` from `Stats` and `Lean` (prior to per-spot OOD spread).
+pub fn OpponentBelief.of(s: Stats, l: Lean) -> OpponentBelief {
+    let arch = ArchetypePost.of(s)
+    let hands = if std.f32.is_finite(s.hands) && s.hands > 0.0 { s.hands } else { 0.0 }
+    let ev = l.evidence()
+    let over = hands - MIN_EXPLOIT_HANDS
+    let sample_conf = if over > 0.0 { std.f32.clamp(over / (over + EXPLOIT_RAMP_HANDS), 0.0, 1.0) } else { 0.0 }
+    let sh = shift_score(s)
+    let fold_big_gap = centered_gap(s, FOLD_BIG)
+    let fold_small_gap = centered_gap(s, FOLD_SMALL)
+    let aggro_gap = std.f32.clamp(0.5 * centered_gap(s, BET_FLOP) + 0.5 * centered_gap(s, RAISE_POST), -1.0, 1.0)
+    let show_gap = centered_gap(s, SHOW_STRENGTH)
+    let trust = trust_of(sample_conf, arch.entropy, sh, 0.0)
+    OpponentBelief {
+        archetype: arch,
+        hands, lean_evidence: ev, sample_conf,
+        shift_score: sh, shift_detected: sh >= SHIFT_THRESHOLD,
+        ood_spread: 0.0, exploit_trust: trust,
+        fold_big_gap, fold_small_gap, aggro_gap, show_gap,
+    }
+}
+
+/// Builds an empty 6-seat belief array without requiring `Copy`.
+pub fn unknown_beliefs() -> [OpponentBelief; 6] {
+    [
+        OpponentBelief.unknown(), OpponentBelief.unknown(), OpponentBelief.unknown(),
+        OpponentBelief.unknown(), OpponentBelief.unknown(), OpponentBelief.unknown(),
+    ]
+}
+
+/// Updates an `OpponentBelief` with measured 6-net ensemble OOD disagreement for the current spot.
+pub fn OpponentBelief.with_spread(b: OpponentBelief, spread: f32) -> OpponentBelief {
+    let safe_ood = if std.f32.is_finite(spread) && spread > 0.0 { spread } else { 0.0 }
+    let trust = trust_of(b.sample_conf, b.archetype.entropy, b.shift_score, safe_ood)
+    OpponentBelief {
+        archetype: b.archetype,
+        hands: b.hands, lean_evidence: b.lean_evidence, sample_conf: b.sample_conf,
+        shift_score: b.shift_score, shift_detected: b.shift_detected,
+        ood_spread: safe_ood, exploit_trust: trust,
+        fold_big_gap: b.fold_big_gap, fold_small_gap: b.fold_small_gap,
+        aggro_gap: b.aggro_gap, show_gap: b.show_gap,
+    }
+}

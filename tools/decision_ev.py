@@ -39,11 +39,15 @@ def load_hands(data_dir):
                     rec = json.loads(line)
                 except ValueError:    # the last line of a copy may be cut
                     continue
-                hid = rec.get("id")
-                deal = rec.get("deal", {})
-                if hid is None or "btn" not in deal:
+                if not isinstance(rec, dict):
                     continue
-                out[hid] = (deal["btn"], [(s[0], s[1]) for s in deal.get("seats", [])])
+                hid = rec.get("id")
+                deal = rec.get("deal")
+                if hid is None or not isinstance(deal, dict) or "btn" not in deal:
+                    continue
+                seats = deal.get("seats")
+                rows = [(s[0], s[1]) for s in seats if isinstance(s, (list, tuple)) and len(s) >= 2] if isinstance(seats, list) else []
+                out[hid] = (deal["btn"], rows)
     return out
 
 
@@ -105,7 +109,7 @@ def decisions(paths):
                     rec = json.loads(line)
                 except ValueError:    # the last line of a copy may be cut
                     continue
-                if "think" in rec and rec["think"]:
+                if isinstance(rec, dict) and isinstance(rec.get("think"), dict) and rec["think"]:
                     yield rec
 
 
@@ -135,7 +139,17 @@ def summarize(rows):
 
 def option_values(think):
     """{label: (chips, error)} for the options of one decision."""
-    return {o[0]: (o[1], o[2]) for o in think.get("options", [])}
+    values = {}
+    opts = think.get("options")
+    if not isinstance(opts, list):
+        return values
+    for o in opts:
+        if isinstance(o, (list, tuple)) and len(o) >= 3 and isinstance(o[0], str):
+            try:
+                values[o[0]] = (float(o[1]), float(o[2]))
+            except (TypeError, ValueError):
+                continue
+    return values
 
 
 def margin_of(values, move):
@@ -162,7 +176,7 @@ def group_rows(args):
             found = margin_of(values, rec["think"].get("move", ""))
             if found is None:
                 continue
-            move = rec["think"]["move"]
+            move = rec["think"].get("move", "")
             hole = rec.get("hole", "")
             pos = "unknown"
             if rec.get("hand") in hands:

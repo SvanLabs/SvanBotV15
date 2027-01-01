@@ -186,6 +186,8 @@ struct Page {
 const SILENT_MS: i64 = 30_000
 /// Silent for this long, a bot is switched off: what its file says is history.
 const AWAY_MS: i64 = 600_000
+/// The largest Unix millisecond time a page can show.
+const VIEW_MOST_TIME_MS: i64 = 9_223_372_036_854
 
 /// Its chips by the venue's standings, if it is on them.
 priv fn standing(known: Known, name: str) -> Option<i64> {
@@ -197,6 +199,8 @@ priv fn standing(known: Known, name: str) -> Option<i64> {
 /// Makes one bot fit to show: marks a silent one, adds what we know of its opponents, and
 /// for a guest takes out what only we may see.
 pub fn Bot.show(mut b: Bot, known: Known, now: i64, owner: bool) {
+    if b.at < 0 || b.at > VIEW_MOST_TIME_MS { b.at = 0 }
+    for r in mut b.recent { if r.at < 0 || r.at > VIEW_MOST_TIME_MS { r.at = 0 } }
     if now - b.at > SILENT_MS {
         b.state = "offline"
         b.seats = []
@@ -248,15 +252,28 @@ struct Rest {
     version: Version,
 }
 
-fn rest_json(known: Known, owner: bool, version: Version, paused: bool) -> str {
+/// Who is asking and what is known about the moment.
+@derive(Copy, Eq, Show)
+pub struct Access {
+    pub owner: bool = false
+    pub ended: bool = false
+    pub paused: bool = false
+}
+
+fn rest_json(known: Known, access: Access, version: Version) -> str {
+    let owner = access.owner
+    let paused = access.paused
     let rivals: Vec<Rival> = if owner { known.rivals.clone() } else { [] }
     let ops = if owner { known.ops.clone() } else { Map.new<str, Ops>() }
     std.json.encode(Rest { owner, season: known.season.clone(), race: known.race.clone(), rivals, ops, paused, version: version.clone() })
 }
 
 /// The answer to `/api/state`. `files` are the client's files; a damaged one is left out. `until`
-/// and `ended` are as in `Page`.
-pub fn state_json(files: Vec<str>, known: Known, now: i64, owner: bool, version: Version, until: i64 = 0, ended: bool = false, paused: bool = false) -> str {
+/// is as in `Page`.
+pub fn state_json(files: Vec<str>, known: Known, now: i64, access: Access, version: Version, until: i64 = 0) -> str {
+    let owner = access.owner
+    let ended = access.ended
+    let paused = access.paused
     let bots: Vec<Bot> = []
     for text in files {
         let b = try { std.json.decode<Bot>(text)? } catch { std.json.Bad { .. } => continue }

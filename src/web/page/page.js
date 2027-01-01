@@ -104,8 +104,15 @@ function count_on() {
     const gone = clock() - t.dataset.ago;
     t.textContent = gone < MINUTE ? "a moment ago" : `${lasting(gone).split(" ").slice(0, 2).join(" ")} ago`;
   }
+  // Refresh owner health/incidents on a timer, whether or not the stream sends something.
+  if (state?.owner && !healthLoading && Date.now() - examined > 30 * SECOND) askHealth();
   // Our sign-in is over: connect again, as a guest.
   if (state?.until && clock() > state.until) { state.until = 0; listen(); }
+  // An owner stream can be re-keyed on the server (sign out everywhere elsewhere) without an SSE error.
+  if (state?.owner && Date.now() - lastHeard > MINUTE && !heardLoading) {
+    heardLoading = true;
+    ask().catch(() => {}).finally(() => { heardLoading = false; });
+  }
   const s = state?.season;
   if (s?.ends) el("left").textContent = s.ends > clock() ? `Season ${s.n}, ${lasting(s.ends - clock())} to go` : `Season ${s.n} is over`;
 }
@@ -831,7 +838,13 @@ function drawField() {
   const deep = mapWay === "space";
   el("map").hidden = deep; el("room").hidden = !deep;
   if (deep) {
-    if (!Space.begin(el("room").firstElementChild, tellRoom)) { mapWay = "flat"; tell("This browser can't draw in space here. The flat map shows the same players."); drawField(); return; }
+    if (!Space.begin(el("room").firstElementChild, tellRoom, () => { if (mapWay === "space") redraw(); })) {
+      mapWay = "flat";
+      for (const x of el("mapway").children) x.setAttribute("aria-pressed", x.dataset.way === mapWay);
+      tell("This browser can't draw in space here. The flat map shows the same players.");
+      drawField();
+      return;
+    }
     Space.show(sure.filter(r => r.read.faced >= 20).map(r => ({ name: r.name, x: r.read.plays / r.read.hands, y: Math.min(1, r.read.raises / r.read.hands / top), z: r.read.folds / r.read.faced, size: Math.sqrt(r.read.hands / most), net: r.priced ? r.net : 0, here: PICK.now(r), read: r.read })));
     return;
   }
@@ -995,11 +1008,12 @@ const WHEN = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", 
 const PLACE_NAME = { BTN: "Button", CO: "Cutoff", HJ: "Hijack", UTG: "First to act", SB: "Small blind", BB: "Big blind" };
 // The logs hold names as the venue writes them, in lower case.
 const proper = name => state.bots.find(b => b.bot.toLowerCase() === name.toLowerCase())?.bot ?? name;
-let past = null, asking = 0, busy = false, once = null, ticking = 0;
+let past = null, asking = 0, busy = false, once = null, ticking = 0, replaying = 0;
 function drawWhose() {
   const sel = el("whose"), keep = sel.value;
   draw(sel, `<option value="">All</option>${state.bots.map(b => `<option value="${esc(b.bot)}">${esc(b.bot)}</option>`).join("")}`);
   if (keep && state.bots.some(b => b.bot === keep)) sel.value = keep;
+  else if (keep) { sel.value = ""; if (handsOf === keep) handsOf = ""; }
 }
 function drawPast() {
   el("all").hidden = !state.owner;
@@ -1070,18 +1084,19 @@ function go(to) {
   drawOnce();
 }
 async function replay(log, id) {
-  const h = past?.hands.find(x => x.log === log && x.id === id);
+  const h = past?.hands.find(x => x.log === log && x.id === id), mine = ++replaying;
   try {
     const reply = await fetch(`/api/hand?${new URLSearchParams({ bot: log, id })}`, { cache: "no-store" });
     if (!reply.ok) throw new Error(await reply.text());
     const got = await reply.json();
+    if (mine !== replaying) return;
     pause();
     once = { hand: got.hand, thinks: got.thoughts, bot: proper(h?.bot ?? log), net: h?.net ?? got.hand.net ?? 0, at: 0 };
     drawOnce();
     // The address now leads to this hand, for whoever has the key.
     history.replaceState(null, "", `#hands/${encodeURIComponent(log)}/${encodeURIComponent(id)}`);
     el("replay").scrollIntoView({ block: "start", behavior: moving() ? "smooth" : "auto" });
-  } catch (e) { tell(e.message || "The website did not answer."); }
+  } catch (e) { if (mine === replaying) tell(e.message || "The website did not answer."); }
 }
 for (const kind of ["click", "keydown"]) el("past").addEventListener(kind, event => {
   const row = event.target.closest("[data-id]");
@@ -1100,7 +1115,7 @@ el("replay").addEventListener("click", event => {
   const running = ticking;
   pause();
   if (what === "close") { once = null; drawOnce(); }
-  else if (what === "copy") { navigator.clipboard?.writeText(location.href).then(() => tell("Link copied", 2500), () => tell("Could not copy link.", 2500)); }
+  else if (what === "copy") copyText(location.href, "Link copied", "Could not copy link.");
   else if (what === "play" && !running) { if (once.at > once.hand.a.length) once.at = 0; ticking = setInterval(() => go(once.at + 1), 1100); drawOnce(); }
   else go({ first: 0, back: once.at - 1, next: once.at + 1, last: Infinity }[what] ?? once.at);
 });
@@ -1141,17 +1156,22 @@ const GROUPS = [
 ];
 // Fewer hands than this say nothing yet.
 const THIN = 300;
-let stats = null, counted = 0, statsOf = "", lucky = true;
+let stats = null, counted = 0, statsOf = "", lucky = true, statsLoading = false;
 el("statbots").addEventListener("click", event => { const bot = event.target.closest("[data-of]"); if (bot) { statsOf = bot.dataset.of; drawStats(); } });
 el("statluck").addEventListener("click", event => { const how = event.target.closest("[data-luck]"); if (how) { lucky = how.dataset.luck === "with"; drawStats(); } });
 async function askStats() {
-  counted = Date.now();
+  if (statsLoading) return;
+  statsLoading = true;
   try {
     const reply = await fetch("/api/stats", { cache: "no-store" });
     if (!reply.ok) throw new Error(await reply.text());
     stats = await reply.json();
+    counted = Date.now();
     redraw();
-  } catch (e) { tell(e.message || "The website did not answer."); }
+  } catch (e) {
+    counted = Date.now() - 2 * MINUTE + 10 * SECOND;
+    tell(e.message || "The website did not answer.");
+  } finally { statsLoading = false; }
 }
 function drawStats() {
   if (!state.owner) { draw(el("statnote"), "How we play is for the owner. “Show our cards” opens it with the key."); draw(el("statsub"), ""); draw(el("grids"), ""); return; }
@@ -1241,12 +1261,24 @@ const sumOf = (rows, i) => rows.reduce((all, r) => all + r[i], 0);
 function checks(h) {
   const turns = sumOf(h.bots, 1), safe = sumOf(h.bots, 2), hands = sumOf(h.bots, 3), lost = sumOf(h.bots, 4), broken = sumOf(h.bots, 5), copy = h.saved;
   const slow = Math.max(0, ...h.streets.map(s => s[4])), old = clock() - h.at > 10 * MINUTE;
+  // Colors follow the recent window (last 30 min); the 24 h numbers stay alongside as context.
+  const rec = h.recent, spanMin = rec ? Math.max(1, Math.round(rec.window_ms / MINUTE)) : 24 * 60;
+  const rTurns = rec ? rec.turns : turns, rSafe = rec ? rec.safe : safe, rHands = rec ? rec.hands : hands;
+  const rLost = rec ? rec.missing : lost, rBroken = rec ? rec.broken : broken, rSlow = rec ? rec.slowest : slow;
   const list = [
     [old ? "bad" : "good", "These numbers", `counted ${before(h.at)}${old ? ". They should be two minutes old at most" : ""}`],
-    [safe ? "wait" : "good", "Turns played without thinking", safe ? `${num(safe)} of ${num(turns)}: ${h.why.map(([why, times]) => `${esc(why)} (${num(times)})`).join(", ")}` : `none of ${num(turns)}`],
-    [slow > 20000 ? "bad" : slow > 5000 ? "wait" : "good", "Slowest answer", `${(slow / 1000).toFixed(1)} s. The venue allows 45 s`],
-    [lost > hands / 50 ? "bad" : lost ? "wait" : "good", "Hands missing from the records", lost ? `${num(lost)}, with ${num(hands)} saved. A restart or a lost connection in the middle of a hand does this` : `none, ${num(hands)} saved`],
-    [broken ? "bad" : "good", "Broken lines in the records", broken ? num(broken) : `none in ${size(h.logs)}`],
+    [rSafe >= 5 && rSafe * 50 > rTurns ? "bad" : rSafe ? "wait" : "good", "Turns played without thinking", rSafe
+      ? `${num(rSafe)} of ${num(rTurns)} in the last ${count(spanMin, "minute")}; ${num(safe)} of ${num(turns)} in the last day`
+      : `none in the last ${count(spanMin, "minute")}${safe ? `; ${num(safe)} of ${num(turns)} in the last day` : ` of ${num(turns)}`}`],
+    [rSlow > 20000 ? "bad" : rSlow > 5000 ? "wait" : "good", "Slowest answer", rSlow > 0
+      ? `${(rSlow / 1000).toFixed(1)} s in the last ${count(spanMin, "minute")}; day worst ${(slow / 1000).toFixed(1)} s. The venue allows 45 s`
+      : `none in the last ${count(spanMin, "minute")}; day worst ${(slow / 1000).toFixed(1)} s`],
+    [rLost > 0 ? "bad" : "good", "Hands missing from the records", rLost > 0
+      ? `${num(rLost)} in the last ${count(spanMin, "minute")}; ${num(lost)} in the last day, ${num(hands)} saved. A restart or lost connection in a hand does this`
+      : `none in the last ${count(spanMin, "minute")}; ${num(lost)} in the last day, ${num(hands)} saved`],
+    [rBroken > 0 ? "bad" : "good", "Broken lines in the records", broken || rBroken
+      ? `${num(broken)} in the whole record${rBroken ? `, ${num(rBroken)} new in the last ${count(spanMin, "minute")}` : ""}${broken ? ` in ${size(h.logs)}` : ""}`
+      : `none in ${size(h.logs)}`],
     copy ? [copy.late || copy.missing ? "bad" : "good", "Nightly copy off this server", `${before(copy.at)}, ${num(copy.lines)} lines checked${copy.missing ? `, ${num(copy.missing)} missing in the copy` : ""}${copy.late ? ". Last night's did not come through" : ""}`]
       : ["wait", "Nightly copy off this server", "no note of one yet"],
   ];
@@ -1262,6 +1294,7 @@ function checks(h) {
 function drawHealth() {
   el("healthmore").hidden = !state.owner || !health;
   if (!state.owner || !health) {
+    el("checks").hidden = !state.owner;
     draw(el("healthsub"), ""); draw(el("checks"), "");
     draw(el("healthnote"), state.owner ? "Counting..." : "This is for the owner. “Show our cards” opens it with the key.");
     if (state.owner && Date.now() - examined > 5 * SECOND) askHealth();
@@ -1271,6 +1304,7 @@ function drawHealth() {
   const all = checks(health), bad = all.filter(c => c[0] === "bad").length, wait = all.filter(c => c[0] === "wait").length;
   draw(el("healthsub"), bad ? `<span class="down">${count(bad, "thing needs", "things need")} a look</span>` : wait ? `nothing serious, ${count(wait, "small thing")}` : "yes, everything");
   draw(el("healthnote"), "The last 24 hours, from the bots' own records. This page only shows, it changes nothing.");
+  el("checks").hidden = false;
   draw(el("checks"), all.map(([lamp, title, text]) => `<li><span><i class="lamp ${lamp}"></i>${title}</span><span class="dim">${text}</span></li>`).join(""));
   const ms = i => ({ get: s => s[1] ? s[i] : null, show: s => s[1] ? `${num(s[i])} ms` : "–" });
   table("times", [
@@ -1280,14 +1314,16 @@ function drawHealth() {
     { name: "Slow", hint: "One answer in 20 is slower", ...ms(3) },
     { name: "Slowest", ...ms(4) },
   ], health.streets, { key: s => s[0] });
-  const warn = i => ({ get: b => b[i], show: b => n(num(b[i]), b[i] ? "down" : "") });
+  const recentBots = new Map((health.recent?.bots ?? []).map(b => [b[0], b]));
+  const hot = (b, recentIndex) => { const r = recentBots.get(b[0]); return r ? r[recentIndex] : b[recentIndex]; };
+  const warn = i => ({ get: b => b[i], show: b => n(num(b[i]), hot(b, i) ? "down" : "") });
   table("records", [
     { name: "Bot", left: true, up: true, get: b => b[0], show: b => `<b>${esc(proper(b[0]))}</b>` },
     { name: "Turns", get: b => b[1], show: b => num(b[1]) },
     { name: "Hands", get: b => b[3], show: b => num(b[3]) },
-    { name: "Without thinking", ...warn(2) },
-    { name: "Missing hands", ...warn(4) },
-    { name: "Broken lines", hint: "In the whole record, not only the last day", ...warn(5) },
+    { name: "Without thinking", hint: "Last day; colored when it happened in the last 30 minutes", ...warn(2) },
+    { name: "Missing hands", hint: "Last day; colored when it happened in the last 30 minutes", ...warn(4) },
+    { name: "Broken lines", hint: "In the whole record; colored when a new one appeared in the last 30 minutes", ...warn(5) },
     { name: "Last turn", get: b => b[6], show: b => b[6] ? before(b[6]) : "–" },
   ], health.bots, { key: b => b[0], none: "No records yet." });
   drawTrends();
@@ -1313,7 +1349,7 @@ function drawIncidents() {
   const rows = entries.incidents.filter(x => !want || (want === "now" ? !x.until : want === "bot" ? x.kind.startsWith("bot ") : SORTS[want]?.includes(x.kind))).slice(0, 40);
   draw(el("incsub"), open_.length ? `<span class="down">${count(open_.length, "is", "are")} not over</span>` : entries.incidents.length ? "none right now" : "none so far");
   el("incseen").hidden = !entries.incidents.some(x => !x.seen);
-  draw(el("incidents"), rows.map(x => `<li><time class="n dim">${WHEN.format(x.from)}</time><span>${x.seen ? "" : `<i class="lamp ${x.until ? "wait" : "bad"}"></i>`}${esc(x.what)}</span><span class="dim">${x.until ? `over after ${span(x.until - x.from)}` : `for ${span(clock() - x.from)}`}</span></li>`).join("") || `<li>Nothing here.</li>`);
+  draw(el("incidents"), rows.map(x => `<li><time class="n dim">${WHEN.format(x.from)}</time><span>${!x.until && !x.seen ? `<i class="lamp bad"></i>` : ""}${esc(x.what)}</span><span class="dim">${x.until ? `over after ${span(x.until - x.from)}` : `for ${span(clock() - x.from)}`}</span></li>`).join("") || `<li>Nothing here.</li>`);
   draw(el("doors"), entries.doors.slice(-12).reverse().map(x => `<li><time class="n dim">${WHEN.format(x.at)}</time><span>${x.what === "wrong key" ? `<i class="lamp wait"></i>` : ""}${DID[x.what] ?? esc(x.what)}</span><span class="dim cut">${esc(x.by)}</span></li>`).join("") || `<li>Nobody yet.</li>`);
 }
 const span = ms => ms < 90 * MINUTE ? count(Math.max(1, Math.round(ms / MINUTE)), "minute") : count(Math.round(ms / HOUR), "hour");
@@ -1347,17 +1383,36 @@ el("events").addEventListener("click", event => {
 });
 
 /* ---- the lab: what a job on the server left, for the owner ---- */
-let lab = null, asked_lab = 0;
+let lab = null, asked_lab = 0, labLoading = false;
 async function askLab() {
-  asked_lab = Date.now();
+  if (labLoading) return;
+  labLoading = true;
   try {
     const reply = await fetch("/api/lab", { cache: "no-store" });
     if (!reply.ok) throw new Error(await reply.text());
     lab = await reply.json();
+    asked_lab = Date.now();
     redraw();
-  } catch (e) { tell(e.message || "The website did not answer."); }
+  } catch (e) {
+    asked_lab = Date.now() - 10 * MINUTE + 10 * SECOND;
+    tell(e.message || "The website did not answer.");
+  } finally { labLoading = false; }
 }
 const VERDICT = { kept: "good", solved: "good", dropped: "bad" };
+const STATUS = { passed: "good", failed: "bad", queued: "wait", running: "wait" };
+function safeHref(u) {
+  const s = String(u ?? "");
+  return /^(https?:\/\/|\/|docs\/|target\/)/.test(s) && !/[<>"'\s]/.test(s) ? s : null;
+}
+function linkList(x) {
+  const raw = x?.links;
+  const items = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : [];
+  return items.map(safeHref).filter(Boolean).slice(0, 4);
+}
+function linkHtml(x) {
+  const items = linkList(x);
+  return items.length ? `<p class="fixfiles dim">${items.map(u => `<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join(" · ")}</p>` : "";
+}
 function drawLab() {
   if (state.owner && Date.now() - asked_lab > 10 * MINUTE) askLab();
   if (state.owner && Date.now() - counted > 2 * MINUTE) askStats();
@@ -1365,11 +1420,14 @@ function drawLab() {
   el("labmore").hidden = el("labtools").hidden = !known;
   if (!known) { draw(el("labsub"), ""); draw(el("tried"), ""); draw(el("labnote"), state.owner ? "Nothing here yet: the daily job on the server fills this page." : "This is for the owner. “Show our cards” opens it with the key."); return; }
   const want = el("labkind").value, text = el("labfind").value.trim().toLowerCase(), sort = x => x === "solved" ? "kept" : x in VERDICT ? x : "other";
-  const rows = lab.experiments.filter(x => (!want || sort(x.verdict) === want) && (!text || Object.values(x).join(" ").toLowerCase().includes(text)));
+  const rowSort = x => x.status ? ({ passed: "kept", failed: "dropped" }[x.status] ?? "other") : sort(x.verdict);
+  const rows = lab.experiments.filter(x => (!want || rowSort(x) === want) && (!text || Object.values(x).join(" ").toLowerCase().includes(text)));
   draw(el("labsub"), `${count(rows.length, "experiment")}, as of ${date(lab.at)}`);
   draw(el("labnote"), "Failed ones stay here with the reason, so nobody tries them twice.");
-  draw(el("tried"), rows.map(x => `<li><div><h3><i class="lamp ${VERDICT[x.verdict] ?? "wait"}"></i>${esc(x.name)}</h3><p>${esc(x.idea)}.</p><p><b>${esc(x.result)}</b></p><p class="dim">${esc(x.test)}. ${x.note ? `${esc(x.note)}.` : ""}</p></div><span class="dim">${esc(x.verdict)}<br>${esc(x.date)}</span></li>`).join("") || `<li>Nothing fits.</li>`);
+  draw(el("tried"), rows.map(x => `<li><div><h3><i class="lamp ${STATUS[x.status] ?? VERDICT[x.verdict] ?? "wait"}"></i>${esc(x.name)}</h3><p>${esc(x.idea)}.</p><p><b>${esc(x.result)}</b></p><p class="dim">${esc(x.test)}. ${x.note ? `${esc(x.note)}.` : ""}</p>${linkHtml(x)}</div><span class="dim">${esc(x.status ?? x.verdict)}<br>${esc(x.date)}</span></li>`).join("") || `<li>Nothing fits.</li>`);
   drawSpots();
+  drawOppV2();
+  drawExperiments();
   const names = new Map(state.version.log.filter(e => e.kind === "installed").map(e => [e.text.split(" ")[1]?.slice(0, 7), e.text.replace("Installed ", "")]));
   table("labversions", [
     { name: "Version", left: true, show: r => names.has(r[1]) ? versionText(names.get(r[1])) : `<small>${esc(r[1])}</small>` },
@@ -1395,9 +1453,138 @@ function drawSpots() {
     { name: "Lead", hint: "By how much the choice between a raise and the rest was said to matter", get: r => r[7], show: r => num(r[7]) },
   ], rows, { by: 1, key: r => r[0], kind: r => r[8] ? "marked" : "", most: 100, none: all ? "Nothing marked." : "The daily job has not counted yet." });
 }
+/* ---- experiments: pre-registered gates, status, chip delta and 95% interval from the ledger ---- */
+let experimentsData = null, asked_exp = 0, expLoading = false;
+async function askExperiments() {
+  if (expLoading) return;
+  expLoading = true;
+  try {
+    const reply = await fetch("/api/experiments", { cache: "no-store" });
+    if (!reply.ok) throw new Error(reply.status);
+    const rows = await reply.json();
+    experimentsData = Array.isArray(rows) ? rows : [];
+    asked_exp = Date.now();
+    redraw();
+  } catch {
+    asked_exp = Date.now() - 30 * SECOND + 10 * SECOND;
+  } finally { expLoading = false; }
+}
+const expNum = x => {
+  const v = Number(x);
+  return Number.isFinite(v) ? v.toLocaleString("en-US", { maximumFractionDigits: 2, signDisplay: "exceptZero" }) : "–";
+};
+function drawOppV2() {
+  const box = el("labopp");
+  if (!box) return;
+  const opp = lab?.opponent_v2;
+  box.hidden = !opp || !opp.baseline || !opp.opp_v2;
+  if (box.hidden) return;
+  const b = opp.baseline, v = opp.opp_v2;
+  const f4 = x => Number.isFinite(Number(x)) ? Number(x).toFixed(4) : "–";
+  draw(el("oppsub"), `${num(opp.decisions ?? 0)} held-out decisions across ${num(opp.held_out_players ?? 0)} unseen players`);
+  draw(el("oppnote"), "Strict player-disjoint & temporal calibration screen. Better calibration never replaces paired chip gates.");
+  table("oppmetrics", [
+    { name: "Metric", left: true, show: r => esc(r[0]) },
+    { name: "Baseline (6-net + Lean)", show: r => esc(r[1]) },
+    { name: "Opponent V2", show: r => `<b>${esc(r[2])}</b>` },
+  ], [
+    ["Log-loss (nats/action)", f4(b.log_loss), f4(v.log_loss)],
+    ["Brier score", f4(b.brier), f4(v.brier)],
+    ["10-bin ECE", f4(b.ece), f4(v.ece)],
+    ["Showdown range cal error", f4(b.showdown_cal_err), f4(v.showdown_cal_err)],
+    ["6-net OOD spread (normal / surprise)", "–", `${f4(v.ood_normal)} / ${f4(v.ood_surprise)}`],
+  ], { key: r => r[0] });
+  const bins = Array.isArray(v.reliability) ? v.reliability : [];
+  if (bins.length) {
+    const pts = bins.filter(x => x.count > 0).map(x => `${(24 + x.pred * 212).toFixed(1)},${(136 - x.actual * 120).toFixed(1)}`).join(" ");
+    const bpts = (Array.isArray(b.reliability) ? b.reliability : []).filter(x => x.count > 0).map(x => `${(24 + x.pred * 212).toFixed(1)},${(136 - x.actual * 120).toFixed(1)}`).join(" ");
+    draw(el("opprel"), `<svg role="img" aria-label="10-bin reliability calibration curve" viewBox="0 0 260 154" width="260" height="154"><line x1="24" y1="136" x2="236" y2="16" stroke="currentColor" stroke-opacity="0.3" stroke-dasharray="3 3"/><polyline fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5" points="${bpts}"/><polyline fill="none" stroke="var(--good,#4ade80)" stroke-width="2" points="${pts}"/><text x="24" y="150" font-size="9" fill="currentColor">0.0</text><text x="218" y="150" font-size="9" fill="currentColor">1.0</text></svg>`);
+  } else { draw(el("opprel"), ""); }
+  const arch = opp.archetypes && typeof opp.archetypes === "object" ? Object.entries(opp.archetypes) : [];
+  table("opparch", [
+    { name: "Archetype", left: true, show: r => esc(r[0].replace(/_/g, " ")) },
+    { name: "Held-out players", get: r => r[1], show: r => num(r[1]) },
+  ], arch, { by: 1, key: r => r[0], none: "" });
+}
+function drawExperiments() {
+  if (state.owner && !expLoading && Date.now() - asked_exp > 30 * SECOND) askExperiments();
+  const allRows = Array.isArray(experimentsData) ? experimentsData : [];
+  const wantStatus = el("expstatus")?.value ?? "";
+  const matchStatus = r => {
+    if (!wantStatus) return true;
+    const st = String(r.status ?? r.verdict ?? "").toLowerCase();
+    if (wantStatus === "passed") return st === "pass" || st === "passed" || st === "kept";
+    if (wantStatus === "failed") return st === "fail" || st === "failed" || st === "dropped";
+    if (wantStatus === "not-proven") return st === "not-proven" || st === "unproven" || st === "inconclusive";
+    return st === "queued" || st === "running" || st === "proposed";
+  };
+  const rows = allRows.filter(matchStatus);
+  draw(el("expsub"), experimentsData ? `${count(rows.length, "experiment")}, updated ${date(asked_exp)}` : "Waiting for the daily export.");
+  draw(el("expnote"), "Status, chip delta and 95% interval come from the pre-registered experiment ledger. Evidence links open the saved report.");
+  table("experiments", [
+    { name: "Date", left: true, get: r => r.date ?? "", show: r => esc(r.date ?? "") },
+    { name: "Experiment", left: true, get: r => r.name ?? r.id ?? "", show: r => `${esc(r.name ?? r.id ?? "")}<small>${esc(r.idea ?? "")}</small>` },
+    { name: "Status", get: r => r.status ?? r.verdict ?? "", show: r => `<i class="lamp ${STATUS[r.status] ?? VERDICT[r.verdict] ?? "wait"}"></i>${esc(r.status ?? r.verdict ?? "unknown")}` },
+    { name: "Delta", hint: "Chips per table, or the metric's primary delta; whole 95% interval must be above 0", get: r => r.delta ?? null, show: r => r.delta == null ? `<span class="dim">–</span>` : n(expNum(r.delta), colour(r.delta)) },
+    { name: "95% CI", get: r => Array.isArray(r.ci) ? r.ci[0] : null, show: r => Array.isArray(r.ci) ? `${expNum(r.ci[0])} to ${expNum(r.ci[1])}` : `<span class="dim">–</span>` },
+    { name: "Evidence", left: true, show: r => linkHtml(r) || `<span class="dim">–</span>` },
+  ], rows, { by: 0, key: r => r.id ?? r.name ?? "", most: 60, none: experimentsData ? "No experiments recorded yet." : "Loading..." });
+}
 for (const id of ["spotdays", "spotkind"]) el(id).addEventListener("change", drawLab);
 el("labkind").addEventListener("change", drawLab);
 el("labfind").addEventListener("input", drawLab);
+if (el("expstatus")) el("expstatus").addEventListener("change", drawExperiments);
+if (el("labexport")) el("labexport").addEventListener("click", () => {
+  const payload = { exported_at: new Date().toISOString(), lab: lab ?? null, experiments: experimentsData ?? [] };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "svanbot-lab-evidence.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+/* ---- fixes: copyable prompts for the owner, read-only ---- */
+let fixesData = null, asked_fixes = 0, fixesLoading = false;
+async function askFixes() {
+  if (fixesLoading) return;
+  fixesLoading = true;
+  asked_fixes = Date.now();
+  try {
+    const reply = await fetch("/api/fixes", { cache: "no-store" });
+    if (!reply.ok) throw new Error(await reply.text());
+    fixesData = await reply.json();
+    redraw();
+  } catch (e) {
+    tell(e.message || "The website did not answer.");
+  } finally { fixesLoading = false; }
+}
+function drawFixes() {
+  if (!state.owner) {
+    draw(el("fixsub"), "");
+    draw(el("fixnote"), "This is for the owner. “Show our cards” opens it with the key.");
+    draw(el("fixlist"), "");
+    return;
+  }
+  if (!fixesData) {
+    draw(el("fixsub"), "");
+    draw(el("fixnote"), "Looking for fixes...");
+    draw(el("fixlist"), "");
+    if (Date.now() - asked_fixes > 5 * SECOND) askFixes();
+    return;
+  }
+  if (Date.now() - asked_fixes > MINUTE) askFixes();
+  const list = Array.isArray(fixesData.prompts) ? fixesData.prompts : [];
+  draw(el("fixsub"), `${count(list.length, "prompt")}, as of ${fixesData.at ? date(fixesData.at) : "unknown"}`);
+  draw(el("fixnote"), "Deterministic prompts built from health, incidents and the lab. Copy one into a coding agent: every prompt requires a paired fresh-table gate and a PR, and never allows editing gates or live weights.");
+  draw(el("fixlist"), list.map((x, i) => `<li><h3>${esc(x.title)}</h3><p>${esc(x.problem)}</p><p class="dim">${esc(x.evidence)}</p><p class="fixfiles dim">${esc((x.files ?? []).join(", "))}</p>${linkHtml(x)}<p><button type="button" data-fixcopy="${i}" aria-label="Copy prompt: ${esc(x.title)}">Copy prompt</button></p></li>`).join("") || `<li class="dim">Nothing to fix right now, or the health, incident and lab files are not there yet.</li>`);
+}
+el("fixlist").addEventListener("click", event => {
+  const button = event.target.closest("[data-fixcopy]");
+  if (!button || !fixesData) return;
+  const item = fixesData.prompts?.[Number(button.dataset.fixcopy)];
+  if (item?.prompt) copyText(item.prompt, "Prompt copied", "Could not copy the prompt.");
+});
 
 /* ---- one light for all of it ---- */
 function drawLight() {
@@ -1440,6 +1627,8 @@ function keepChoice() {
   arrange();
   try { localStorage.setItem("home", JSON.stringify(choice)); } catch { /* private window: until it is closed */ }
   drawChoices();
+  // A checkbox clicked by the user keeps its dirty checkedness: sync the live property, not only the attribute.
+  for (const input of el("choices").querySelectorAll("input[data-box]")) input.checked = !choice.off.includes(input.dataset.box);
 }
 el("arrange").addEventListener("click", () => { drawChoices(); el("chooser").showModal(); });
 el("chosen").addEventListener("click", () => el("chooser").close());
@@ -1495,18 +1684,78 @@ function progress(v, phase) {
 }
 const offer = v => `<div class="offer"><div><h3>New version ready</h3><p>${versionText(v.ready)}</p>${v.failed ? `<p class="down">It was tried before and did not work.</p>` : ""}</div>${state.owner ? `<button class="go" data-act="install" data-id="${esc(idOf(v.ready))}">${v.failed ? "Try it again" : "Update the bots"}</button>` : "<small>The owner decides when it goes in.</small>"}</div>`;
 function calm(v) {
-  const undone = v.log[0]?.kind === "undone";
+  // Notes such as an update check request must not hide the last real update outcome.
+  const last = v.log.find(e => e.kind !== "note") ?? v.log[0];
+  const undone = last?.kind === "undone";
   const [lamp, title] = undone ? ["bad", "The last update was undone"] : v.ready ? ["wait", "An update is ready"] : ["good", "Up to date"];
-  return `<h2><i class="lamp ${lamp}"></i>${title}</h2>${undone ? `<p class="dim">${esc(v.log[0].text)}</p>` : ""}${v.ready ? offer(v) : ""}`;
+  return `<h2><i class="lamp ${lamp}"></i>${title}</h2>${undone ? `<p class="dim">${esc(last.text)}</p>` : ""}${v.ready ? offer(v) : ""}`;
 }
 // What the bots won with a version, once its hands are counted. For the owner, as all statistics.
 function brought(id) {
   const r = stats?.rows.find(r => r[0] === "version" && id.startsWith(r[1]));
   return r ? ` <small>${count(r[2], "hand")}, ${r[2] >= THIN ? `${gain(r[4])} ± ${num(r[5])} bb/100` : "too few to say"}</small>` : "";
 }
+/* ---- updates: a changelog window for each installed entry ---- */
+const LOG_ENTRY = /^Installed\s+([0-9a-f]{7,40})\s+([\s\S]*)$/;
+let changelogCache = null;
+
+async function loadChangelog() {
+  if (changelogCache) return changelogCache;
+  const reply = await fetch("changelog.json", { cache: "no-cache" });
+  if (!reply.ok) throw new Error(`changelog HTTP ${reply.status}`);
+  changelogCache = await reply.json();
+  return changelogCache;
+}
+
+async function openChangelog(hash, subject) {
+  const dialog = el("logdialog"), title = el("logdialogtitle"), meta = el("logdialogmeta"), body = el("logdialogbody");
+  title.textContent = "Changelog";
+  meta.textContent = "Loading…";
+  body.replaceChildren();
+  try {
+    const data = await loadChangelog();
+    const commit = hash ? data.commits.find(c => c.hash === hash || c.short === hash || c.hash.startsWith(hash)) : null;
+    if (commit) {
+      title.textContent = commit.subject;
+      const bits = [date(Date.parse(commit.date)), `commit ${commit.short}`];
+      if (commit.pr) bits.push(`PR #${commit.pr}`);
+      meta.textContent = bits.join(" · ");
+      const text = commit.body || "No changelog was recorded for this commit.";
+      for (const part of text.split(/\n{2,}/)) {
+        const p = document.createElement("p");
+        p.textContent = part.trim();
+        body.append(p);
+      }
+    } else {
+      title.textContent = subject || "Changelog";
+      meta.textContent = `Commit ${hash}`;
+      const p = document.createElement("p");
+      p.textContent = "No detailed changelog was recorded for this commit.";
+      body.append(p);
+    }
+  } catch {
+    title.textContent = subject || "Changelog";
+    meta.textContent = `Commit ${hash}`;
+    const p = document.createElement("p");
+    p.textContent = "The changelog could not be loaded. Check the connection and try again.";
+    body.append(p);
+  }
+  if (!dialog.open) dialog.showModal();
+}
+
+el("logdialogclose").addEventListener("click", () => el("logdialog").close());
+el("logdialogcopy").addEventListener("click", () => {
+  copyText(`${el("logdialogtitle").textContent}\n\n${el("logdialogbody").innerText}`, "Changelog copied.");
+});
+document.addEventListener("click", event => {
+  const entry = event.target.closest(".logentry");
+  if (entry) openChangelog(entry.dataset.hash, entry.dataset.subject);
+});
+
 function drawUpdates() {
   if (page === "updates" && state.owner && Date.now() - counted > 2 * MINUTE) askStats();
   const v = state.version, phase = step(v), busy = phase !== "idle", off = busy ? "disabled" : "";
+  el("checknow").hidden = !state.owner || !v.live;
   el("mark").hidden = !busy && !v.ready;
   el("notice").hidden = !busy && !v.ready && !(state.owner && state.bots.length === 0);
   draw(el("notice"), busy ? `<div class="offer"><div><h3>${HEAD[phase]}</h3>${v.since ? `<p class="dim">for ${timer(v.since)}</p>` : ""}</div><a class="button" href="#updates">Follow the update</a></div>` : v.ready ? offer(v) : state.owner && state.bots.length === 0 ? `<div class="offer"><div><h3>First-run setup</h3><p>No bots are running yet. Auto-tune settings and add a bot key.</p></div><a class="button go" href="#setup">Open setup</a></div>` : "");
@@ -1520,10 +1769,17 @@ function drawUpdates() {
   draw(el("totals"), tile(num(v.installed), "updates installed") + tile(num(v.undone), "undone by itself") + tile(num(v.refused), "refused before they went in") + tile(v.updated ? before(v.updated) : "–", "last good update"));
   draw(el("log"), v.log.map(e => {
     const sort = ["installed", "undone", "refused"].includes(e.kind) ? e.kind : "note";
-    return `<li><span class="sort ${sort}">${upper(sort)}</span><span>${sort === "installed" ? versionText(e.text.replace("Installed ", "")) + brought(e.text.split(" ")[1] ?? "") : esc(e.text)}</span><small class="n">${date(e.at)}</small></li>`;
+    const entry = sort === "installed" ? LOG_ENTRY.exec(e.text) : null;
+    const hash = entry?.[1] ?? "";
+    const subject = entry?.[2] ?? e.text;
+    const content = sort === "installed"
+      ? `<button class="logentry" type="button" data-hash="${esc(hash)}" data-subject="${esc(subject)}" aria-label="Show the changelog for ${esc(subject)}">${versionText(`${hash} ${subject}`) + brought(hash)}</button>`
+      : `<span>${esc(e.text)}</span>`;
+    return `<li><span class="sort ${sort}">${upper(sort)}</span>${content}<small class="n">${date(e.at)}</small></li>`;
   }).join("") || "<li><span>Nothing yet.</span></li>");
   draw(el("auto"), `<div><h2 id="autoname">Update by itself</h2><p class="dim">${v.auto ? "New versions go in without asking. One that failed is not tried again." : "New versions wait for the owner."}</p></div>${state.owner ? `<button role="switch" aria-checked="${v.auto}" aria-labelledby="autoname" data-act="${v.auto ? "manual" : "auto"}" ${off}></button>` : `<b>${v.auto ? "On" : "Off"}</b>`}`);
   if (state.owner) draw(el("checknow"), `<button class="go" data-act="check" ${off}>Check for updates now</button>`);
+  else draw(el("checknow"), "");
   draw(el("kept"), v.kept.map(line => `<li><span>${versionText(line)}</span>${state.owner ? `<button data-act="back" data-id="${esc(idOf(line))}" aria-label="Go back to ${esc(idOf(line))}" ${off}>Go back</button>` : "<i></i>"}</li>`).join("") || "<li><span>None yet. From the next update on, the version before is kept.</span></li>");
 }
 let tellTimer = 0;
@@ -1532,6 +1788,10 @@ function tell(text, ms = 0) {
   el("note").textContent = text;
   el("note").hidden = !text;
   if (text && ms > 0) tellTimer = setTimeout(() => { el("note").hidden = true; }, ms);
+}
+function copyText(text, done, fail = "Could not copy.") {
+  if (!navigator.clipboard?.writeText) { tell(fail, 2500); return; }
+  navigator.clipboard.writeText(text).then(() => tell(done, 2500), () => tell(fail, 2500));
 }
 function cycleTheme() {
   const list = LOOKS.theme;
@@ -1643,12 +1903,10 @@ el("setup-profiles").addEventListener("click", event => {
   const btn = event.target.closest("button[data-profile]");
   if (btn) showSetupProfile(btn.dataset.profile);
 });
-el("setup-copy-uninstall").addEventListener("click", () => {
-  navigator.clipboard?.writeText("svan-uninstall").then(() => tell("Copied: svan-uninstall", 2500), () => tell("Could not copy command.", 2500));
-});
+el("setup-copy-uninstall").addEventListener("click", () => copyText("svan-uninstall", "Copied: svan-uninstall", "Could not copy command."));
 el("setup-copy-paths").addEventListener("click", () => {
   const path = setupData?.paths_file || "data/svanbot-paths.txt";
-  navigator.clipboard?.writeText(path).then(() => tell(`Copied: ${path}`, 2500), () => tell("Could not copy path.", 2500));
+  copyText(path, `Copied: ${path}`, "Could not copy path.");
 });
 el("setup-look").addEventListener("click", () => { drawLooks(); drawRate(); el("looks").showModal(); });
 el("setup-home").addEventListener("click", () => { drawChoices(); el("chooser").showModal(); });
@@ -1678,7 +1936,7 @@ el("setup-form").addEventListener("submit", async event => {
 const DRAW = {
   command: drawCommand,
   home() { const b = leader(); if (el("scene").parentNode !== el("hero")) el("hero").prepend(el("scene")); drawHero(b); drawTiles(b); drawMoments(); drawTrouble(); drawOps(); drawSeason(b); drawCrew(); drawDay(); drawDays(); drawFoes(); },
-  table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, lab: drawLab, setup: drawSetup, help() {}, about() {}, updates: drawUpdates,
+  table: drawTable, players: drawPlayers, hands: drawHands, stats: drawStats, health: drawHealth, lab: drawLab, fixes: drawFixes, setup: drawSetup, help() {}, about() {}, updates: drawUpdates,
 };
 let page = "home", asked = 0, linked = null;
 function drawAll() {
@@ -1756,7 +2014,7 @@ el("lookways").addEventListener("click", event => {
   if (b.dataset.what === "scene" || b.dataset.what === "motion") { Core.set(sceneNow()); drawHold(); }
 });
 el("lookreset").addEventListener("click", () => { look_.reset(); drawLooks(); Core.set(sceneNow()); drawHold(); });
-still.addEventListener("change", () => Core.set(sceneNow()));
+still.addEventListener("change", () => { Core.set(sceneNow()); drawHold(); });
 el("hold").addEventListener("click", () => {
   look_.set("motion", look_.now.motion === "off" ? "auto" : "off");
   Core.set(sceneNow());
@@ -1767,14 +2025,17 @@ function drawHold() {
   // Nothing to pause where a still picture stands.
   el("hold").hidden = still.matches || Core.facts().grade === "light";
   el("hold").textContent = off ? "Move" : "Pause";
-  el("hold").setAttribute("aria-pressed", off);
+  el("hold").removeAttribute("aria-pressed");
+  el("hold").setAttribute("aria-label", off ? "Move the scene" : "Pause the scene");
 }
 drawHold();
 Core.start(el("scene").firstElementChild, sceneNow());
 setInterval(count_on, SECOND);
 
+let lastHeard = 0, heardLoading = false;
 function news(next) {
   const first = !state;
+  lastHeard = Date.now();
   if (first) document.documentElement.dataset.ready = "";
   // Those that rest go last, so the number keys start with a bot that plays.
   next.bots.sort((a, b) => resting(a) - resting(b));
@@ -1791,15 +2052,20 @@ function news(next) {
   if (linked) { const [log, id] = linked; linked = null; replay(log, id); }
 }
 // The whole picture. Asked for at the start, after every gap, and in turns when the stream won't work.
+let endedTold = false;
 async function ask() {
   const reply = await fetch("/api/state", { cache: "no-store", signal: AbortSignal.timeout(6 * SECOND) });
   if (!reply.ok) throw new Error(reply.status);
   const next = await reply.json();
+  const wasOwner = state?.owner;
   ahead = next.now - Date.now();
   news(next);
+  lastHeard = Date.now();
   el("unlock").hidden = state.owner;
   el("leave").hidden = !state.owner;
-  if (state.ended) tell("Your sign-in has ended. Press “Show our cards” and sign in again with the same key as before.");
+  if (state.ended && !endedTold) { endedTold = true; tell("Your sign-in has ended. Press “Show our cards” and sign in again with the same key as before."); }
+  if (!state.ended) endedTold = false;
+  if (wasOwner !== undefined && next.owner !== wasOwner) listen();
 }
 function say(lost) {
   const on = state?.bots.filter(active).length;

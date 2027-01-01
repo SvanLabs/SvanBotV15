@@ -38,6 +38,8 @@ pub struct Setup {
     pub fit: str = "/srv/svan/fit.json",
     /// Nets, experiments and gates for the Lab page.
     pub lab: str = "/srv/svan/lab.json",
+    /// Folder shared with the updater (`status.json` in it); empty: no updater section in the ops snapshot.
+    pub desk: str = "",
     /// Path to the bots' keys file (names only are ever shown on the website).
     pub keys: str = "secrets/keys",
     /// Listen on every address, not only this machine's own.
@@ -56,12 +58,18 @@ pub fn load_known(data: str) -> Known needs { std.sys.Fs } {
 /// sense is kept beside the new one.
 fn start_from(data: str) -> Known needs { std.sys.Fs, std.sys.Stdio } {
     let path = "$data/web/known.json"
-    try { std.json.decode<Known>(std.sys.Fs.read_text(path)?)? } catch {
-        _ => {
-            if std.sys.Fs.exists(path) ?? true {
-                std.sys.Stdio.eprintln("known.json is damaged: kept as known.json.damaged")
-                std.sys.Fs.rename(path, "$path.damaged") ?? ()
-            }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return Known {},
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("known.json is damaged: kept as known.json.damaged")
+            std.sys.Fs.rename(path, "$path.damaged") ?? ()
+            return Known {}
+        },
+    }
+    try { std.json.decode<Known>(text)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("known.json is damaged: kept as known.json.damaged")
+            std.sys.Fs.rename(path, "$path.damaged") ?? ()
             Known {}
         },
     }
@@ -92,6 +100,7 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
     let stats = Stats {}
     let health = Health {}
     let trend = Trend.open(cfg.data)
+    let drift = Drift {}
     let was = look_at_machine()
     let recent = Map.new<str, Vec<Tick>>()
     while !std.tasks.scope_cancelled() {
@@ -107,20 +116,31 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
             stats.catch_up(cfg.data, ours, from)?
             std.sys.Fs.write_atomic("${cfg.data}/web/stats.json", stats.json(wall_ms()))?
         } catch { e => std.sys.Stdio.eprintln("statistics: $e") }
+        known.ops = Map.new<str, Ops>()
         try { read_ops(cfg.data, wall_ms(), mut seen_ops, mut recent, mut known.ops)? } catch { e => std.sys.Stdio.eprintln("decision logs: $e") }
         try {
             health.catch_up(cfg.data, wall_ms())?
             let machine = look_at_machine()
-            let text = health.json(wall_ms(), std.sys.Fs.read_text(cfg.saved) ?? "", machine, std.sys.Fs.read_text(cfg.fit) ?? "")
+            let saved_text = std.sys.Fs.read_text(cfg.saved) ?? ""
+            let fit_text = std.sys.Fs.read_text(cfg.fit) ?? ""
+            let text = health.json(wall_ms(), saved_text, machine, fit_text)
             std.sys.Fs.write_atomic("${cfg.data}/web/health.json", text)?
+            // The ops snapshot and the drift watch read the same daily reports; a damaged one changes nothing.
+            drift.ingest_fit(fit_text)
+            drift.ingest_lab(std.sys.Fs.read_text(cfg.lab) ?? "")
+            let status_text: str = if cfg.desk.is_empty() { "" } else { std.sys.Fs.read_text("${cfg.desk}/status.json") ?? "" }
+            try {
+                std.sys.Fs.write_atomic("${cfg.data}/web/health-ops.json", health.ops_json(machine, wall_ms(), saved_text, fit_text, status_text, known.ops, drift, cfg.data))?
+            } catch { e => std.sys.Stdio.eprintln("health-ops: $e") }
             if trend.add(health, machine, was, wall_ms(), if cfg.step_s > 0 { cfg.step_s * 1000 } else { STEP_MS }) {
                 was = machine
                 std.sys.Fs.write_atomic("${cfg.data}/web/trend.json", std.json.encode(trend))?
             }
             let troubles = Incidents.open(cfg.data)
             let wrong = troubles.missing(live_files(cfg.data), svan.client.paused(cfg.data), wall_ms())
-            wrong.append_move(health.wrong(machine, std.sys.Fs.read_text(cfg.saved) ?? "", wall_ms()))
+            wrong.append_move(health.wrong(machine, saved_text, wall_ms()))
             wrong.append_move(trend.wrong())
+            wrong.append_move(drift.wrong())
             troubles.hear(wrong, wall_ms())
             let looked = std.num.parse_i64((std.sys.Fs.read_text("${cfg.data}/web/incidents-seen") ?? "0").trim()) ?? 0
             for i in 0..troubles.list.len() { if troubles.list[i].from <= looked { troubles.list[i].seen = true } }
@@ -189,7 +209,7 @@ pub fn Known.note_race(mut k: Known, ours: Vec<str>) {
     k.season = .Some(season.clone())
     let points = k.race.points.len()
     let last: i64 = if points == 0 { 0 } else { k.race.points[points - 1][0] }
-    if season.top.is_empty() || season.at - last < POINT_MS { return }
+    if season.top.is_empty() || (season.at >= last && season.at - last < POINT_MS) { return }
     let row: Vec<i64> = [season.at, season.top[0].score]
     for r in season.top {
         if ours.contains(std.text.lower(r.name)) && !k.race.names.contains(r.name) { k.race.names.push(r.name.clone()) }

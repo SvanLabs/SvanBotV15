@@ -14,7 +14,6 @@ namespace svan.sim.regret
 const MOST: u64 = 12
 
 /// What one table's turns came to, a number per build.
-@derive(Copy)
 struct Sum {
     turns: f32
     /// Chips given up against the judge's best.
@@ -87,7 +86,7 @@ fn table(builds: [svan.engine.Brain], judge: svan.engine.Brain, s: svan.sim.aren
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let count = std.num.parse_u64(args[1]) ?? 1000
     let samples = std.num.parse_u64(args[2]) ?? 1200
     let start = std.num.parse_u64(args[3]) ?? 0

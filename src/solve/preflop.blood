@@ -61,10 +61,10 @@ priv fn preflop_heads_up_setup(stack: f64, big_blind: f64, move sizes: Vec<f64>,
     let all_h2 = all_hands_vec()
     let _r1 = preflop_strengths(all_h2, 1326)
 
-    let b = builder(big_blind / 2.0, 1326, 1326)
+    let b = builder(0.0, 1326, 1326)
     let sp = Spot { stack: stack, sizes: sizes, raises: raises, max_raises: max_raises }
     let root = build(mut b, sp, [big_blind / 2.0, big_blind], 0, 0)
-    let total_slots = b.slots
+    let total_slots = b.nodes.len()
     let game = finish(move b, root,
         side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)),
         side(Vec.with_capacity<Hand>(0), Vec.with_capacity<f64>(0), Vec.with_capacity<u32>(0)))
@@ -157,19 +157,35 @@ priv fn anchored_strategy(fold_b: f64, call_b: f64, raise_b: f64,
 }
 
 /// Build a blueprint table from a solved DCFR run for heads-up preflop.
-pub fn build_heads_up_blueprint(run: DcfrRun, tree: Tree, position: u64) -> Vec<BlueprintEntry> {
+priv fn build_heads_up_blueprint(run: DcfrRun, tree: Tree, position: u64) -> Vec<BlueprintEntry> {
     let v = Vec.with_capacity<BlueprintEntry>(1326)
+    if tree.root >= tree.nodes.len() {
+        return v
+    }
     let nd = tree.nodes[tree.root]
     let k = nd.count
+    let play_slots = build_play_slots(tree)
+    let slot = play_slots[tree.root]
+    let actor = nd.actor
+    if nd.kind != PLAY || slot >= run.total_slots || k == 0 || k > 11 || actor >= run.n_players {
+        return v
+    }
+    let n_hands = run.hands_per[actor]
     let i: u64 = 0
-    while i < 1326 {
-        let strat = dcfr_average(run, 0, nd.slot, i, k)
+    while i < n_hands {
+        let strat = dcfr_average(run, actor, slot, i, k)
+        let raise_prob: f64 = 0.0
+        let a: u64 = 2
+        while a < k {
+            raise_prob += strat[a]
+            a += 1
+        }
         v.push(BlueprintEntry {
             position: position,
             hand_index: i,
             fold_prob: if k > 0 { strat[0] } else { 1.0 },
             call_prob: if k > 1 { strat[1] } else { 0.0 },
-            raise_prob: if k > 2 { strat[2] } else { 0.0 },
+            raise_prob: raise_prob,
         })
         i += 1
     }

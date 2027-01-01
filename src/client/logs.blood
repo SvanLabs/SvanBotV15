@@ -1,23 +1,75 @@
 /// Keeps the two logs that only help us look back from filling the disk. The hand log is never
-/// cut: it is what we learn from.
+/// cut or sealed: it is what we learn from, and no hand is ever deleted here. A decision or wire
+/// log past its cap is set aside, then sealed (gzip, verified against its SHA-256 before the
+/// plain copy goes). Two sealed generations are kept; a failed seal leaves the plain file where
+/// it was until the next rotation replaces it. Readers follow the live file by offset and never
+/// look at the generations, so sealing cannot disturb them.
 namespace svan.client
 
-/// A log this large is set aside; the one set aside before it goes.
+/// A log this large is set aside; the one set aside before it is sealed and goes, in time.
 const LOG_CAP: u64 = 200_000_000
 
-/// Renames `path` to `path.1` once it has passed `cap`. A look at the size and a rename: no
-/// bytes are copied.
-pub fn set_aside(path: str, cap: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !(std.sys.Fs.exists(path)?) { return }
-    if std.sys.Fs.stat(path)?.len <= cap { return }
+/// Renames `path` to `path.1` once it has passed `cap`, and says whether it did. A look at the
+/// size and a rename: no bytes are copied.
+pub fn set_aside(path: str, cap: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path)?) { return false }
+    if std.sys.Fs.stat(path)?.len <= cap { return false }
     std.sys.Fs.rename(path, "$path.1")?
+    true
+}
+
+/// The SHA-256 of some bytes, as hex.
+priv fn digest(bytes: [u8]) -> str { svan.update.hex(std.crypto.sha256(bytes)) }
+
+/// Seals plain bytes as one gzip member (Blood's own `std.compress.gzip`).
+pub fn seal_bytes(plain: [u8]) -> Vec<u8> { std.compress.gzip.compress(plain) }
+
+/// Opens sealed bytes only when they decompress to exactly `len` bytes whose SHA-256 is `hex`.
+/// A partial archive, a flipped byte or a wrong length is `None`, never a guess.
+pub fn open_sealed(gz: [u8], len: u64, hex: str) -> Option<Vec<u8>> {
+    let .Ok(back) = try std.compress.gzip.decompress(gz, len) else { return .None }
+    if back.len() != len || digest(back.view_of()) != hex { return .None }
+    .Some(back)
+}
+
+/// Seals the plain set-aside file at `path` (say `decisions-x.jsonl.1`) beside the live log as
+/// `decisions-x.jsonl.1.gz`, keeping the older sealed generation as `.2.gz` and dropping any
+/// before it. The plain copy is removed only after the sealed file on disk decompresses to the
+/// same bytes (length and SHA-256), so a full disk or a damaged archive never costs the plain
+/// log. False when there was nothing to seal or sealing failed; the plain file is then untouched.
+pub fn seal_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.exists(path)?) { return false }
+        let plain = std.sys.Fs.read(path)?
+        if plain.is_empty() { return false }
+        let want = digest(plain.view_of())
+        let stem: str = if path.ends_with(".1") { path[0..path.len() - 2].clone() } else { path.clone() }
+        let fresh = "$stem.new.gz"
+        std.sys.Fs.write_atomic(fresh, seal_bytes(plain.view_of()).view_of())?
+        // Verify what is on disk, not what is in memory.
+        let on_disk = std.sys.Fs.read(fresh)?
+        if open_sealed(on_disk.view_of(), plain.len(), want).is_none() {
+            std.sys.Fs.remove(fresh) ?? ()
+            return false
+        }
+        if std.sys.Fs.exists("$stem.2.gz")? { std.sys.Fs.remove("$stem.2.gz")? }
+        if std.sys.Fs.exists("$stem.1.gz")? { std.sys.Fs.rename("$stem.1.gz", "$stem.2.gz")? }
+        std.sys.Fs.rename(fresh, "$stem.1.gz")?
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Called between hands and before connecting, never during a turn: dropping an old 200 MB
-/// file takes the disk a moment.
+/// file takes the disk a moment, and sealing one takes a few seconds more (measured about
+/// 54 MB/s here, so under ten seconds for a full generation, once per rotation).
 fn Player.trim_logs(p: Player) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let dir = p.cfg.data_dir.clone()
     for path in ["$dir/decisions-${p.bot.name}.jsonl", "$dir/wire-${p.bot.name}.log"] {
-        try { set_aside(path, LOG_CAP)? } catch { e => say(p.bot.name, "trimming a log: $e") }
+        try {
+            if set_aside(path, LOG_CAP)? && !seal_file("$path.1") {
+                say(p.bot.name, "sealing $path.1 failed; the plain copy is kept")
+            }
+        } catch { e => say(p.bot.name, "trimming a log: $e") }
     }
 }

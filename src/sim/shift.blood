@@ -146,7 +146,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let read = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let read = svan.sim.train.load_hands_file(args[0])?
     let to = std.num.min(std.num.parse_u64(args[3]) ?? 0, read.len())
     let from = std.num.min(std.num.parse_u64(args[2]) ?? 0, to)
     let least = std.num.parse_u64(args[4]) ?? 150

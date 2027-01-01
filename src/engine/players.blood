@@ -51,7 +51,6 @@ const RECENT: f32 = 0.93
 /// Recent answers it takes before they can say anything.
 const RECENT_MIN: f32 = 6.0
 
-@derive(Copy)
 pub struct Stats {
     pub hit: [f32; 26]
     pub had: [f32; 26]
@@ -106,6 +105,17 @@ pub fn Stats.rate(s: Stats, habit: u64) -> f32 {
     (s.hit[habit] + p * PRIOR) / (s.had[habit] + PRIOR)
 }
 
+/// The field's average for a habit. A context habit borrows the average of the habit it refines.
+pub fn Stats.usual(habit: u64) -> f32 {
+    if habit < HABITS { return USUAL[habit] }
+    if habit == OPEN_EP || habit == OPEN_LP { return USUAL[OPEN] }
+    if habit == RERAISE_EP || habit == RERAISE_LP { return USUAL[RERAISE] }
+    if habit == CBET { return USUAL[BET_FLOP] }
+    if habit == CHECK_RAISE { return USUAL[RAISE_POST] }
+    if habit == OVERBET { return USUAL[SHOVE] }
+    0.5
+}
+
 /// How much stronger or weaker a player shows down than the 0.50 of a coin flip on the board.
 pub fn Stats.shown_residual(s: Stats) -> f32 { s.rate(SHOW_STRENGTH) - 0.5 }
 
@@ -114,6 +124,19 @@ pub fn Stats.look(s: Stats) -> [f32; 19] {
     let out: [f32; 19] = [0.0f32; 19]
     for h in 0..HABITS { out[h] = (s.rate(h) - USUAL[h]) * 2.0 }
     out[18] = std.f32.min(std.f32.log2(1.0 + s.hands) * 0.12, 1.0)
+    out
+}
+
+/// The 8 Book v2 context habits (OPEN_EP..SHOW_STRENGTH), centered and scaled like `look`.
+/// Returns zeros for any player with no observations in those buckets (feature v2, TKT-0224).
+pub fn Stats.look_context(s: Stats) -> [f32; 8] {
+    let out: [f32; 8] = [0.0f32; 8]
+    for k in 0..8u64 {
+        let h = HABITS + k
+        if s.had[h] > 0.0 && std.f32.is_finite(s.had[h]) {
+            out[k] = std.f32.clamp((s.rate(h) - Stats.usual(h)) * 2.0, -2.0, 2.0)
+        }
+    }
     out
 }
 
@@ -137,7 +160,7 @@ pub fn Book.len(b: Book) -> u64 { b.all.len() }
 
 pub fn Book.get(b: Book, name: str) -> Stats {
     match b.index.get_view(name) {
-        .Some(i) => b.all[i]
+        .Some(i) => b.all[i].clone()
         .None => {
             let s = Stats.new()
             s.fade = b.fade
@@ -151,17 +174,17 @@ pub fn Book.get(b: Book, name: str) -> Stats {
 pub fn Book.put(mut b: Book, name: str, s: Stats) {
     let found: Option<u64> = b.index.lookup(name)
     if found is .Some(i) {
-        b.all[i] = s
+        b.all[i] = s.clone()
         return
     }
     b.index.insert(name.clone(), b.all.len())
-    b.all.push(s)
+    b.all.push(s.clone())
     b.leans.push(Lean.new())
 }
 
 pub fn Book.lean(b: Book, name: str) -> Lean {
     match b.index.get_view(name) {
-        .Some(i) => b.leans[i]
+        .Some(i) => b.leans[i].clone()
         .None => Lean.new()
     }
 }
@@ -170,15 +193,15 @@ pub fn Book.lean(b: Book, name: str) -> Lean {
 pub fn Book.know(mut b: Book, name: str, l: Lean) {
     if b.index.get_view(name) is .None { b.put(name, Stats.new()) }
     let found: Option<u64> = b.index.lookup(name)
-    if found is .Some(i) { b.leans[i] = l }
+    if found is .Some(i) { b.leans[i] = l.clone() }
 }
 
 /// Takes over players from another book that knows them better. Two books often hold the same
 /// hands, so counts are never added up: whoever saw more hands is right.
 pub fn Book.fill(mut b: Book, other: Book) {
     other.index.for_each { name, i =>
-        if other.all[i].hands > b.get(name).hands { b.put(name, other.all[i]) }
-        if other.leans[i].evidence() > b.lean(name).evidence() { b.know(name, other.leans[i]) }
+        if other.all[i].hands > b.get(name).hands { b.put(name, other.all[i].clone()) }
+        if other.leans[i].evidence() > b.lean(name).evidence() { b.know(name, other.leans[i].clone()) }
     }
 }
 
@@ -235,7 +258,10 @@ pub fn Book.load(text: str) -> Book {
         if parts.len() != 2 || parts[0].contains("\r") { continue }
         let nums = parts[1].split(" ")
         if nums[0] == "lean" {
-            if Lean.load(nums) is .Some(l) { b.know(parts[0], l) }
+            // A lean line only belongs to a player whose count line loaded before it.
+            if b.index.get_view(parts[0]) is .Some(_) {
+                if Lean.load(nums) is .Some(l) { b.know(parts[0], l) }
+            }
             continue
         }
         let wide = nums.len() == 1 + STATS * 2

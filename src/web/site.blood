@@ -27,7 +27,7 @@ pub struct Picture {
     pub bytes: Vec<u8>,
 }
 
-const PICTURES: [str; 13] = ["saira.woff2", "familjen-grotesk.woff2", "martian-mono.woff2", "icon-192.png", "tokens.css", "look.js", "light.js", "core.js", "views.js", "space.js", "sound.js", "palette.js", "app.webmanifest"]
+const PICTURES: [str; 14] = ["saira.woff2", "familjen-grotesk.woff2", "martian-mono.woff2", "icon-192.png", "tokens.css", "look.js", "light.js", "core.js", "views.js", "space.js", "sound.js", "palette.js", "app.webmanifest", "changelog.json"]
 /// Route numbers from here on are places in `Assets.pictures`.
 const FIRST_PICTURE: u32 = 100
 
@@ -36,6 +36,7 @@ priv fn kind_of(name: str) -> str {
     else if name.ends_with(".js") { "text/javascript; charset=utf-8" }
     else if name.ends_with(".css") { "text/css; charset=utf-8" }
     else if name.ends_with(".webmanifest") { "application/manifest+json" }
+    else if name.ends_with(".json") { "application/json; charset=utf-8" }
     else { "image/png" }
 }
 
@@ -65,7 +66,7 @@ priv fn answer(status: u16, kind: str, body: str) -> http.Response {
 }
 
 priv fn picture(p: Picture) -> http.Response {
-    let cache = if p.kind.starts_with("text/") || p.kind == "application/manifest+json" { "no-store" }
+    let cache = if p.kind.starts_with("text/") || p.kind == "application/manifest+json" || p.kind.starts_with("application/json") { "no-store" }
         else if p.kind == "font/woff2" { "public, max-age=604800, immutable" }
         else { "public, max-age=86400" }
     http.Response.bytes(200, p.bytes.clone())
@@ -207,6 +208,8 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str, keys_p
         b.add(.Get, "/api/setup", 18)?
         b.add(.Post, "/setup", 19)?
         b.add(.Get, "/api/incident-report", 20)?
+        b.add(.Get, "/api/fixes", 21)?
+        b.add(.Get, "/api/experiments", 22)?
         for i in 0u64..files.pictures.len() { b.add(.Get, files.pictures[i].path, FIRST_PICTURE + i.to_u32())? }
     }
 
@@ -233,7 +236,7 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str, keys_p
             0 => answer(200, "text/html; charset=utf-8", files.html),
             1 => answer(200, "text/css; charset=utf-8", files.css),
             2 => answer(200, "text/javascript; charset=utf-8", files.js),
-            3 => answer(200, "application/json", state_json(live_files(data), load_known(data), now, until > 0, up.look(), until, until == 0 && !cookie_of(req).is_empty(), svan.client.paused(data))),
+            3 => answer(200, "application/json", state_json(live_files(data), load_known(data), now, Access { owner: until > 0, ended: until == 0 && !cookie_of(req).is_empty(), paused: svan.client.paused(data) }, up.look(), until)),
             5 => {
                 let done = order(req, until > 0, up)
                 if done.status == 202 { note_door(data, "update", browser(req), now) }
@@ -247,8 +250,19 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str, keys_p
             },
             7 => player(req, until > 0, data),
             // They hold our cards and thoughts.
-            8 | 9 | 10 | 11 | 13 | 14 | 17 | 18 | 20 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),
-            8 => answer(200, "application/json", hands_json(data, Wanted.from(query), names_of(live_files(data)))),
+            8 | 9 | 10 | 11 | 13 | 14 | 17 | 18 | 20 | 21 | 22 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can look through our hands. Sign in with the owner's key.\n"),
+            8 => {
+                let ours = names_of(live_files(data))
+                if ours.is_empty() {
+                    // With no live files yet (restored data, early start), use the log names.
+                    for e in std.sys.Fs.list(data) ?? [] {
+                        if e.name.starts_with("hands-") && e.name.ends_with(".jsonl") {
+                            ours.push(std.text.lower(e.name["hands-".len()..e.name.len() - ".jsonl".len()].clone()))
+                        }
+                    }
+                }
+                answer(200, "application/json", hands_json(data, Wanted.from(query), ours))
+            },
             9 => {
                 let q = http.Form.parse(query)
                 if hand_json(data, http.Form.get_cloned(q, "bot") ?? "", http.Form.get_cloned(q, "id") ?? "") is .Some(found) { answer(200, "application/json", found) }
@@ -267,6 +281,12 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str, keys_p
             },
             17 => answer(200, "application/json", whole_json(std.sys.Fs.read_text(lab) ?? "")),
             20 => answer(200, "text/plain; charset=utf-8", Incidents.open(data).report(wall_ms(), std.sys.Fs.read_text("$data/web/health.json") ?? "null", look_at_machine(), (svan.update.id_of(svan.update.first_line("version")) ?? ""))),
+            21 => answer(200, "application/json", fixes_json(std.sys.Fs.read_text("$data/web/health.json") ?? "", std.sys.Fs.read_text("$data/web/incidents.json") ?? "", std.sys.Fs.read_text(lab) ?? "", now)),
+            22 => {
+                let found = std.sys.Fs.read_text("$data/web/experiments.json") ?? "[]"
+                if whole_json(found) == "null" { found = "[]" }
+                answer(200, "application/json", found)
+            },
             18 => answer(200, "application/json", setup_json(data, keys_path)),
             19 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can change setup. Sign in with the owner's key.\n"),
             19 => {

@@ -4,17 +4,25 @@
 // a larger point is seen in more hands, a white ring is at our tables now. Needs WebGL2; the flat map and the list hold the same.
 const Space = (() => {
   const { SHADERS, shader, points, look } = Light;
-  let canvas = null, gl = null, tools = null, players = [], yaw = -.62, pitch = .32, hold = null, over = -1, tell = () => {};
+  let canvas = null, gl = null, tools = null, players = [], yaw = -.62, pitch = .32, hold = null, over = -1, tell = () => {}, watch = null;
   const place = p => [p.x * 2.4 - 1.2, p.y * 2.4 - 1.2, 1.2 - p.z * 2.4];
   function view() { const wide = canvas.width / canvas.height; return look(yaw, pitch, wide < 1 ? 6.2 : 4.3, wide, .02, 0); }
-  function begin(node, say) {
+  function begin(node, say, lost = () => {}) {
     tell = say;
-    if (canvas === node) return !!gl;
-    canvas = node;
+    if (canvas === node && gl) return true;
+    if (canvas === node) {
+      // The context was lost: a fresh canvas gets a new one, without old listeners or state.
+      const fresh = node.cloneNode(false);
+      node.replaceWith(fresh);
+      canvas = fresh;
+    } else {
+      canvas = node;
+    }
+    gl = null; tools = null; over = -1; hold = null;
     gl = canvas.getContext("webgl2", { alpha: false, antialias: false, powerPreference: "low-power" });
     const dust = gl && shader(gl, SHADERS.dust), wire = gl && shader(gl, SHADERS.wire);
     if (!dust || !wire) { gl = null; return false; }
-    canvas.addEventListener("webglcontextlost", e => { e.preventDefault(); gl = null; tools = null; });
+    canvas.addEventListener("webglcontextlost", e => { e.preventDefault(); gl = null; tools = null; lost(); });
     tools = { dust: Object.assign(points(gl, dust, [["place", 3], ["tone", 3], ["shine", 1], ["size", 1]], 4000), dust), wire: Object.assign(points(gl, wire, [["place", 3], ["tone", 3], ["shine", 1]], 4000), wire) };
     canvas.addEventListener("pointerdown", e => { hold = [e.clientX, e.clientY, 0]; canvas.setPointerCapture(e.pointerId); });
     canvas.addEventListener("pointermove", e => {
@@ -29,7 +37,8 @@ const Space = (() => {
       if (!turn) return;
       e.preventDefault(); yaw += turn[0]; pitch = Math.min(1.2, Math.max(-.2, pitch + turn[1])); paint();
     });
-    new ResizeObserver(paint).observe(canvas);
+    watch?.disconnect();
+    watch = new ResizeObserver(paint); watch.observe(canvas);
     return true;
   }
   function find(x, y) {

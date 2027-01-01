@@ -8,6 +8,45 @@ test "a mix is a share from 0 to 1" {
     assert share("keep").is_none()
 }
 
+test "soft teacher target is deterministic, sums to one, masks illegal actions" {
+    let w = [-2.0f32; 10]
+    w[1] = -0.25
+    w[3] = 0.0
+    w[5] = -1.0
+    let a = soft_target(w, true, true, 2.0)
+    let b = soft_target(w, true, true, 2.0)
+    let sum: f32 = 0.0
+    for x in a { sum += x }
+    assert a == b
+    assert std.f32.abs(sum - 1.0) < 1.0e-5
+    assert a[0] > 0.0 && a[1] > 0.0 && a[3] > a[1] && a[5] < a[1]
+    assert a[3] > 0.4
+    let no_raise = soft_target(w, false, false, 2.0)
+    assert no_raise[0] == 0.0 && no_raise[1] == 1.0 && no_raise[3] == 0.0
+    let sharp = soft_target(w, true, true, 8.0)
+    assert sharp[3] > a[3]
+    let flat: [f32; 10] = [0.0f32; 10]
+    assert soft_target(flat, false, false, 2.0)[1] == 1.0
+    assert soft_target(flat, false, false, 0.0)[1] == 0.0
+}
+
+test "held-out measure reports zero loss when only the passive action is legal" {
+    let x: [f32; 64] = [0.0f32; 64]
+    let t: [f32; 16] = [0.0f32; 16]
+    t[0] = 1.0
+    let want: [f32; 10] = [0.0f32; 10]
+    want[1] = 1.0
+    let lesson = Lesson {
+        x, t, worth: [0.0f32; 10], want, soft: true,
+        can_fold: false, can_raise: false, weight: 1.0,
+    }
+    let s = measure(svan.engine.Policy.new(1), [lesson])
+    assert s.count == 1
+    assert std.f64.abs(s.nats) < 1.0e-5
+    assert std.f64.abs(s.ece) < 1.0e-5
+    assert std.f64.abs(s.top - 1.0) < 1.0e-9
+}
+
 test "lesson takeover gate requires z >= 2.5 and non-weak field" {
     assert should_take_over(25.0, 10.0, false)
     assert should_take_over(30.0, 10.0, false)

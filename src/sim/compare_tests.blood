@@ -73,6 +73,45 @@ test "parse_mode supports legacy and combined aivat/dup tokens" {
     assert m3.dup && !m3.aivat
 }
 
+test "switch_on parses per-side build switches including dev and gate fixes" {
+    let b = svan.engine.Brain {
+        policy: svan.engine.Policy.new(1),
+        more: [],
+        own: .None,
+        combos: svan.engine.Combos.new(),
+    }
+    assert !b.deviation
+    assert b.lean_layout && !b.sure_fold && !b.pos_fix && !b.clamp_min
+    assert switch_on(mut b, "lean=0") && !b.lean_layout
+    assert switch_on(mut b, "sure=0") && !b.sure_fold
+    assert switch_on(mut b, "pos=0") && !b.pos_fix
+    assert switch_on(mut b, "clamp=0") && !b.clamp_min
+    assert switch_on(mut b, "lean=1") && b.lean_layout
+    assert switch_on(mut b, "sure=1") && b.sure_fold
+    assert switch_on(mut b, "pos=1") && b.pos_fix
+    assert switch_on(mut b, "clamp=1") && b.clamp_min
+    assert switch_on(mut b, "dev=1") && b.deviation
+    assert switch_on(mut b, "dev=0") && !b.deviation
+    assert !b.safe_exploit
+    assert switch_on(mut b, "exp=1") && b.safe_exploit
+    assert switch_on(mut b, "exp=0") && !b.safe_exploit
+    assert switch_on(mut b, "solve=0") && !b.solve_river
+    assert switch_on(mut b, "solve=1") && b.solve_river
+    assert switch_on(mut b, "count=1") && b.count
+    assert switch_on(mut b, "count=0") && !b.count
+    assert switch_on(mut b, "atlas")
+    assert switch_on(mut b, "apart") && b.apart
+    assert switch_on(mut b, "rshrink=0") && !b.rshrink
+    assert switch_on(mut b, "rshrink=1") && b.rshrink
+    assert switch_on(mut b, "drshrink=0") && !b.deep_rshrink
+    assert switch_on(mut b, "drshrink=1") && b.deep_rshrink
+    assert switch_on(mut b, "bdamp=0") && b.bluff_damp == 0.0
+    assert switch_on(mut b, "bdamp=1") && std.f32.abs(b.bluff_damp - svan.engine.BLUFF_DAMP_DEFAULT) < 1.0e-6
+    assert switch_on(mut b, "bdamp=0.10") && std.f32.abs(b.bluff_damp - 0.10) < 1.0e-6
+    assert !switch_on(mut b, "bdamp=0.90")
+    assert !switch_on(mut b, "bogus")
+}
+
 test "difference_aivat_on gives exact zero for identical builds" {
     let b = svan.engine.Brain {
         policy: svan.engine.Policy.new(1),
@@ -82,8 +121,9 @@ test "difference_aivat_on gives exact zero for identical builds" {
     }
     let t = svan.poker.Table.deal([2000, 2000, 2000], [0, 10, 20], 0, 20)
     let looks: [[f32; 19]; 6] = [[0.0f32; 19]; 6]
-    let s = svan.sim.arena.Setup { t, hero: 0, record: 0, looks }
+    let blank = svan.engine.Read.none()
+    let s = svan.sim.arena.Setup { t, hero: 0, record: 0, looks, reads: [blank; 6] }
     let effort = svan.engine.Effort { boards: 4, samples: 16, runs: 2 }
-    let d = difference_aivat_on(b, b, b, s, .Rules, effort, effort, 42, false, false, false, svan.engine.AtlasIndex.empty(), b"", true, true)
+    let d = difference_aivat_on(b, b, b, s, .Rules, effort, effort, 42, Atlases { a: false, b: false, f: false }, svan.engine.AtlasIndex.empty(), b"", Controls { aivat: true, dup: true })
     assert d == 0.0
 }

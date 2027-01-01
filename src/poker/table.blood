@@ -5,7 +5,6 @@ namespace svan.poker
 pub const MAX_PLAYERS: u64 = 6
 
 /// Players are numbered 0..n clockwise. Chips are whole.
-@derive(Copy)
 pub struct Table {
     pub n: u64
     pub button: u64
@@ -157,6 +156,7 @@ pub fn Table.can_raise(t: Table) -> bool {
 }
 
 pub fn Table.fold(mut t: Table) {
+    if t.actor >= t.n { return }
     let i = t.actor
     t.folded |= bit(i)
     t.actor = t.next_from(i)
@@ -164,6 +164,7 @@ pub fn Table.fold(mut t: Table) {
 
 /// Checks when there is nothing to call.
 pub fn Table.call(mut t: Table) {
+    if t.actor >= t.n { return }
     let i = t.actor
     let pay = t.to_call()
     if t.street == 0 && t.raises == 0 && pay > 0 { t.limpers += 1 }

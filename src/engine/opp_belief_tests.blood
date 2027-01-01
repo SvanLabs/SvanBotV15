@@ -1,0 +1,70 @@
+namespace svan.engine
+
+test "unknown opponent has zero exploit trust and no shift" {
+    let b = OpponentBelief.of(Stats.new(), Lean.new())
+    assert b.hands == 0.0
+    assert b.sample_conf == 0.0
+    assert !b.shift_detected
+    assert b.exploit_trust == 0.0
+}
+
+test "style shift and OOD disagreement collapse exploit trust safely" {
+    let s = Stats.new()
+    s.hands = 120.0
+    s.had[ENTER] = 80.0; s.hit[ENTER] = 16.0
+    s.had[FOLD_BIG] = 40.0; s.hit[FOLD_BIG] = 34.0
+    s.had[FOLD_FLOP] = 40.0; s.hit[FOLD_FLOP] = 28.0
+    // Steady player: recent matches long-run.
+    s.had_new[ENTER] = 12.0; s.hit_new[ENTER] = 2.4
+    let steady = OpponentBelief.of(s, Lean.new())
+    assert !steady.shift_detected
+    assert steady.exploit_trust > 0.5
+
+    // High OOD spread from 6-net disagreement attenuates trust.
+    let ood = steady.with_spread(0.5)
+    assert ood.exploit_trust < steady.exploit_trust * 0.5
+
+    // Sudden maniac shift: recent ENTER jumps from 20% to 90%.
+    s.had_new[ENTER] = 12.0; s.hit_new[ENTER] = 11.0
+    let shifted = OpponentBelief.of(s, Lean.new())
+    assert shifted.shift_detected
+    assert shifted.shift_score > SHIFT_THRESHOLD
+    assert shifted.exploit_trust < steady.exploit_trust * 0.4
+}
+
+test "exploit trust stays zero during warm-up and ramps smoothly past MIN_EXPLOIT_HANDS" {
+    let s = Stats.new()
+    s.had[ENTER] = 40.0; s.hit[ENTER] = 8.0
+    s.had[FOLD_BIG] = 25.0; s.hit[FOLD_BIG] = 21.0
+    s.had[FOLD_FLOP] = 25.0; s.hit[FOLD_FLOP] = 18.0
+    s.had_new[ENTER] = 12.0; s.hit_new[ENTER] = 2.4
+
+    s.hands = 0.0
+    let b0 = OpponentBelief.of(s, Lean.new())
+    assert b0.sample_conf == 0.0 && b0.exploit_trust == 0.0
+
+    s.hands = 10.0
+    let b10 = OpponentBelief.of(s, Lean.new())
+    assert b10.sample_conf == 0.0 && b10.exploit_trust == 0.0
+
+    s.hands = 24.0
+    let b24 = OpponentBelief.of(s, Lean.new())
+    assert b24.sample_conf == 0.0 && b24.exploit_trust == 0.0
+    assert b24.with_spread(0.0).exploit_trust == 0.0
+
+    s.hands = MIN_EXPLOIT_HANDS
+    let b25 = OpponentBelief.of(s, Lean.new())
+    assert b25.sample_conf == 0.0 && b25.exploit_trust == 0.0
+
+    s.hands = 35.0
+    let b35 = OpponentBelief.of(s, Lean.new())
+    assert b35.exploit_trust > 0.0 && b35.exploit_trust < 0.5
+
+    s.hands = 80.0
+    let b80 = OpponentBelief.of(s, Lean.new())
+    assert b80.exploit_trust > 0.5 && b80.exploit_trust > b35.exploit_trust
+
+    s.hands = 120.0
+    let b120 = OpponentBelief.of(s, Lean.new())
+    assert b120.exploit_trust > b80.exploit_trust
+}

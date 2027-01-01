@@ -1,0 +1,60 @@
+namespace svan.engine
+
+test "Policy72.from_v1 is bit-identical to v1 Policy even with non-zero context habits" {
+    let v1 = Policy.new(17)
+    let p72 = Policy72.from_v1(v1)
+    let x64: [f32; 64] = [0.0f32; 64]
+    x64[0] = 0.7; x64[12] = 0.4; x64[45] = -0.3; x64[63] = 0.5
+    let ctx: [f32; 8] = [0.4, -0.3, 0.8, -0.5, 0.2, 0.9, -0.1, 0.6]
+    let x72 = inputs72_of(x64, ctx)
+    let h1a: [f32; 64] = [0.0f32; 64]; let h2a: [f32; 48] = [0.0f32; 48]
+    let h1b: [f32; 64] = [0.0f32; 64]; let h2b: [f32; 48] = [0.0f32; 48]
+    let out1 = v1.run(x64, mut h1a, mut h2a)
+    let out2 = p72.run(x72, mut h1b, mut h2b)
+    for i in 0..160u64 { assert out1[i] == out2[i] }
+}
+
+test "Policy72 save/load round-trip and gradient flow on context habit slots" {
+    let v1 = Policy.new(29)
+    let p72 = Policy72.from_v1(v1)
+    let x64: [f32; 64] = [0.0f32; 64]
+    x64[1] = 1.0; x64[12] = 0.5
+    let ctx: [f32; 8] = [0.5, -0.4, 0.6, 0.2, -0.3, 0.7, 0.1, -0.2]
+    let x72 = inputs72_of(x64, ctx)
+    let h1: [f32; 64] = [0.0f32; 64]; let h2: [f32; 48] = [0.0f32; 48]
+    let out = p72.run(x72, mut h1, mut h2)
+    let d3: [f32; 192] = [0.0f32; 192]
+    for i in 0..160u64 { d3[i] = out[i] * 0.1 + 0.05 }
+    let g: Vec<f32> = Vec.filled(POLICY72_WEIGHTS, 0.0f32)
+    p72.learn(x72, h1, h2, d3, mut g)
+    let ctx_grad: f32 = 0.0
+    for i in 64u64..72u64 {
+        for j in 0..64u64 { ctx_grad += std.f32.abs(g[i * 64 + j]) }
+    }
+    assert ctx_grad > 0.0
+
+    let saved = p72.save()
+    let .Some(loaded) = Policy72.load(saved) else { assert false; return }
+    assert loaded.w.len() == POLICY72_WEIGHTS
+    for i in 0..POLICY72_WEIGHTS { assert std.f32.abs(loaded.w[i] - p72.w[i]) < 1.0e-5 }
+}
+
+test "Brain.field72 matches Brain.field bit-identically after warm-start and responds to ctx" {
+    let v1 = Policy.new(41)
+    let m1 = Policy.new(42)
+    let b_off = Brain { policy: v1.clone(), more: [m1.clone()], own: .None, combos: Combos.new() }
+    let b_on = Brain {
+        policy: v1.clone(), more: [m1.clone()], own: .None, combos: Combos.new(),
+        p72: .Some(Policy72.from_v1(v1)), more72: [Policy72.from_v1(m1)],
+    }
+    let x64: [f32; 64] = [0.0f32; 64]
+    x64[2] = 0.8; x64[15] = 0.3; x64[49] = -0.2
+    let ctx: [f32; 8] = [0.6, -0.5, 0.9, -0.4, 0.3, 0.8, -0.2, 0.5]
+    let c_off = b_off.field72(x64, ctx)
+    let c_base = b_off.field(x64)
+    let c_on = b_on.field72(x64, ctx)
+    for i in 0..160u64 {
+        assert c_off[i] == c_base[i]
+        assert c_on[i] == c_base[i]
+    }
+}

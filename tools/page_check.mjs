@@ -17,7 +17,7 @@ function fake() {
   return node;
 }
 const nodes = new Map();
-const PAGES = ["home", "table", "players", "hands", "stats", "health", "lab", "command", "help", "about", "setup", "updates"];
+const PAGES = ["home", "table", "players", "hands", "stats", "health", "lab", "fixes", "command", "help", "about", "setup", "updates"];
 const document = {
   hidden: true, title: "", addEventListener() {}, createElement: fake, querySelector: fake,
   getElementById: id => nodes.get(id) ?? nodes.set(id, fake()).get(id),
@@ -68,7 +68,9 @@ vm.runInContext(`
   examined = Date.now(); health = { at: 1, streets: [[evil.text, 5, 5, 5, 5]], bots: [[evil.text, 5, 5, 5, 5, 5, 5]], why: [[evil.text, 5]], events: [[5, evil.text, evil.text, evil.text, evil.text]], fit: { at: 5, hands: 5, habits: [[evil.text, 5, 5, 5, 5, 5]] }, logs: 5, doubles: 5, saved: { at: 1, lines: 5, missing: 5, late: true, room: 5 }, started: 5, used: 5, free: 5, total: 5 };
   trend = [1, 2, 3, 4].map(i => ({ at: i * 6e5, turns: 5, safe: 5, usual: 5, slow: 5, slowest: 5, hands: 5, used: 5, free: 5, logs: i, busy: 5, bots: 5 }));
   entries = { since: 5, doors: [{ at: 5, what: evil.text, by: evil.text }, { at: 5, what: "in", by: evil.text }], incidents: [{ kind: evil.text, what: evil.text, from: 5, until: 0 }, { kind: "slow", what: evil.text, from: 5, until: 9, seen: true }] };
-  lab = { at: 5, nets: [[evil.text, evil.text, evil.text, evil.text, evil.text, evil.text, evil.text]], experiments: [{ date: evil.text, name: evil.text, idea: evil.text, test: evil.text, result: evil.text, verdict: evil.text, note: evil.text }], gates: [{ name: evil.text, state: evil.text, why: evil.text }] }; asked_lab = Date.now();
+  lab = { at: 5, nets: [[evil.text, evil.text, evil.text, evil.text, evil.text, evil.text, evil.text]], experiments: [{ date: evil.text, name: evil.text, idea: evil.text, test: evil.text, result: evil.text, verdict: evil.text, note: evil.text, status: "passed", links: { manifest: "docs/experiments/manifests/x.json", report: evil.text, bad: "javascript:alert(1)" } }], gates: [{ name: evil.text, state: evil.text, why: evil.text }] }; asked_lab = Date.now();
+  fixesData = { at: 5, prompts: [{ id: evil.text, kind: evil.text, title: evil.text, problem: evil.text, evidence: evil.text, files: [evil.text], prompt: evil.text, links: ["docs/experiments/evidence/x.txt", "javascript:alert(1)", evil.text], timestamp: 5 }] }; asked_fixes = Date.now(); drawFixes();
+  experimentsData = [{ date: evil.text, id: evil.text, name: evil.text, idea: evil.text, status: "passed", verdict: "kept", delta: 9.45, ci: [-17.36, 36.26], result: evil.text, links: { manifest: "docs/experiments/manifests/x.json", evidence: "docs/experiments/evidence/x.txt", bad: "javascript:alert(1)" } }, { date: "2027-01-01", id: evil.text + "q", name: evil.text + "q", idea: evil.text, status: "queued", delta: null, ci: null, links: { manifest: evil.text } }]; asked_exp = Date.now();
   drawLab(); drawHealth(); drawLight(); drawDays(); drawChoices(); el("seekfor").value = evil.rivals[0].name.slice(0, 3); find_(); el("seekfor").value = "biggest losses against " + evil.text; find_(); lately = [evil.text]; el("seekfor").value = ""; find_();
   Pulse.note(state.bots, 5); Pulse.note(state.bots.map(b => ({ ...b, hand: b.hand + 1 })), 9); el("pulse").innerHTML = Pulse.picture(state.bots, 10); mapWay = "space"; tellRoom({ name: evil.text, x: 1, z: 1, net: 5, read: { raises: 5, hands: 9 } });
   for (const two of [-1, 0]) { matrix = { minds: state.bots[0].think.others, names: [evil.text, evil.text], title: evil.text, one: 1, two, show: "" }; drawMatrix(); }

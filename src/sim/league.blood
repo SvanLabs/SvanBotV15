@@ -21,10 +21,18 @@ pub fn z(mean: f32, error: f32) -> f32 {
     if error > 0.0 { mean / error } else { 0.0 }
 }
 
+/// The names of one results line: build, opponent, who sat across, and what is measured.
+pub struct Row {
+    pub build: str
+    pub rival: str
+    pub crowd: str
+    pub measure: str
+}
+
 /// One line of the results table: build, opponent, who sat across, what is measured, and the numbers.
 /// `measure` is "chips" for a build's own result, or "diff" for its gap to an earlier build.
-pub fn row(build: str, rival: str, crowd: str, measure: str, tables: u64, mean: f32, error: f32, cut: f32) -> str {
-    "$build,$rival,$crowd,$measure,$tables,$mean,$error,$cut\n"
+pub fn row(r: Row, tables: u64, mean: f32, error: f32, cut: f32) -> str {
+    "${r.build},${r.rival},${r.crowd},${r.measure},$tables,$mean,$error,$cut\n"
 }
 
 /// The header that starts a new results table.
@@ -47,7 +55,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let name = args[1]
     let cand = svan.sim.arena.load_brain(args[2])?
     let field = svan.sim.arena.load_brain(args[3])?
@@ -74,14 +82,14 @@ fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fail
             svan.sim.arena.play(cand, field, all[i * 7919 % all.len()], .Mind, crowd, effort, i)
         })
         let (mean, error, cut) = svan.sim.arena.sum_up(mine)
-        out = "$out${row(name, "-", kind, "chips", count, mean, error, cut)}"
+        out = "$out${row(Row { build: name.clone(), rival: "-", crowd: kind.clone(), measure: "chips" }, count, mean, error, cut)}"
         std.sys.Stdio.write_out("$name vs field $kind: $mean ± $error chips a table, $cut with big tables cut\n")?
         for e in 0..earlier.len() {
             let theirs = std.tasks.par_map_dynamic(jobs, 8, { i =>
                 svan.sim.arena.play(earlier[e], field, all[i * 7919 % all.len()], .Mind, crowd, effort, i)
             })
             let (gap, gap_error, gap_cut) = paired(mine, theirs)
-            out = "$out${row(name, earlier_names[e], kind, "diff", count, gap, gap_error, gap_cut)}"
+            out = "$out${row(Row { build: name.clone(), rival: earlier_names[e].clone(), crowd: kind.clone(), measure: "diff" }, count, gap, gap_error, gap_cut)}"
             std.sys.Stdio.write_out("$name minus ${earlier_names[e]} ($kind): $gap ± $gap_error (z ${z(gap, gap_error)})\n")?
         }
     }

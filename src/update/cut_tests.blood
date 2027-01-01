@@ -88,6 +88,22 @@ priv fn dying_step(home: str, left: std.sync.Atomic<i64>, now: i64) -> bool need
     }
 }
 
+/// One step of the updater on a computer whose filesystem is already cut: false when the cut was
+/// hit, true when the step finished. The journal on disk is whatever the step left behind.
+priv fn cut_step_fails(home: str, left: std.sync.Atomic<i64>, now: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    provide { Cut(left), Pretend(home.clone()) } {
+        try {
+            let u = Updater.open(places(home))?
+            u.step(now)?
+            true
+        } catch { e => {
+            // The cut is the expected failure; report any other error so a broken step is not hidden.
+            if left.load(std.sync.Ordering.Relaxed) >= 0 { std.sys.Stdio.eprintln("cut_step_fails: $e") }
+            false
+        } }
+    }
+}
+
 /// The computer starts again: every program has a new number and runs what `current` points to.
 priv fn reboot(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for unit in [BOTS, SITE] {
@@ -219,7 +235,7 @@ test "bots that keep starting anew are undone long before the five minutes are o
     }
 }
 
-test "a table that is never free is waited for ten minutes, not longer" {
+test "a table that is never free is stopped after twenty seconds, not waited for ten minutes" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("up")?
         defer { std.r#test.TempDir.close(move tmp) ?? () }
@@ -228,8 +244,8 @@ test "a table that is never free is waited for ten minutes, not longer" {
             ready(home)?
             offer("$home/next", "bbbb Second", "plays")?
             ask(home, "install", "bbbb")?
-            assert run_for(home, 1_000_000, 598, "playing")?.phase == "waiting"
-            assert run_for(home, 1_598_000, 6, "playing")?.phase == "trial"
+            assert run_for(home, 1_000_000, 18, "playing")?.phase == "waiting"
+            assert run_for(home, 1_018_000, 8, "playing")?.phase == "trial"
         }
     }
 }
@@ -244,9 +260,10 @@ test "after a power cut the bots get time to return, so one that is deaf is stil
             offer("$home/next", "bbbb Deaf", "deaf")?
             ask(home, "install", "bbbb")?
             assert run_for(home, 1_000_000, 4, "playing")?.phase == "waiting"
-            // An hour later nobody is connected yet.
+            // An hour later nobody is connected yet. The pause lets the switch go ahead; the trial
+            // must still find out that the new bots never come.
             reboot(home)?
-            assert run_for(home, 4_600_000, 20, "offline")?.phase == "waiting"
+            assert run_for(home, 4_600_000, 20, "offline")?.phase == "trial"
             let s = run_for(home, 4_620_000, 500, "seated")?
             assert s.phase == "idle" && s.live == "aaaa First" && s.bad == ["bbbb"]
         }
@@ -289,15 +306,40 @@ test "a list of files is taken only whole, and only for files inside" {
             ("$sum  ./models/./a.net", "outside its folder"), ("$sum  ./models//a.net", "outside its folder"), ("$sum  ./../next/models/a.net", "outside its folder")] {
             put("$next/SUMS", "$sums$line\n")?
             let why = ""
-            try { let _ = fetch(next, home, "bbbb", "")? } catch { Refused { why: w } => { why = w }, std.sys.IoError { .. } => { why = "disk" } }
+            try { let _ = fetch(Fetch { next: next.clone(), home: home.clone(), id: "bbbb", signer: "" })? } catch { Refused { why: w } => { why = w }, std.sys.IoError { .. } => { why = "disk" } }
             assert why.contains(want)
         }
         // A name of one letter is a name. Programs run, everything else is only read.
         put("$next/x", "1")?
         put("$next/SUMS", "$sums$sum  ./x\n")?
-        let dir = fetch(next, home, "bbbb", "")?
+        let dir = fetch(Fetch { next: next.clone(), home: home.clone(), id: "bbbb", signer: "" })?
         assert first_line("$dir/x") == "1"
         assert std.sys.Fs.stat("$dir/svan")?.mode & 511 == 448 && std.sys.Fs.stat("$dir/x")?.mode & 511 == 384
         assert std.sys.Fs.stat("$dir/models/a.net")?.mode & 511 == 384
+    }
+}
+
+test "a failed pause removal leaves the pause journal alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("upexists")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = "${tmp.path()}"
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            put("$home/data/web/paused", "paused by updater 2000000\n")?
+            let u = Updater.open(places(home))?
+            u.s.phase = "idle"
+            u.s.resume_bots = true
+            u.s.paused_at = 2_000_000
+            u.s.pause_wait_at = 2_000_000
+            u.save()?
+            // Cut the pause removal: it must fail without clearing the journal or the pause.
+            let left = std.sync.Atomic.new<i64>(0)
+            let ok = cut_step_fails(home.clone(), left, 2_000_000)
+            assert ok
+            // The updater kept its journal instead of reading a failed remove as "released".
+            assert u.s.resume_bots && u.s.paused_at == 2_000_000 && u.s.pause_wait_at == 2_000_000
+            assert std.sys.Fs.exists("$home/data/web/paused")?
+        }
     }
 }

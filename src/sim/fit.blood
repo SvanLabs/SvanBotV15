@@ -94,7 +94,7 @@ fn unseen(hands: [svan.api.Record], from: u64) -> (u64, f64, f64, u64) {
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
-    let hands = svan.sim.train.load_hands(std.sys.Fs.read(args[0])?)
+    let hands = svan.sim.train.load_hands_file(args[0])?
     let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
     let from = hands.len() - std.num.min(hands.len(), std.num.parse_u64(args[2]) ?? 0)
     let met: Map<str, u64> = Map.new<str, u64>()

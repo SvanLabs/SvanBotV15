@@ -21,3 +21,95 @@ test "a log past its size is set aside, and only one old one is kept" {
         assert std.os.target() is .Windows || std.sys.Fs.stat(old)?.mode & 511 == 384
     }
 }
+
+priv fn log_text(tag: str, lines: u64) -> str {
+    let out: str = ""
+    for i in 0..lines { out.push("{\"tag\":\"$tag\",\"n\":$i,\"row\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n") }
+    out
+}
+
+priv fn sha_of(text: str) -> str { svan.update.hex(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+
+test "a set-aside log seals byte-exact, and damaged archives are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/decisions-me.jsonl"
+        let text = log_text("a", 50)
+        std.sys.write_text(path, text)?
+        assert set_aside(path, 1)?
+        assert seal_file("$path.1")
+        assert !(std.sys.Fs.exists("$path.1")?) && (std.sys.Fs.exists("$path.1.gz")?)
+        let gz = std.sys.Fs.read("$path.1.gz")?
+        let back = open_sealed(gz.view_of(), text.len(), sha_of(text)) ?? fail std.NotFound {}
+        let got = std.text.from_utf8_slice(back.view_of())?
+        assert got == text
+        // Log-like text seals to well under half.
+        assert gz.len() * 2 < text.len()
+        // A partial archive, one flipped byte, a wrong length and a wrong checksum all refuse.
+        assert open_sealed(gz.slice(0, gz.len() - 10).view_of(), text.len(), sha_of(text)).is_none()
+        let bad = gz.clone()
+        let mid = bad.len() / 2
+        bad[mid] = bad[mid] ^ 1u8
+        assert open_sealed(bad.view_of(), text.len(), sha_of(text)).is_none()
+        assert open_sealed(gz.view_of(), text.len() + 1, sha_of(text)).is_none()
+        assert open_sealed(gz.view_of(), text.len(), sha_of("other")).is_none()
+    }
+}
+
+test "sealing keeps two generations and drops the older" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/decisions-me.jsonl"
+        for tag in ["a", "b", "c"] {
+            std.sys.write_text(path, log_text(tag, 20))?
+            assert set_aside(path, 1)?
+            assert seal_file("$path.1")
+        }
+        assert !(std.sys.Fs.exists("$path.1")?) && !(std.sys.Fs.exists("$path.3.gz")?) && !(std.sys.Fs.exists("$path.new.gz")?)
+        let newest = open_sealed(std.sys.Fs.read("$path.1.gz")?.view_of(), log_text("c", 20).len(), sha_of(log_text("c", 20))) ?? fail std.NotFound {}
+        assert std.text.from_utf8_slice(newest.view_of())? == log_text("c", 20)
+        let older = open_sealed(std.sys.Fs.read("$path.2.gz")?.view_of(), log_text("b", 20).len(), sha_of(log_text("b", 20))) ?? fail std.NotFound {}
+        assert std.text.from_utf8_slice(older.view_of())? == log_text("b", 20)
+    }
+}
+
+test "a seal with nothing to seal keeps the plain file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/decisions-me.jsonl.1"
+        assert !seal_file(path)
+        std.sys.write_text(path, "")?
+        assert !seal_file(path) && (std.sys.Fs.exists(path)?)
+        std.sys.write_text(path, "kept\n")?
+        assert seal_file(path) && !(std.sys.Fs.exists(path)?)
+    }
+}
+
+test "restore drill: a sealed copy replaces a damaged log whole and goes on" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/hands-me.jsonl"
+        let original = "{\"t\":1000,\"id\":\"h1\"}\n{\"t\":2000,\"id\":\"h2\"}\n"
+        std.sys.write_text(path, original)?
+        // The off-disk copy, sealed.
+        let copy = "$path.1"
+        std.sys.write_text(copy, original)?
+        assert seal_file(copy)
+        // Damage the live log, then restore by replacing it whole (never appending a backup onto it).
+        std.sys.write_text(path, "broken\n")?
+        let gz = std.sys.Fs.read("$path.1.gz")?
+        let back = open_sealed(gz.view_of(), original.len(), sha_of(original)) ?? fail std.NotFound {}
+        std.sys.write_text(path, std.text.from_utf8_slice(back.view_of())?)?
+        append_line(path, "{\"t\":3000,\"id\":\"h3\"}")?
+        let ids = saved_hand_ids(path, 10)
+        assert ids.contains("h1") && ids.contains("h2") && ids.contains("h3")
+        // A torn sealed copy restores nothing and leaves the live log alone.
+        let live = std.sys.Fs.read_text(path)?
+        assert open_sealed(gz.slice(0, gz.len() - 20).view_of(), original.len(), sha_of(original)).is_none()
+        assert std.sys.Fs.read_text(path)? == live
+    }
+}

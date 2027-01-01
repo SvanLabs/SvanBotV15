@@ -432,6 +432,14 @@ h3 > .who { max-width: 100% }
 .lines li { display: flex; gap: 14px; align-items: center; padding: 11px 0; border-top: 1px solid var(--edge); overflow-wrap: anywhere }
 .lines li > :nth-last-child(2) { flex: 1; min-width: 0 }
 .lines li > :only-child { flex: 1 }
+/* A changelog entry is a button: the window opens on click/Enter, never on a plain click elsewhere */
+.lines li .logentry { flex: 1; min-width: 0; padding: 3px 6px; margin: -3px -6px; font: inherit; color: inherit; text-align: left; background: none; border: 0; border-radius: var(--round-xsmall); cursor: pointer }
+.lines li .logentry:hover, .lines li .logentry:focus-visible { background: var(--lift) }
+.lines li .logentry:focus-visible { outline: 2px solid var(--up); outline-offset: -2px }
+#logdialog { max-width: min(720px, calc(100vw - 32px)) }
+#logdialog .logbody { max-height: min(60vh, 520px); overflow: auto; padding: 4px 0 0; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere }
+#logdialog .logbody p { margin: 0 0 10px }
+#logdialog .logbody p:last-child { margin-bottom: 0 }
 .checks li { flex-wrap: wrap; gap: 2px 14px }
 /* The value follows its label in one column, not at the far edge of a wide screen */
 .checks li > :first-child { flex: 0 0 min(300px, 100%) }
@@ -482,7 +490,7 @@ dialog input { display: block; width: 100% }
   .halves, .watch { grid-template-columns: minmax(0, 1fr) }
   .halves { column-gap: 0 }
 }
-@media (max-width: 820px) {
+@media (max-width: 960px) {
   body { padding-bottom: calc(66px + env(safe-area-inset-bottom)) }
   nav { position: fixed; inset: auto 0 0; padding-bottom: env(safe-area-inset-bottom); background: var(--bar); border-top: 1px solid var(--edge) }
   nav a { flex: 1; flex-direction: column; justify-content: center; gap: 2px; min-height: 62px; padding: 0; font-size: 13px }
@@ -539,8 +547,8 @@ dialog input { display: block; width: 100% }
   #player > header { margin: 0 -14px; padding: 12px 14px }
   #whohead h2 { font-size: 27px }
   #whobody { grid-template-columns: minmax(0, 1fr) }
-  .habit { grid-template-columns: 1fr 44px 84px; gap: 2px 10px; padding: 5px 0 }
-  .habit > i { grid-area: 2 / 1 / 3 / -1 }
+  .habit, .panel:not(.wide) .habit { grid-template-columns: 1fr 44px 84px; gap: 2px 10px; padding: 5px 0 }
+  .habit > i, .panel:not(.wide) .habit > i { grid-area: 2 / 1 / 3 / -1 }
   .shown li { grid-template-columns: auto auto 1fr; gap: 4px 12px }
   .shown li > small { grid-row: 2; grid-column: 1 / -1 }
   .shown li > .n { text-align: right }
@@ -558,7 +566,7 @@ dialog input { display: block; width: 100% }
   #log li > small { margin-left: auto }
 }
 @media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important } }
-:root[data-motion="off"] :is(*, ::before, ::after) { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important }
+:root[data-motion="off"] *, :root[data-motion="off"] ::before, :root[data-motion="off"] ::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0s !important }
 
 /* the light, the search, settings, what Home shows */
 #light { display: flex; align-items: center; min-height: 44px; color: var(--dim); text-decoration: none; white-space: nowrap }
@@ -589,6 +597,14 @@ dialog input { display: block; width: 100% }
 #tried li { align-items: start }
 #tried li > :first-child { flex: 1; min-width: 0; text-align: left }
 #tried li > :last-child { text-align: right; white-space: nowrap; font-size: 14px }
+#fixes .box > header p { min-height: 20px }
+.fixes { list-style: none; margin: 0; padding: 0 }
+.fixes li { padding: 13px 0; border-top: 1px solid var(--edge); overflow-wrap: anywhere }
+.fixes li:first-child { border-top: 0; padding-top: 0 }
+.fixes h3 { margin: 0 0 4px; font: 600 16px var(--display) }
+.fixes p { margin: 4px 0 0; max-width: 88ch }
+.fixes .fixfiles { font-size: 12.5px }
+.fixes button { margin-top: 8px }
 #tried h3 { margin: 0 }
 #tried p { margin: 4px 0 0 }
 .plain span { max-width: 70ch }
@@ -652,7 +668,7 @@ legend { margin-bottom: 6px; color: var(--dim); font-size: 13px }
 /* live activity */
 .pulse > div { display: grid; grid-template-columns: 104px 1fr; gap: 14px; align-items: center; min-height: 34px }
 .pulse > div + div { border-top: 1px solid var(--edge) }
-.pulse span { position: relative; display: block; height: 20px }
+.pulse span { position: relative; display: block; height: 20px; overflow: hidden }
 .pulse i { position: absolute; top: 50%; width: 7px; height: 7px; margin: -3.5px 0 0 -7px; border-radius: var(--pill); background: var(--steel); opacity: .75 }
 .pulse .ours { background: var(--beam); opacity: 1; box-shadow: 0 0 9px var(--beam-soft) }
 .pulse .raise { height: 15px; margin-top: -7.5px } .pulse .allin { height: 20px; margin-top: -10px; background: var(--violet) }
@@ -692,7 +708,8 @@ main { min-height: calc(100dvh - 62px) }
 @keyframes bob { to { transform: translateY(-7px) rotate(-2deg) } }
 
 .grid13.heat i { color: var(--text) }
-.grid13.heat .deep { color: var(--ink); font-weight: 600 }
+.grid13.heat .deep { color: var(--scene-black); font-weight: 600 }
+:root[data-theme="day"] .grid13.heat .deep { color: var(--text) }
 .heat .won { background: color-mix(in oklab, var(--up) var(--sure), var(--lift)) }
 .heat .lost { background: color-mix(in oklab, var(--down) var(--sure), var(--lift)) }
 

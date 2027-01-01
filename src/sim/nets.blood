@@ -1,0 +1,280 @@
+/// Builds the nets in `models/` into versioned binary packs and the program — the Blood
+/// equivalent of `tools/build_nets.py` (TKT-0220), byte-identical on valid inputs:
+///   `svan.sim.nets.main`             writes `models/*.bnet` and `src/engine/{learned,instinct,voices}.blood`
+///   `svan.sim.nets.main -- check`    verifies `docs/nets.md`, `.net.from` SHA-256s, `models/*.bnet`, `src/engine/*.blood`
+/// Run from the repo root. Text parsing and the legacy-layout remap are the engine's own
+/// (`Policy.load`); packing is `svan.engine.encode_pack`. Error text on a damaged net may
+/// differ from the Python tool's; exit codes and every output byte on valid inputs do not.
+namespace svan.sim.nets
+
+/// The header every generated engine file starts with, as `tools/build_nets.py` writes it.
+priv fn head(title: str) -> str {
+    "/// $title\n/// Written by `svan.sim.nets` from `models/` (was `tools/build_nets.py`). Don't edit.\nnamespace svan.engine\n\n"
+}
+
+priv fn sha_hex(bytes: [u8]) -> str { svan.update.hex(std.crypto.sha256(bytes)) }
+
+fn is_sha64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        if !(b >= 48 && b <= 57) { return false }
+    }
+    true
+}
+
+/// The 12-hex-digit short form `docs/nets.md` carries.
+fn is_hex12(s: str) -> bool {
+    if s.len() != 12 { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+/// Byte index of the first `ch` in `s`, if any. No searching past a multi-byte character matters
+/// here: the needle is ASCII and every slice taken at its index is on a boundary.
+fn index_of(s: str, ch: u8) -> Option<u64> {
+    let b = std.bytes.of_str(s).view_of()
+    for i in 0u64..b.len {
+        if b[i] == ch { return .Some(i) }
+    }
+    .None
+}
+
+/// Validates and extracts the sanitized provenance pairs of one `.net.from` text, as
+/// `tools/build_nets.py` does: the `net <sha256>` line must name the source file, known keys
+/// must carry a SHA-256 (`hands`) or digits (the rest), unknown lines are ignored.
+fn parse_from(text: str, source_sha: str) -> Option<Vec<(str, str)>> {
+    let specs: [(str, str, bool); 6] = [
+        ("hands", "hands_sha256", true),
+        ("read", "read", false),
+        ("learned from", "learned_from", false),
+        ("exam from", "exam_from", false),
+        ("passes", "passes", false),
+        ("seed", "seed", false),
+    ]
+    let seen: Option<str> = .None
+    let pairs: Vec<(str, str)> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("net ") {
+            seen = .Some(line[4..line.len()].trim().clone())
+            continue
+        }
+        for (prefix, out_key, sha) in specs {
+            if !line.starts_with("$prefix ") { continue }
+            let val = line[prefix.len() + 1..line.len()].trim().clone()
+            if sha {
+                if !is_sha64(val) { return .None }
+            } else if !is_digits(val) {
+                return .None
+            }
+            pairs.push((out_key.clone(), val))
+            break
+        }
+    }
+    let ok = match seen {
+        .Some(s) => s == source_sha,
+        .None => false,
+    }
+    if ok { .Some(pairs) } else { .None }
+}
+
+/// The sanitized `key=value` provenance of one net, as packed after the header.
+fn build_meta(root: str, name: str, source_sha: str) -> Option<str> needs { std.sys.Fs } {
+    let fields: Vec<(str, str)> = [("name", name.clone()), ("source_sha256", source_sha.clone())]
+    let from_path = "$root/models/$name.net.from"
+    let there: bool = try { std.sys.Fs.exists(from_path)? } catch { std.sys.IoError { .. } => return .None }
+    if name.starts_with("policy") && !there { return .None }
+    if there {
+        let text = try { std.sys.Fs.read_text(from_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+        let .Some(pairs) = parse_from(text, source_sha) else { return .None }
+        for p in pairs { fields.push((p.0.clone(), p.1.clone())) }
+    }
+    let meta: str = ""
+    for (k, v) in fields { meta.push("$k=$v\n") }
+    if std.bytes.of_str(meta).len() > 8192u64 { return .None }
+    .Some(meta)
+}
+
+/// One net's `SVANNET1` bytes from `models/<name>.net` and its provenance.
+fn pack_net(root: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read("$root/models/$name.net")? } catch { std.sys.IoError { .. } => return .None }
+    let source_sha = sha_hex(raw.view_of())
+    let .Ok(text) = try std.text.from_utf8_slice(raw.view_of()) else { return .None }
+    let .Some(policy) = svan.engine.Policy.load(text) else { return .None }
+    let .Some(meta) = build_meta(root, name, source_sha) else { return .None }
+    svan.engine.encode_pack(policy, meta)
+}
+
+/// The nets in order: `policy`, `policy-2`.. contiguously, then `own`. `None` when the numbered
+/// nets are not exactly 2, 3, 4, ... as `tools/build_nets.py` asserts.
+fn names_of_nums(mut nums: Vec<u64>) -> Option<Vec<str>> {
+    nums.sort()
+    for i in 0u64..nums.len() {
+        if nums[i] != i + 2 { return .None }
+    }
+    let out: Vec<str> = ["policy"]
+    for n in nums { out.push("policy-$n") }
+    out.push("own")
+    .Some(out)
+}
+
+/// The net names under `root`, from the files in `models/`.
+fn net_names(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("$root/models")? } catch { std.sys.IoError { .. } => return .None }
+    let nums: Vec<u64> = []
+    for e in entries {
+        if !e.name.starts_with("policy-") || !e.name.ends_with(".net") { continue }
+        let stem = e.name["policy-".len()..e.name.len() - ".net".len()].clone()
+        let n: Option<u64> = try std.num.parse_u64(stem)
+        let .Some(n) = n else { return .None }
+        nums.push(n)
+    }
+    names_of_nums(mut nums)
+}
+
+/// Packs every named net. `None` when any one does not pack.
+fn build_packs(root: str, names: Vec<str>) -> Option<Map<str, Vec<u8>>> needs { std.sys.Fs } {
+    let packs = Map.new<str, Vec<u8>>()
+    for name in names {
+        let .Some(blob) = pack_net(root, name) else { return .None }
+        packs.insert(name.clone(), blob)
+    }
+    .Some(packs)
+}
+
+/// One pack as a single-line Blood literal, as `tools/build_nets.py` embeds it.
+fn embed_literal(blob: [u8]) -> str {
+    "\"SVANNET1\\n${std.enc.base64_str(blob, std.enc.Base64.Standard)}\""
+}
+
+/// The three generated engine files (name, text), byte-identical to the Python tool's.
+fn generated_files(names: Vec<str>, packs: Map<str, Vec<u8>>) -> Option<Vec<(str, str)>> {
+    let .Some(policy) = packs.lookup("policy") else { return .None }
+    let .Some(own) = packs.lookup("own") else { return .None }
+    let learned = "${head("What the field does with which hands: the first net.")}pub const FIELD_POLICY: str = ${embed_literal(policy.view_of())}\n"
+    let instinct = "${head("How we play the rest of an imagined hand.")}pub const OWN_POLICY: str = ${embed_literal(own.view_of())}\n"
+    let voices: str = "${head("More nets for the field, each taught from another start: `Brain.more`.")}pub const MORE_POLICIES: [str; ${names.len() - 2}] = [\n"
+    for i in 1u64..names.len() - 1 {
+        let .Some(blob) = packs.lookup(names[i].clone()) else { return .None }
+        voices.push("    ${embed_literal(blob.view_of())},\n")
+    }
+    voices.push("]\n")
+    .Some([("learned", learned), ("instinct", instinct), ("voices", voices)])
+}
+
+/// Whether `name` is a `[\w-]+\.net` table name, as the `docs/nets.md` pattern requires.
+fn valid_net_name(name: str) -> bool {
+    if !name.ends_with(".net") || name.len() <= 4 { return false }
+    for b in std.bytes.of_str(name[0..name.len() - 4].clone()).view_of() {
+        if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b == 45) { return false }
+    }
+    true
+}
+
+/// The `name.net -> short sha` rows of a `docs/nets.md` text, as its table pattern reads them.
+fn rows_of(text: str) -> Map<str, str> {
+    let rows = Map.new<str, str>()
+    for line in text.lines() {
+        if !line.starts_with("| `") { continue }
+        let rest = line[3..line.len()].clone()
+        let .Some(at) = index_of(rest, 96) else { continue }
+        let name = rest[0..at].clone()
+        if !valid_net_name(name) { continue }
+        let after = rest[at + 1..rest.len()].clone()
+        if after.len() < 19 || !after.starts_with(" | `") { continue }
+        let short = after[4..16].clone()
+        if !is_hex12(short) || !after[16..after.len()].starts_with("` |") { continue }
+        rows.insert(name, short)
+    }
+    rows
+}
+
+/// The nets whose `docs/nets.md` row is missing or belongs to another file (short SHA-256s).
+fn unlisted(root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let doc = try { std.sys.Fs.read_text("$root/docs/nets.md")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let rows = rows_of(doc)
+    let have = Map.new<str, str>()
+    let entries = try { std.sys.Fs.list("$root/models")? } catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        if !e.name.ends_with(".net") { continue }
+        let raw = try { std.sys.Fs.read("$root/models/${e.name}")? } catch { std.sys.IoError { .. } => return .None }
+        let full = sha_hex(raw.view_of())
+        have.insert(e.name.clone(), full[0..12].clone())
+    }
+    let keys: Vec<str> = []
+    for k in rows.keys_view() { keys.push(k.clone()) }
+    for k in have.keys_view() {
+        if !keys.contains(k.clone()) { keys.push(k.clone()) }
+    }
+    keys.sort()
+    let odd: Vec<str> = []
+    for k in keys {
+        if rows.lookup(k.clone()) != have.lookup(k.clone()) { odd.push(k.clone()) }
+    }
+    .Some(odd)
+}
+
+fn say_no(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+fn do_check(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(names) = net_names(root) else { return say_no("svan.sim.nets: models/ holds no clean policy, policy-2.. sequence") }
+    let .Some(packs) = build_packs(root, names) else { return say_no("svan.sim.nets: a net in models/ does not pack (bad weights or provenance); tools/build_nets.py says why") }
+    let .Some(odd) = unlisted(root) else { return say_no("svan.sim.nets: cannot read docs/nets.md or models/") }
+    if !odd.is_empty() { return say_no("docs/nets.md does not fit models/: ${std.text.join(odd, ", ")}") }
+    let wrong_bin: Vec<str> = []
+    for name in names.clone() {
+        let on_disk: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("$root/models/$name.bnet")?) } catch { std.sys.IoError { .. } => .None }
+        let want = packs.lookup(name.clone()) ?? Vec.new<u8>()
+        if on_disk != .Some(want) { wrong_bin.push(name.clone()) }
+    }
+    let .Some(files) = generated_files(names, packs) else { return say_no("svan.sim.nets: internal pack missing") }
+    let wrong_src: Vec<str> = []
+    for (stem, text) in files {
+        let on_disk: Option<str> = try { .Some(std.sys.Fs.read_text("$root/src/engine/$stem.blood")?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        if on_disk != .Some(text.clone()) { wrong_src.push(stem.clone()) }
+    }
+    if !wrong_bin.is_empty() || !wrong_src.is_empty() {
+        let parts: Vec<str> = []
+        if !wrong_bin.is_empty() { parts.push("models/*.bnet: ${std.text.join(wrong_bin, ", ")}") }
+        if !wrong_src.is_empty() { parts.push("src/engine/*.blood: ${std.text.join(wrong_src, ", ")}") }
+        return say_no("not the nets in models/: ${std.text.join(parts, "; ")}")
+    }
+    try { std.sys.Stdio.write_out("the program holds the ${names.len()} nets in models/ (SVANNET1)\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn do_build(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(names) = net_names(root) else { return say_no("svan.sim.nets: models/ holds no clean policy, policy-2.. sequence") }
+    let .Some(packs) = build_packs(root, names) else { return say_no("svan.sim.nets: a net in models/ does not pack (bad weights or provenance); tools/build_nets.py says why") }
+    let .Some(files) = generated_files(names, packs) else { return say_no("svan.sim.nets: internal pack missing") }
+    for name in names.clone() {
+        let blob = packs.lookup(name.clone()) ?? Vec.new<u8>()
+        try { std.sys.Fs.write("$root/models/$name.bnet", blob)? } catch { std.sys.IoError { .. } => return say_no("svan.sim.nets: cannot write models/$name.bnet") }
+    }
+    for (stem, text) in files {
+        try { std.sys.write_text("$root/src/engine/$stem.blood", text)? } catch { std.sys.IoError { .. } => return say_no("svan.sim.nets: cannot write src/engine/$stem.blood") }
+    }
+    try { std.sys.Stdio.write_out("${names.len()} nets built in (SVANNET1)\n")? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() { return do_build(".") }
+    if args.len() == 1 && args[0] == "check" { return do_check(".") }
+    std.sys.Stdio.eprintln("usage: svan.sim.nets [check] (run from the repo root)")
+    2
+}

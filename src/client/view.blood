@@ -74,7 +74,7 @@ pub fn Session.view(s: Session, bot: str, at_ms: i64, online: bool) -> str {
     let score: str = if s.score() is .Some(chips) { "$chips" } else { "null" }
     let bank: str = if s.bank is .Some(chips) { "$chips" } else { "null" }
     let think: str = if s.think.is_empty() { "null" } else { s.think.clone() }
-    out.push(",\"result\":$result,\"think\":$think,\"score\":$score,\"bank\":$bank,\"here_hands\":${s.here_hands},\"here_net\":${s.here_net},\"hands\":${s.hands},\"net\":${s.net},\"recent\":${recent_json(s.recent)},\"trouble\":${name_json(s.trouble)}")
+    out.push(",\"result\":$result,\"think\":$think,\"score\":$score,\"bank\":$bank,\"here_hands\":${s.here_hands},\"here_net\":${s.here_net},\"hands\":${s.hands},\"net\":${s.net},\"recent\":${recent_json(s.recent)},\"trouble\":${name_json(s.trouble)},\"profile\":${name_json(s.profile)}")
     // Turns already answered, so a restarted bot does not answer one the venue sends again.
     let keys: Vec<str> = []
     for k in s.before { keys.push(name_json(k)) }

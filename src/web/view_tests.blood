@@ -43,12 +43,21 @@ test "Known json round-trips, and a legacy file without ops still reads" {
 test "state_json gives the operator numbers to the owner only" {
     let known = Known {}
     known.ops.insert("svanbotv15", Ops { decisions: 3, p50: .Some(20), p95: .Some(30), version: "ab12" })
-    let guest = state_json([], known, 1000, false, Version {})
+    let guest = state_json([], known, 1000, Access { owner: false }, Version {})
     assert !guest.contains("\"p50\"") && guest.contains("\"ops\":{}")
-    let owner = state_json([], known, 1000, true, Version {})
+    let owner = state_json([], known, 1000, Access { owner: true }, Version {})
     assert owner.contains("\"p50\":20") && owner.contains("\"decisions\":3")
-    let rest_guest = rest_json(known, false, Version {}, false)
+    let rest_guest = rest_json(known, Access { owner: false, paused: false }, Version {})
     assert !rest_guest.contains("\"p50\"") && rest_guest.contains("\"ops\":{}")
-    let rest_owner = rest_json(known, true, Version {}, false)
+    let rest_owner = rest_json(known, Access { owner: true, paused: false }, Version {})
     assert rest_owner.contains("\"p50\":20") && rest_owner.contains("\"decisions\":3")
+}
+test "Bot.show clears impossible timestamps before they reach the page" {
+    let known = Known {}
+    let b = Bot { bot: "x", at: -9_223_372_036_854_775_808, state: "playing", recent: [Past { id: "h", at: 9_223_372_036_855, net: 1, hole: "AhKs", board: "", pot: 0, end: "won" }] }
+    b.show(known, 100_000, false)
+    assert b.at == 0 && b.state == "offline" && b.recent[0].at == 0 && b.recent[0].hole == ""
+    let far = Bot { bot: "x", at: 9_223_372_036_855, state: "playing" }
+    far.show(known, 100_000, true)
+    assert far.at == 0 && far.state == "offline"
 }

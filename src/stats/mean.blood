@@ -20,6 +20,7 @@ pub fn Running.new() -> Running {
 
 /// Adds one number. Stable for long streams, unlike summing squares.
 pub fn Running.add(mut r: Running, x: f64) {
+    if !std.f64.is_finite(x) { return }
     r.n += 1
     let d = x - r.mean
     r.mean += d / r.n.to_f64()

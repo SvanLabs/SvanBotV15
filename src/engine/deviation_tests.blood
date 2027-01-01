@@ -1,0 +1,252 @@
+namespace svan.engine
+
+fn fresh_brain() -> Brain {
+    Brain { policy: Policy.new(1), more: [], own: .None, combos: Combos.new() }
+}
+
+fn thought3(chips_call: f32, chips_raise: f32, best: u64) -> Thought {
+    let t = Thought {
+        to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11],
+        count: 3, samples: 10, best, win: 0.2, facing: true,
+    }
+    t.to[1] = 1
+    t.to[2] = 100
+    t.chips[1] = chips_call
+    t.chips[2] = chips_raise
+    t.spread[1] = 1.0
+    t.spread[2] = 1.0
+    t.paired[1] = 1.0
+    t.paired[2] = 1.0
+    t
+}
+
+test "a fresh Book and the default flag give no deviation" {
+    assert !DEVIATION
+    let b = fresh_brain()
+    assert !b.deviation
+    let r = Read.of(Stats.new())
+    for s in 0..4u64 {
+        assert r.fold[s] == 0.0 && r.fold_trust[s] == 0.0
+    }
+    assert r.aggro == 0.0 && r.aggro_trust == 0.0
+    assert r.show == 0.0 && r.show_trust == 0.0
+    assert r.late == 0.0 && r.late_trust == 0.0
+    let blank = Read.none()
+    let reads: [Read; 6] = [blank; 6]
+    let live: [bool; 6] = [true, true, false, false, false, false]
+    assert deviation_tilt(reads, live, 2, 0, 200, 1, false, 0.5) == 0.0
+}
+
+test "fold reads back off when thin and use street and size counters" {
+    let thin = Stats.new()
+    thin.had[FOLD_FLOP] = 1.0
+    thin.hit[FOLD_FLOP] = 1.0
+    let thick = Stats.new()
+    thick.had[FOLD_FLOP] = 40.0
+    thick.hit[FOLD_FLOP] = 36.0
+    thick.had[FOLD_BIG] = 20.0
+    thick.hit[FOLD_BIG] = 18.0
+    thick.had[FOLD_SMALL] = 20.0
+    thick.hit[FOLD_SMALL] = 2.0
+    let rt = Read.of(thin)
+    let rk = Read.of(thick)
+    assert rt.fold_trust[1] < rk.fold_trust[1]
+    assert rt.fold[1] > 0.0 && rk.fold[1] > rt.fold[1]
+    // A street counter without data is exactly no read on that street, not a guess.
+    let turn = Stats.new()
+    turn.had[FOLD_FLOP + 1] = 10.0
+    turn.hit[FOLD_FLOP + 1] = 9.0
+    let rturn = Read.of(turn)
+    assert rturn.fold[2] > 0.0 && rturn.fold[1] == 0.0 && rturn.fold[3] == 0.0
+    // A player who never folds looks negative (over-caller).
+    let call = Stats.new()
+    call.had[FOLD_FLOP] = 40.0
+    call.had[FOLD_BIG] = 20.0
+    call.had[FOLD_SMALL] = 20.0
+    assert Read.of(call).fold[1] < 0.0
+    // Preflop uses the fold-to-reraise counter.
+    let rr = Stats.new()
+    rr.had[FOLD_TO_RERAISE] = 30.0
+    rr.hit[FOLD_TO_RERAISE] = 27.0
+    assert Read.of(rr).fold[0] > 0.1 && Read.of(rr).fold_trust[0] > 0.5
+}
+
+test "reads use c-bet, position and showdown counters" {
+    let s = Stats.new()
+    s.had[CBET] = 30.0
+    s.hit[CBET] = 24.0
+    s.had[OPEN_LP] = 30.0
+    s.hit[OPEN_LP] = 18.0
+    s.had[OPEN_EP] = 30.0
+    s.hit[OPEN_EP] = 6.0
+    s.had[RERAISE_LP] = 20.0
+    s.hit[RERAISE_LP] = 10.0
+    s.had[RERAISE_EP] = 20.0
+    s.hit[RERAISE_EP] = 2.0
+    s.had[SHOW_STRENGTH] = 20.0
+    s.hit[SHOW_STRENGTH] = 15.0
+    let r = Read.of(s)
+    assert r.aggro > 0.0 && r.aggro_trust > 0.0
+    assert r.show > 0.1 && r.show_trust > 0.0
+    assert r.late > 0.0 && r.late_trust > 0.0
+    // Position needs both sides seen, otherwise it backs off to nothing.
+    let one_side = Stats.new()
+    one_side.had[OPEN_LP] = 30.0
+    one_side.hit[OPEN_LP] = 24.0
+    assert Read.of(one_side).late == 0.0 && Read.of(one_side).late_trust == 0.0
+}
+
+test "tilt favors bluffs into over-folders and value into over-callers within bounds" {
+    let blank = Read.none()
+    let reads: [Read; 6] = [blank; 6]
+    reads[1].fold[1] = 0.4
+    reads[1].fold_trust[1] = 1.0
+    let live: [bool; 6] = [true, true, false, false, false, false]
+    let bluff = deviation_tilt(reads, live, 2, 0, 200, 1, false, 0.2)
+    let value = deviation_tilt(reads, live, 2, 0, 200, 1, false, 0.8)
+    assert bluff > 0.0 && value < 0.0
+    let cap = std.f32.min(TILT_POT * 200.0, TILT_MAX)
+    assert std.f32.abs(bluff) <= cap + 1.0e-5
+    // Over-callers reverse the sign: value bets gain, bluffs lose.
+    reads[1].fold[1] = -0.4
+    assert deviation_tilt(reads, live, 2, 0, 200, 1, false, 0.8) > 0.0
+    assert deviation_tilt(reads, live, 2, 0, 200, 1, false, 0.2) < 0.0
+    // Huge pots still obey the flat chip cap.
+    reads[1].fold[1] = 0.4
+    let big = deviation_tilt(reads, live, 2, 0, 100000, 1, false, 0.2)
+    assert big > 0.0 && std.f32.abs(big) <= TILT_MAX + 1.0e-5
+    // No evidence or no rival means no tilt.
+    reads[1].fold_trust[1] = 0.0
+    assert deviation_tilt(reads, live, 2, 0, 200, 1, false, 0.2) == 0.0
+    reads[1].fold_trust[1] = 1.0
+    let alone: [bool; 6] = [true, false, false, false, false, false]
+    assert deviation_tilt(reads, alone, 2, 0, 200, 1, false, 0.2) == 0.0
+}
+
+test "bounded tilt only switches close options and never a clear leader" {
+    let t = thought3(10.0, 8.0, 1)
+    // A bonus larger than the gap switches to the raise; a clear lead stays.
+    assert best_with_tilt(t, 3.0) == 2
+    t.chips[2] = 4.0
+    assert best_with_tilt(t, 3.0) == 1
+    // Negative tilt can demote a barely-leading raise.
+    t.chips[2] = 11.0
+    t.best = 2
+    assert best_with_tilt(t, -3.0) == 1
+    // Zero tilt, zero samples, or a non-finite tilt leaves the raw best unchanged.
+    t.best = 1
+    assert best_with_tilt(t, 0.0) == 1
+    t.samples = 0
+    assert best_with_tilt(t, 5.0) == 1
+    t.samples = 10
+    assert best_with_tilt(t, 0.0 / 0.0) == 1
+}
+
+test "Brain.deviate is gated by Brain.deviation and leaves sure choices alone" {
+    let table = svan.poker.Table.deal([2000, 2000], [10, 20], 0, 20)
+    table.pot = 200
+    let b = fresh_brain()
+    let k = Track.new(b, table, [[0.0f32; 19]; 6], 1)
+    let blank = Read.none()
+    let reads: [Read; 6] = [blank; 6]
+    reads[1].fold[0] = 0.4
+    reads[1].fold_trust[0] = 1.0
+    k.know_reads(reads)
+    // Default off: a close raise is not lifted over the call.
+    let t = thought3(10.0, 8.0, 1)
+    b.deviate(k, mut t)
+    assert t.best == 1
+    // With deviation on, an over-folding opponent with our weak hand lifts the close raise.
+    let b2 = Brain {
+        policy: Policy.new(1), more: [], own: .None, combos: Combos.new(), deviation: true,
+    }
+    let t2 = thought3(10.0, 8.0, 1)
+    b2.deviate(k, mut t2)
+    assert t2.best == 2 && t2.chips[1] == 10.0 && t2.chips[2] == 8.0
+    // A choice the search is already sure of is never touched, even when a negative tilt and a
+    // large pot cap would cross the gap: raise leads call by 10 with SE 1 (3-SE sure), so skip.
+    let big_table = svan.poker.Table.deal([2000, 2000], [10, 20], 0, 20)
+    big_table.pot = 10000
+    let kb = Track.new(b2, big_table, [[0.0f32; 19]; 6], 1)
+    reads[1].fold[0] = -0.4
+    kb.know_reads(reads)
+    let t3 = thought3(10.0, 20.0, 2)
+    b2.deviate(kb, mut t3)
+    assert t3.best == 2
+    // Negative tilt can demote a close raise: over-caller with a weak hand.
+    k.know_reads(reads)
+    let t4 = thought3(10.0, 10.5, 2)
+    b2.deviate(k, mut t4)
+    assert t4.best == 1
+}
+
+test "anytime_radius shrinks with sample size and gated_excess blocks thin or overlapping reads" {
+    let r10 = anytime_radius(0.8, 10.0)
+    let r50 = anytime_radius(0.8, 50.0)
+    let r200 = anytime_radius(0.8, 200.0)
+    assert r10 > r50 && r50 > r200 && r200 > 0.0 && r10 <= 1.0
+    // Below MIN_EXPLOIT_N: always 0 even for extreme excess.
+    assert gated_excess(0.45, 0.95, 19.0, false) == 0.0
+    // Small excess inside confidence radius: 0.
+    assert gated_excess(0.05, 0.52, 50.0, false) == 0.0
+    // Strong excess with large sample: separates and shrinks by radius.
+    let g = gated_excess(0.40, 0.87, 100.0, false)
+    assert g > 0.0 && g < 0.40
+    // Turned (style-shift/poisoned) opponent: always 0.
+    assert gated_excess(0.40, 0.87, 100.0, true) == 0.0
+}
+
+test "safe_exploit_tilt shrinks multiway and collapses on style-shift or poisoned opponent" {
+    let blank = Read.none()
+    let reads: [Read; 6] = [blank; 6]
+    for j in 1..6u64 {
+        reads[j].fold[1] = 0.42
+        reads[j].fold_n[1] = 100.0
+    }
+    let hu: [bool; 6] = [true, true, false, false, false, false]
+    let three: [bool; 6] = [true, true, true, false, false, false]
+    let full: [bool; 6] = [true, true, true, true, true, true]
+    let t_hu = safe_exploit_tilt(reads, hu, 6, 0, 400, 1, false, 0.2)
+    let t_3 = safe_exploit_tilt(reads, three, 6, 0, 400, 1, false, 0.2)
+    let t_6 = safe_exploit_tilt(reads, full, 6, 0, 400, 1, false, 0.2)
+    assert t_hu > t_3 && t_3 > t_6 && t_6 > 0.0
+    assert std.f32.abs(t_hu) <= std.f32.min(TILT_POT * 400.0, TILT_MAX) + 1.0e-5
+
+    // Style-shift / poisoned opponent fixture: 80 hands of folding 90%, then 12 hands calling.
+    let poisoned = Stats.new()
+    for _ in 0..80u64 { poisoned.count(FOLD_FLOP, 0.9) }
+    for _ in 0..12u64 { poisoned.count(FOLD_FLOP, 0.0) }
+    let rp = Read.of(poisoned)
+    assert rp.fold_turned[1]
+    reads[1] = rp
+    // Heads-up vs shifted opponent collapses completely to base (0.0).
+    assert safe_exploit_tilt(reads, hu, 2, 0, 400, 1, false, 0.2) == 0.0
+    // In multiway pot, shifting rival dampens tilt instead of collapsing/over-tilting.
+    let t_poison_3 = safe_exploit_tilt(reads, three, 6, 0, 400, 1, false, 0.2)
+    assert t_poison_3 >= 0.0 && t_poison_3 < t_3
+}
+
+test "Brain.deviate with safe_exploit is off by default and deterministic when on" {
+    let table = svan.poker.Table.deal([2000, 2000], [10, 20], 0, 20)
+    table.pot = 400
+    let b_def = fresh_brain()
+    assert !b_def.safe_exploit
+    let k = Track.new(b_def, table, [[0.0f32; 19]; 6], 1)
+    let blank = Read.none()
+    let reads: [Read; 6] = [blank; 6]
+    reads[1].fold[0] = 0.42
+    reads[1].fold_n[0] = 100.0
+    k.know_reads(reads)
+    let t0 = thought3(10.0, 9.0, 1)
+    b_def.deviate(k, mut t0)
+    assert t0.best == 1
+
+    let b_exp = Brain {
+        policy: Policy.new(1), more: [], own: .None, combos: Combos.new(), safe_exploit: true,
+    }
+    let t1 = thought3(10.0, 9.0, 1)
+    let t2 = thought3(10.0, 9.0, 1)
+    b_exp.deviate(k, mut t1)
+    b_exp.deviate(k, mut t2)
+    assert t1.best == t2.best && t1.best == 2
+}

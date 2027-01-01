@@ -1,0 +1,304 @@
+/// Tests for the `SVANNET1` binary model pack format, validation, fallback, and rollback drill.
+namespace svan.engine
+
+/// Atomically swaps all 7 nets from `dir` into `e.brain` only if every `.bnet` verifies cleanly.
+priv fn reload_pack_into(mut e: Engine, dir: str) -> PackReport needs { std.sys.Fs } {
+    let pack = load_pack_dir(dir, true)
+    let report = pack.report
+    if report.source == PackSource.Disk && report.ok {
+        e.brain.policy = move pack.policy
+        e.brain.more = move pack.more
+        e.brain.own = move pack.own
+    }
+    report
+}
+
+priv fn resign_blob(mut buf: Vec<u8>) {
+    let digest = std.crypto.sha256(buf.view_of()[PACK_HEADER_BYTES..buf.len()])
+    for i in 0..32u64 { buf[32 + i] = digest[i] }
+}
+
+priv fn write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn write_pack_set(dir: str, seed_base: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for i in 0..PACK_NAMES.len {
+        let name = PACK_NAMES[i]
+        let stem = stem_of(name)
+        let .Some(blob) = encode_pack(Policy.new(seed_base + i), "name=$stem\nseed=${seed_base + i}\n") else { assert false; return }
+        write_file_bytes("$dir/$name", blob.view_of())?
+    }
+}
+
+priv fn assert_weights_eq(a: Policy, b: Policy) {
+    for i in 0..POLICY_WEIGHTS {
+        assert std.f32.to_bits(a.w[i]) == std.f32.to_bits(b.w[i])
+    }
+}
+
+priv fn assert_outputs_eq(a: Policy, b: Policy, x: [f32; 64]) {
+    let h1a: [f32; 64] = [0.0f32; 64]
+    let h2a: [f32; 48] = [0.0f32; 48]
+    let h1b: [f32; 64] = [0.0f32; 64]
+    let h2b: [f32; 48] = [0.0f32; 48]
+    let oa = a.run(x, mut h1a, mut h2a)
+    let ob = b.run(x, mut h1b, mut h2b)
+    for k in 0..PO { assert std.f32.to_bits(oa[k]) == std.f32.to_bits(ob[k]) }
+}
+
+priv fn assert_pack_eq(a: LoadedPack, b: LoadedPack) {
+    assert_weights_eq(a.policy, b.policy)
+    assert a.more.len() == b.more.len()
+    for i in 0..a.more.len() { assert_weights_eq(a.more[i], b.more[i]) }
+    assert a.own.is_some() == b.own.is_some()
+    if a.own is .Some(ao) {
+        if b.own is .Some(bo) { assert_weights_eq(ao, bo) }
+    }
+}
+
+priv fn drill_spots() -> Vec<svan.api.Spot> {
+    [
+        spot_of("AsAh", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 50 }], 40, 100, 2000),
+        spot_of("7s2h", "", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 180 }], 170, 360, 2000),
+        spot_of("KsTd", "Qd9c2h", [svan.api.Act { seat: 1, street: 0, kind: .Raise, added: 50 }, svan.api.Act { seat: 2, street: 0, kind: .Call, added: 40 }, svan.api.Act { seat: 1, street: 1, kind: .Raise, added: 60 }], 60, 120, 1940),
+    ]
+}
+
+priv fn decide_snapshot(mut e: Engine, spots: [svan.api.Spot]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in spots {
+        let m = e.decide(s)
+        let line = "$m|"
+        for o in e.options() { line.push("${o.label}:${std.f32.to_bits(o.chips)},") }
+        out.push(line)
+    }
+    out
+}
+
+priv fn corrupt_weight_bits(base: Vec<u8>, bits: u32) -> Vec<u8> {
+    let w_off = PACK_HEADER_BYTES + std.bytes.load_u32_le(base.view_of(), 28).to_u64()
+    let out = base.clone()
+    std.bytes.store_u32_le_slice(mut out, w_off, bits)
+    resign_blob(mut out)
+    out
+}
+
+test "SVANNET1 round-trip preserves every weight bit and metadata" {
+    let net = Policy.new(42)
+    let meta = "name=policy\nsource_sha256=abc123\nseed=42\n"
+    let .Some(blob) = encode_pack(net, meta) else { assert false; return }
+    assert blob.len() == PACK_HEADER_BYTES + std.bytes.of_str(meta).len() + POLICY_WEIGHTS * 4
+    let .Some(loaded) = Policy.load_bin(blob.view_of(), "policy") else { assert false; return }
+    assert loaded.meta.version == PACK_VERSION
+    assert loaded.meta.sha256.len() == 64
+    assert meta_field(loaded.meta.meta, "name") == .Some("policy")
+    assert meta_field(loaded.meta.meta, "seed") == .Some("42")
+    assert_weights_eq(net, loaded.policy)
+}
+
+test "all 7 live nets match 0-ULP across .net text, .bnet binary, and embedded SVANNET1" {
+    provide { std.sys.Host } {
+        let stems = ["policy", "policy-2", "policy-3", "policy-4", "policy-5", "policy-6", "own"]
+        let embedded = [
+            FIELD_POLICY, MORE_POLICIES[0], MORE_POLICIES[1], MORE_POLICIES[2],
+            MORE_POLICIES[3], MORE_POLICIES[4], OWN_POLICY,
+        ]
+        let x: [f32; 64] = [0.0f32; 64]
+        for i in 0..IN { if i % 2 == 0 { x[i] = (i % 5).to_f32() * 0.2 - 0.3 } }
+        for idx in 0..stems.len {
+            let stem = stems[idx]
+            let txt = std.sys.Fs.read_text("models/$stem.net") ?? ""
+            let raw = std.sys.Fs.read("models/$stem.bnet")?
+            let .Some(p_txt) = Policy.load(txt) else { assert false; return }
+            let .Some(l_bin) = Policy.load_bin(raw.view_of(), stem) else { assert false; return }
+            let .Some(p_emb) = Policy.load_pack_str(embedded[idx]) else { assert false; return }
+            assert meta_field(l_bin.meta.meta, "name") == .Some(stem.clone())
+            let src = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(txt).view_of()))
+            assert meta_field(l_bin.meta.meta, "source_sha256") == .Some(src)
+            assert_weights_eq(p_txt, l_bin.policy)
+            assert_weights_eq(p_txt, p_emb)
+            assert_outputs_eq(p_txt, l_bin.policy, x)
+            assert_outputs_eq(p_txt, p_emb, x)
+        }
+    }
+}
+
+test "SVANNET1 rejects bad headers, missing or swapped roles, invalid meta, and non-finite weights" {
+    let net = Policy.new(9)
+    let .Some(good) = encode_pack(net, "name=policy\n") else { assert false; return }
+    assert Policy.load_bin(good.view_of(), "policy").is_some()
+    assert Policy.load_bin(good.view_of(), "own").is_none()
+    let .Some(no_name) = encode_pack(net, "source_sha256=abc\n") else { assert false; return }
+    assert Policy.load_bin(no_name.view_of(), "policy").is_none()
+    assert Policy.load_bin(no_name.view_of(), "").is_some()
+    let bad_magic = good.clone(); bad_magic[0] = 88u8
+    let bad_ver = good.clone(); bad_ver[8] = 2u8
+    let bad_dtype = good.clone(); bad_dtype[10] = 2u8
+    let bad_in = good.clone(); bad_in[12] = 65u8
+    let bad_aux = good.clone(); bad_aux[22] = 1u8
+    let bad_flags = good.clone(); bad_flags[24] = 1u8
+    let trailing = good.clone(); trailing.push(0u8)
+    let bad_sha = good.clone(); bad_sha[good.len() - 1] ^= 1u8
+    let bad_meta = good.clone(); std.bytes.store_u32_le_slice(mut bad_meta, 28, 0xFFFF_FFFFu32)
+    let nul_meta = good.clone(); nul_meta[PACK_HEADER_BYTES] = 0u8; resign_blob(mut nul_meta)
+    let utf8_meta = good.clone(); utf8_meta[PACK_HEADER_BYTES] = 0xFFu8; resign_blob(mut utf8_meta)
+    for bad in [bad_magic, bad_ver, bad_dtype, bad_in, bad_aux, bad_flags, trailing, bad_sha, bad_meta, nul_meta, utf8_meta] {
+        assert Policy.load_bin(bad.view_of(), "policy").is_none()
+    }
+    assert Policy.load_bin(good.view_of()[0..good.len() - 1], "policy").is_none()
+    // Valid SHA-256 wrapping NaN, +Inf, and -Inf
+    assert Policy.load_bin(corrupt_weight_bits(good, 0x7FC0_0000u32).view_of(), "policy").is_none()
+    assert Policy.load_bin(corrupt_weight_bits(good, 0x7F80_0000u32).view_of(), "policy").is_none()
+    assert Policy.load_bin(corrupt_weight_bits(good, 0xFF80_0000u32).view_of(), "policy").is_none()
+    // meta_len boundary: 8192 accepted, 8193 rejected
+    let max_meta = "name=policy\n"
+    while max_meta.len() < PACK_MAX_META { max_meta.push("a") }
+    assert encode_pack(net, max_meta).is_some()
+    max_meta.push("b")
+    assert encode_pack(net, max_meta).is_none()
+    // Oversized header meta_len (8193) rejected by parser even if payload matches length
+    let over: Vec<u8> = Vec.filled(PACK_HEADER_BYTES + PACK_MAX_META + 1 + POLICY_WEIGHTS * 4, 0u8)
+    for i in 0..8u64 { over[i] = PACK_MAGIC[i] }
+    std.bytes.store_u16_le_slice(mut over, 8, PACK_VERSION)
+    std.bytes.store_u16_le_slice(mut over, 10, PACK_DTYPE_F32)
+    std.bytes.store_u16_le_slice(mut over, 12, IN.to_u16())
+    std.bytes.store_u16_le_slice(mut over, 14, P1.to_u16())
+    std.bytes.store_u16_le_slice(mut over, 16, P2.to_u16())
+    std.bytes.store_u16_le_slice(mut over, 18, ACTIONS.to_u16())
+    std.bytes.store_u16_le_slice(mut over, 20, TRAITS.to_u16())
+    std.bytes.store_u32_le_slice(mut over, 28, (PACK_MAX_META + 1).to_u32())
+    resign_blob(mut over)
+    assert Policy.load_bin(over.view_of(), "").is_none()
+}
+
+test "Policy.load_bytes accepts compact 15120 text, legacy old12.net, policy.net, and policy.bnet" {
+    provide { std.sys.Host } {
+        let old12 = std.sys.Fs.read("src/engine/testdata/old12.net")?
+        let p_txt = std.sys.Fs.read("models/policy.net")?
+        let p_bin = std.sys.Fs.read("models/policy.bnet")?
+        assert Policy.load_bytes(old12.view_of()).is_some()
+        let .Some(a) = Policy.load_bytes(p_txt.view_of()) else { assert false; return }
+        let .Some(b) = Policy.load_bytes(p_bin.view_of()) else { assert false; return }
+        assert_weights_eq(a, b)
+        let compact = Policy.save(a)
+        let .Some(c) = Policy.load_bytes(std.bytes.of_str(compact).view_of()) else { assert false; return }
+        assert_weights_eq(a, c)
+    }
+}
+
+test "load_pack_dir falls back atomically on corrupt, partial, or oversized packs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-pack-fb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        let bad = "$base/bad"
+        write_pack_set(bad, 300)?
+        let broken = std.sys.Fs.read("$bad/policy-4.bnet")?
+        broken[broken.len() - 1] ^= 0xFFu8
+        write_file_bytes("$bad/policy-4.bnet", broken.view_of())?
+        let fb = load_pack_dir(bad, false)
+        assert fb.report.source == PackSource.Fallback && !fb.report.ok
+        assert_pack_eq(fb, embedded_pack())
+        // Partial directory missing policy.bnet (index 0) while the other 6 exist reports Fallback.
+        let partial = "$base/partial"
+        write_pack_set(partial, 400)?
+        std.sys.Fs.remove("$partial/policy.bnet")?
+        let part_load = load_pack_dir(partial, false)
+        assert part_load.report.source == PackSource.Fallback && !part_load.report.ok
+        let part_ver = verify_pack_dir(partial, false)
+        assert part_ver.source == PackSource.Fallback && !part_ver.ok
+        // Oversized file exceeding PACK_MAX_BYTES rejected without unbounded read.
+        let huge = "$base/huge"
+        write_pack_set(huge, 500)?
+        let oversize: Vec<u8> = Vec.filled(PACK_MAX_BYTES + 1, 0u8)
+        write_file_bytes("$huge/policy.bnet", oversize.view_of())?
+        let huge_rep = verify_pack_dir(huge, true)
+        assert huge_rep.source == PackSource.Fallback && !huge_rep.ok && huge_rep.detail.contains("max size")
+        // Missing dir: optional uses embedded ok, explicit fails; neither leaks path in detail.
+        let absent = "$base/missing"
+        let opt_rep = verify_pack_dir(absent, false)
+        assert opt_rep.source == PackSource.Embedded && opt_rep.ok && !opt_rep.detail.contains(absent)
+        let req_rep = verify_pack_dir(absent, true)
+        assert req_rep.source == PackSource.Fallback && !req_rep.ok && !req_rep.detail.contains(absent)
+    }
+}
+
+test "rollback drill via Engine.from_dir restart restores exact v1 decisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-pack-rb1")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let v1 = "${dir.path()}/v1"
+        let v2 = "${dir.path()}/v2"
+        let bad = "${dir.path()}/bad"
+        write_pack_set(v1, 100)?
+        write_pack_set(v2, 200)?
+        write_pack_set(bad, 300)?
+        let broken = std.sys.Fs.read("$bad/policy-4.bnet")?
+        broken[broken.len() - 1] ^= 0xFFu8
+        write_file_bytes("$bad/policy-4.bnet", broken.view_of())?
+        let spots = drill_spots()
+        let drill_effort = Effort { boards: 16, samples: 256, runs: 4 }
+        let (seed_e, r_seed) = Engine.from_dir(v1, true)
+        assert r_seed.source == PackSource.Disk && r_seed.ok
+        seed_e.learn(shoved("7s2h"))
+        let book_text = seed_e.save()
+        let (e1, r1) = Engine.from_dir(v1, true)
+        assert r1.source == PackSource.Disk && r1.ok
+        e1.load(book_text); e1.patience_ms = 60_000; e1.round = drill_effort
+        let snap_v1 = decide_snapshot(mut e1, spots.view_of())
+        let (e2, r2) = Engine.from_dir(v2, true)
+        assert r2.source == PackSource.Disk && r2.ok
+        e2.load(book_text); e2.patience_ms = 60_000; e2.round = drill_effort
+        let _ = decide_snapshot(mut e2, spots.view_of())
+        let (_, r_bad) = Engine.from_dir(bad, true)
+        assert r_bad.source == PackSource.Fallback && !r_bad.ok
+        let (e1_back, r1_back) = Engine.from_dir(v1, true)
+        assert r1_back.source == PackSource.Disk && r1_back.ok
+        e1_back.load(book_text); e1_back.patience_ms = 60_000; e1_back.round = drill_effort
+        assert decide_snapshot(mut e1_back, spots.view_of()) == snap_v1
+    }
+}
+
+test "rollback drill via in-place atomic swap preserves turns and known state" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("svan-pack-rb2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let v1 = "${dir.path()}/v1"
+        let v2 = "${dir.path()}/v2"
+        let bad = "${dir.path()}/bad"
+        write_pack_set(v1, 100)?
+        write_pack_set(v2, 200)?
+        write_pack_set(bad, 300)?
+        let broken = std.sys.Fs.read("$bad/policy-4.bnet")?
+        broken[broken.len() - 1] ^= 0xFFu8
+        write_file_bytes("$bad/policy-4.bnet", broken.view_of())?
+        let spots = drill_spots()
+        let drill_effort = Effort { boards: 16, samples: 256, runs: 4 }
+        let (e, r1) = Engine.from_dir(v1, true)
+        assert r1.source == PackSource.Disk && r1.ok
+        e.learn(shoved("7s2h"))
+        e.patience_ms = 60_000; e.round = drill_effort; e.turns = 0
+        let swap_v1 = decide_snapshot(mut e, spots.view_of())
+        let turns_v1 = e.turns
+        let known_v1 = e.known()
+        let r2 = reload_pack_into(mut e, v2)
+        assert r2.source == PackSource.Disk && r2.ok && e.turns == turns_v1 && e.known() == known_v1
+        e.turns = 0
+        let swap_v2 = decide_snapshot(mut e, spots.view_of())
+        let turns_v2 = e.turns
+        let rb = reload_pack_into(mut e, bad)
+        assert rb.source == PackSource.Fallback && !rb.ok && e.turns == turns_v2 && e.known() == known_v1
+        e.turns = 0
+        assert decide_snapshot(mut e, spots.view_of()) == swap_v2
+        let turns_bad = e.turns
+        let r1_again = reload_pack_into(mut e, v1)
+        assert r1_again.source == PackSource.Disk && r1_again.ok && e.turns == turns_bad && e.known() == known_v1
+        e.turns = 0
+        assert decide_snapshot(mut e, spots.view_of()) == swap_v1
+        assert e.known() == known_v1
+    }
+}

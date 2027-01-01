@@ -4,7 +4,7 @@ namespace svan.engine
 fn loss(net: Policy, x: [f32; 64], t: [f32; 16]) -> f32 {
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
-    let p = choose(net.run(x, mut h1, mut h2), t, true, true)
+    let p = choose(net.run(x, mut h1, mut h2), t, Allowed { can_fold: true, can_raise: true })
     -std.f32.ln(p[3])
 }
 
@@ -15,7 +15,7 @@ test "the policy's gradient matches measured slopes" {
     let t = traits(1, 0.63, 0.5, 48, 3)
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
-    let p = choose(net.run(x, mut h1, mut h2), t, true, true)
+    let p = choose(net.run(x, mut h1, mut h2), t, Allowed { can_fold: true, can_raise: true })
     let d: [f32; 192] = [0.0f32; 192]
     for a in 0..ACTIONS {
         for k in 0..TRAITS { d[cell(a, k)] = (p[a] - (if a == 3 { 1.0 } else { 0.0 })) * t[k] }
@@ -38,9 +38,9 @@ test "chances add up and respect the rules" {
     let curve: [f32; 192] = [0.0f32; 192]
     for i in 0..160u64 { curve[i] = (i * 37 % 11).to_f32() * 0.3 - 1.5 }
     let t = traits(0, 0.9, 0.9, 51, 50)
-    let p = choose(curve, t, false, true)
+    let p = choose(curve, t, Allowed { can_fold: false, can_raise: true })
     assert p[0] == 0.0
-    let q = choose(curve, t, true, false)
+    let q = choose(curve, t, Allowed { can_fold: true, can_raise: false })
     let sum: f32 = 0.0
     for a in 0..ACTIONS {
         sum += p[a]
@@ -73,9 +73,9 @@ test "reading a net in blocks gives the very same numbers as row by row" {
         let three: [f32; 192] = [0.0f32; 192]
         for k in 0..PO { three[k] = w[PB3 + k] }
         for i in 0..P2 { axpy(mut three, 0, two[i], w, PW3 + i * PO, PO) }
-        // Only the first 120 lanes (ACTIONS * TRAITS) are live outputs; 120..128 are unused padding left at 0.
+        // The first ACTIONS * TRAITS = PO lanes are the live outputs; the rest stay zero.
         assert three[0..ACTIONS * TRAITS] == out[0..ACTIONS * TRAITS]
-        for k in (ACTIONS * TRAITS)..PO { assert out[k] == 0.0 }
+        for k in PO..192 { assert out[k] == 0.0 }
     }
 }
 
@@ -101,7 +101,7 @@ test "all actions at once gives the same chances as one by one" {
         // The last eight belong to nothing: they must not matter.
         for i in 0..128u64 { curve[i] = if i < 120 { r.unit() * 6.0 - 3.0 } else { 50.0 } }
         let t = traits(r.below(4), r.unit(), r.unit(), r.below(52).to_u8(), r.below(52).to_u8())
-        let p = choose(curve, t, n & 1 == 0, n & 2 == 0)
+        let p = choose(curve, t, Allowed { can_fold: n & 1 == 0, can_raise: n & 2 == 0 })
         let q = slowly(curve, t, n & 1 == 0, n & 2 == 0)
         for a in 0..ACTIONS { assert std.f64.abs(p[a].to_f64() - q[a]) < 0.004 }
     }
@@ -152,6 +152,35 @@ test "Policy_run_matches_run_on_core" {
     for k in 0..(ACTIONS * TRAITS) { assert a[k] == b[k] }
 }
 
+test "old16_net_converts_to_compact_and_runs_identically" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("models/policy.net") ?? ""
+        assert text.len() > 0
+        let old = Policy.load(text)
+        assert old.is_some()
+        if old is .Some(o) {
+            let compact = Policy.save(o)
+            assert compact.lines().len() == POLICY_WEIGHTS
+            let fresh = Policy.load(compact)
+            assert fresh.is_some()
+            if fresh is .Some(f) {
+                let r = svan.poker.Rng.new(19)
+                for _ in 0..12u64 {
+                    let x: [f32; 64] = [0.0f32; 64]
+                    for i in 0..IN { if r.below(3) > 0 { x[i] = r.unit() } }
+                    let h1: [f32; 64] = [0.0f32; 64]
+                    let h2: [f32; 48] = [0.0f32; 48]
+                    let h1b: [f32; 64] = [0.0f32; 64]
+                    let h2b: [f32; 48] = [0.0f32; 48]
+                    let a = o.run(x, mut h1, mut h2)
+                    let b = f.run(x, mut h1b, mut h2b)
+                    for k in 0..192 { assert a[k] == b[k] }
+                }
+            }
+        }
+    }
+}
+
 test "old12_net_load_and_run_finite" {
     provide { std.sys.Host } {
         let text = std.sys.Fs.read_text("src/engine/testdata/old12.net") ?? ""
@@ -167,4 +196,57 @@ test "old12_net_load_and_run_finite" {
             for k in 0..(ACTIONS * TRAITS) { assert std.f32.is_finite(out[k]) }
         }
     }
+}
+
+test "fold_affine and unfold_affine preserve outputs including sparse zeros" {
+    let orig = Policy.new(13)
+    let mean: [f32; 64] = [0.0f32; 64]
+    let scale: [f32; 64] = [1.0f32; 64]
+    mean[7] = 0.25
+    scale[7] = 0.5
+    mean[12] = 0.4
+    scale[12] = 0.25
+    mean[45] = -0.1
+    scale[45] = 0.8
+    let raw: [f32; 64] = [0.0f32; 64]
+    raw[0] = 1.0
+    raw[7] = 0.0 // sparse zero must still receive -w * mean via bias
+    raw[12] = 0.7
+    raw[45] = 0.2
+    let norm: [f32; 64] = raw
+    for i in 0..IN {
+        if scale[i] != 1.0 || mean[i] != 0.0 { norm[i] = (raw[i] - mean[i]) / scale[i] }
+    }
+    let folded = orig.clone()
+    folded.fold_affine(mean, scale)
+    let h1a: [f32; 64] = [0.0f32; 64]
+    let h2a: [f32; 48] = [0.0f32; 48]
+    let h1b: [f32; 64] = [0.0f32; 64]
+    let h2b: [f32; 48] = [0.0f32; 48]
+    let out_norm = orig.run(norm, mut h1a, mut h2a)
+    let out_fold = folded.run(raw, mut h1b, mut h2b)
+    for k in 0..(ACTIONS * TRAITS) { assert std.f32.abs(out_norm[k] - out_fold[k]) < 1.0e-5 }
+    folded.unfold_affine(mean, scale)
+    let h1c: [f32; 64] = [0.0f32; 64]
+    let h2c: [f32; 48] = [0.0f32; 48]
+    let out_back = folded.run(norm, mut h1c, mut h2c)
+    for k in 0..(ACTIONS * TRAITS) { assert std.f32.abs(out_norm[k] - out_back[k]) < 1.0e-5 }
+}
+
+test "scale_logits scales output curves and identity leaves weights bit-identical" {
+    let net = Policy.new(17)
+    let same = net.clone()
+    same.scale_logits(1.0)
+    for i in 0..POLICY_WEIGHTS { assert net.w[i] == same.w[i] }
+    let x: [f32; 64] = [0.0f32; 64]
+    x[1] = 1.0
+    x[12] = 0.5
+    let h1a: [f32; 64] = [0.0f32; 64]
+    let h2a: [f32; 48] = [0.0f32; 48]
+    let a = net.run(x, mut h1a, mut h2a)
+    net.scale_logits(2.0)
+    let h1b: [f32; 64] = [0.0f32; 64]
+    let h2b: [f32; 48] = [0.0f32; 48]
+    let b = net.run(x, mut h1b, mut h2b)
+    for k in 0..(ACTIONS * TRAITS) { assert std.f32.abs(b[k] - a[k] * 0.5) < 1.0e-5 }
 }
