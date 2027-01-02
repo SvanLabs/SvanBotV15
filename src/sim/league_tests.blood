@@ -5,7 +5,8 @@ test "a paired gap is the deal-by-deal difference, with its standard error" {
     let b: [f32] = [1.0f32, 1.0f32]
     let (mean, error, cut) = paired(a, b)
     assert mean == 3.0f32
-    assert error > 0.7070f32 && error < 0.7072f32
+    // Paired diffs are [2, 4]: mean 3, unbiased sample var 2, SE = sqrt(2 / 2) = 1.0.
+    assert error > 0.9999f32 && error < 1.0001f32
     assert cut == 3.0f32
 }
 

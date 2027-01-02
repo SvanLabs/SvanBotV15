@@ -28,6 +28,8 @@ ALPHA = """{"at":1000,"ms":999,"v":"old"}
 BETA = """{"at":8000000,"safe":"lag","v":"b1"}
 {"at":9000000,"ms":100,"v":"b1"}
 {"at":9100000,"ms":50}
+{"at":null,"ms":null,"v":null}
+{"at":"bad","ms":"oops","v":123}
 """
 
 

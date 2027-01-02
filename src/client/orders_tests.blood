@@ -153,6 +153,8 @@ priv fn Life.meet(mut l: Life, name: str, what: Happens) -> str {
             let token: str = if name.starts_with("turn ") { name[5..name.len()].clone() } else if name == "resync k1" { "k1" } else { return "" }
             // One that comes a second time was looked at the first time, and may be long over.
             if l.met.contains(token) || l.over.contains(token) { return "" }
+            // Answered before a drop or restart: the client must not answer it twice.
+            if l.old.contains(token) && l.refused != token { return "" }
             l.met.push(token.clone())
             // What was held back can hold the hand's end or the start of the next one: then the turn is over.
             let current: str = if l.s.table.hand is .Some(h) { h.id.clone() } else { "" }
@@ -212,7 +214,12 @@ priv fn Life.key(l: Life) -> str {
     let bank = s.bank ?? -1
     let held: Vec<str> = []
     for m in s.held { held.push("${str_of(m, "type")}${str_of(m, "turn_token")}${str_of(m, "hand_id")}") }
-    "${s.seat.state} ${s.seat.table} ${s.seat.seq} ${s.seat.due.to_i64() - l.now.to_i64()} ${s.seat.tries} ${s.seat.probed} $quiet|$turn ${std.text.join(s.answered, ",")} ${s.given} ${s.asked} ${s.mute} ${s.catching_up} ${s.retried} ${s.auto_rebuy} ${s.buy_in} $bank ${s.staked} ${s.left} ${s.past_hand}|${std.text.join(held, ",")}|${std.text.join(l.said, ",")} ${std.text.join(l.met, ",")} ${std.text.join(l.old, ",")} ${std.text.join(l.over, ",")} ${std.text.join(s.before, ",")} ${s.seat.told} ${l.refused}|${std.json.encode(s.table)}"
+    let old_ep: Vec<str> = []
+    for (id, ep) in s.table_epochs {
+        if id != s.seat.table && ep < s.table_epoch { old_ep.push(id.clone()) }
+    }
+    old_ep.sort()
+    "${s.seat.state} ${s.seat.table} ${s.seat.seq} ${s.seat.due.to_i64() - l.now.to_i64()} ${s.seat.tries} ${s.seat.probed} $quiet|$turn ${std.text.join(s.answered, ",")} ${s.given} ${s.asked} ${s.mute} ${s.catching_up} ${s.retried} ${s.auto_rebuy} ${s.buy_in} $bank ${s.staked} ${s.left} ${s.past_hand} ${std.text.join(old_ep, ",")}|${std.text.join(held, ",")}|${std.text.join(l.said, ",")} ${std.text.join(l.met, ",")} ${std.text.join(l.old, ",")} ${std.text.join(l.over, ",")} ${std.text.join(s.before, ",")} ${s.seat.told} ${l.refused}|${std.json.encode(s.table)}"
 }
 
 /// All rows of `events` up to `long`. Returns what went wrong first, with the shortest row to it, and the states.

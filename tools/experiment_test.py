@@ -255,25 +255,35 @@ class ExperimentTest(unittest.TestCase):
         self.assertEqual(by_name['exp-2']['delta'], -3.0)
         self.assertEqual(by_name['exp-2']['ci'], [-5.0, -1.0])
         self.assertEqual(by_name['exp-1']['links']['evidence'], 'docs/evidence/exp-1.md')
+        # Guard real ledger formats with leading sample counts or champion paired rows.
+        import experiment as exp_mod
+        self.assertEqual(exp_mod.result_metrics('A minus B over 12000 tables: -5.933 chips/table, 95% CI -26.935..15.068')['delta'], -5.933)
+        self.assertEqual(exp_mod.result_metrics('300x150 persistent gate PASS (+1049.73 chips/session, 95% CI +65.45..+2034.01)')['delta'], 1049.73)
+        self.assertEqual(exp_mod.result_metrics('| new | 12 ± 3 | 5 ± 2 |')['delta'], 5.0)
+        self.assertEqual(exp_mod.result_metrics('| new | 12 ± 3 | 5 ± 2 |')['ci'], [3.0, 7.0])
         # A pre-registered manifest without a ledger result is visible as queued.
         p = self.run_tool('open', 'exp-q', '--hypothesis', 'Waiting', '--metric', 'bb/100',
                           '--tables', '6000', '--alpha', '0.05', '--stop', 'Later', '--owner', 'tester')
         self.assertEqual(p.returncode, 0, p.stderr)
         out2 = os.path.join(self.root, 'lab-experiments-2.json')
         self.assertEqual(self.run_tool('lab', '--out', out2).returncode, 0)
-        queued = {e['name']: e for e in json.load(open(out2, encoding='utf-8'))}
+        with open(out2, encoding='utf-8') as f:
+            queued = {e['name']: e for e in json.load(f)}
         self.assertEqual(queued['exp-q']['status'], 'queued')
         self.assertEqual(queued['exp-q']['verdict'], 'unproven')
 
     def test_play_and_candidate_check_refuse_missing_or_mismatched_manifest(self):
-        for script in ('play_check.sh', 'candidate_check.sh'):
+        scripts = ['play_check.sh']
+        if os.path.exists(os.path.join(TOOLS, 'candidate_check.sh')):
+            scripts.append('candidate_check.sh')
+        for script in scripts:
             p = subprocess.run(['bash', os.path.join(TOOLS, script), 'exp-1', 'models', 'models'],
                                cwd=ROOT, env=self.env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(p.returncode, 0, script)
             self.assertIn('manifest refused', p.stderr + p.stdout, script)
         self.assertEqual(self.open_exp('bad-tables').returncode, 0)
         env = dict(self.env, TABLES='5000')
-        for script in ('play_check.sh', 'candidate_check.sh'):
+        for script in scripts:
             p = subprocess.run(['bash', os.path.join(TOOLS, script), 'bad-tables', 'models', 'models'],
                                cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(p.returncode, 0, script)

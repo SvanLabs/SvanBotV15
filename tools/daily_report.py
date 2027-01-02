@@ -34,14 +34,21 @@ for l in open(f'{d}/decisions'):
     if not isinstance(v, dict): continue
     at, ms = v.get('at', 0), v.get('ms', 0)
     if not (isinstance(at, (int, float)) and not isinstance(at, bool)) or not (isinstance(ms, (int, float)) and not isinstance(ms, bool)): continue
-    if isinstance(v.get('think'), dict) and ms > 0: (recent if now - at <= 86400e3 else old).append((ms, v['think'].get('samples', 0)))
+    if isinstance(v.get('think'), dict) and ms > 0:
+        samples = v['think'].get('samples', 0)
+        # A present null/string/bool must not reach sum(): null makes .get() return None
+        # and crashes the report once each window has 200 rows; bool is an int subclass.
+        if not isinstance(samples, (int, float)) or isinstance(samples, bool):
+            samples = 0
+        bucket = recent if now - at <= 86400e3 else old
+        bucket.append((ms, samples))
 if len(recent) >= 200 and len(old) >= 200:
     speed, was = (sum(s for m, s in x) / sum(m for m, s in x) for x in (recent, old))
     if speed * 2 < was: alarms.append(f'thinking is slower than it was: {speed * 1000:.0f} deals looked at in a second, before the last day {was * 1000:.0f}')
     ms, before = (sorted(m for m, s in x)[len(x) // 2] for x in (recent, old))
     if ms > 2 * before and ms - before >= 150: alarms.append(f'answers take longer than they did: usually {ms} ms in the last day, before that {before} ms')
 # What the Health page holds open, a leak among it, when the copies have it.
-if sys.argv[2]:
+if len(sys.argv) > 2 and sys.argv[2]:
     try:
         raw = json.load(open(sys.argv[2]))
         if not isinstance(raw, dict):

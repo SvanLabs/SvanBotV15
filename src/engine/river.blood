@@ -65,14 +65,19 @@ fn Holdings.worth(s: Holdings, b: Brain, looks: [[f32; 19]; 6], push: [f32], vie
     let can_raise = g.t.can_raise()
     let curve = b.curve_ctx(g, view, looks[i], s.ctxs[i], push)
     let went: Vec<f32> = Vec.filled(n * ACTIONS, 0.0f32)
+    let mass: [f32; 10] = [0.0f32; 10]
     for h in 0..n {
         if reach[h] == 0.0 { continue }
         let p = choose(curve, s.traits[h], Allowed { can_fold: facing, can_raise })
-        for a in 0..ACTIONS { went[a * n + h] = reach[h] * p[a] }
+        for a in 0..ACTIONS {
+            let w = reach[h] * p[a]
+            went[a * n + h] = w
+            mass[a] += w
+        }
     }
     let sum: f32 = 0.0
     for a in 0..ACTIONS {
-        if a == 0 && !facing || a > 1 && !can_raise { continue }
+        if a == 0 && !facing || a > 1 && !can_raise || mass[a] == 0.0 { continue }
         let next = g.clone()
         if a == 0 { next.fold() } else if a == 1 { next.call() } else { next.raise_to(size_to_ev(g.t, a - 2, b.ev_size_adjust)) }
         sum += s.worth(b, looks, push, view, next, went[a * n..a * n + n], depth)

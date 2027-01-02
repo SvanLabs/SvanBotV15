@@ -325,9 +325,10 @@ class Venue:
             s.ending = True
             for j in jobs:
                 if j.done() and j.exception(): s.tables[0].fault(f'this script failed: {j.exception()!r}')
-            if s.process.returncode is None: s.process.terminate()
-            try: await asyncio.wait_for(s.process.wait(), 20)
-            except asyncio.TimeoutError: s.tables[0].fault('the program did not stop when asked'); s.process.kill()
+            if s.process is not None:
+                if s.process.returncode is None: s.process.terminate()
+                try: await asyncio.wait_for(s.process.wait(), 20)
+                except asyncio.TimeoutError: s.tables[0].fault('the program did not stop when asked'); s.process.kill()
             for j in jobs: j.cancel()
             for b in s.burners: b.kill(); b.wait()
             server.close(); bad = s.report(folder)
@@ -369,6 +370,7 @@ class Venue:
         print('\n'.join('FAULT ' + f for f in faults[:20]) or 'no faults'); print('FAIL' if faults else 'PASS'); return bool(faults)
 
 if __name__ == '__main__':
+    if len(sys.argv) < 3: sys.exit(__doc__)
     mode = sys.argv[2]; assert set(mode.split('+')) <= set(KNOWN), KNOWN
     # A disk of our own needs a room of our own; other programs don't see it.
     if 'full' in mode and not os.environ.get('ROOM'): os.environ['ROOM'] = '1'; os.execvp('unshare', ['unshare', '-rm', sys.executable, '-I', *sys.argv])

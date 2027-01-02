@@ -214,6 +214,10 @@ def knowledge_row_signals(data):
             continue
         if isinstance(gap_err, bool) or not isinstance(gap_err, (int, float)):
             continue
+        if isinstance(said, bool) or not isinstance(said, (int, float)):
+            continue
+        if isinstance(got, bool) or not isinstance(got, (int, float)):
+            continue
         gap = float(got) - float(said)
         sample = int(count) if isinstance(count, (int, float)) and not isinstance(count, bool) else 0
         signals.append({
@@ -839,7 +843,7 @@ def prepare_pr_branch(manifest, report, report_path, repo, evidence_text):
             write_text_guarded(os.path.join(repo, rel), text)
         git_out(repo, "add", "--", *files.keys())
         rc, txt = subprocess_checked(["git", "-C", repo, "-c", "user.name=auto_experiment",
-                                      "-c", "user.email=agents@svanlabs.invalid",
+                                      "-c", "user.email=svanlabs-auto-experiment",
                                       "commit", "-m", f"exp: auto experiment {eid} passed gates"])
         if rc != 0:
             raise SystemExit(f"auto_experiment: git commit failed: {txt.strip()}")
@@ -1462,10 +1466,11 @@ def apply_lab_record(entry, rec):
         entry["verdict"] = "kept" if entry["passed"] else "dropped"
     elif st in ("train", "screen", "gate"):
         entry["stage"] = st
-        entry["stages"][st] = {
-            "passed": bool(rec.get("passed")), "bb100": rec.get("bb100"),
-            "ci95": rec.get("ci95"), "tables": rec.get("tables"),
-        }
+        stage_rec = {"stage": st, "passed": bool(rec.get("passed"))}
+        for k in ("bb100", "ci95", "tables"):
+            if rec.get(k) is not None:
+                stage_rec[k] = rec.get(k)
+        entry["stages"][st] = stage_rec
         if not rec.get("passed"):
             entry["status"], entry["verdict"] = "failed", "dropped"
         elif entry["status"] != "failed":

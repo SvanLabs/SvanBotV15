@@ -689,6 +689,30 @@ pub fn solve(g: Game, iters: u64) -> Run {
     solve_with(g, iters, mut scratch)
 }
 
+/// Runs CFR+ for at least `min_iters` and up to `max_iters` iterations, stopping early once
+/// `budget_ms` wall-clock milliseconds have elapsed after `min_iters`. Returns `(run, completed)`.
+pub fn solve_budget(g: Game, min_iters: u64, max_iters: u64, budget_ms: u64) -> (Run, u64) {
+    let base = if g.a.hands.len() > g.b.hands.len() { g.a.hands.len() } else { g.b.hands.len() }
+    let scratch = new_scratch(base)
+    scratch.reset(base * 8)
+    let run = new_run(g)
+    let floor = if max_iters < min_iters { max_iters } else { min_iters }
+    let limit_ns = budget_ms * 1_000_000
+    let began = std.perf.now_ns()
+    let done: u64 = 0
+    for it in 1..=max_iters {
+        run.t = it.to_f64()
+        for who in 0..2 {
+            run.mode = TRAIN
+            run.who = who
+            from_top(g, mut run, mut scratch)
+        }
+        done = it
+        if it >= floor && limit_ns > 0 && std.perf.now_ns() - began >= limit_ns { break }
+    }
+    (move run, done)
+}
+
 /// Player 0's expected chips from the start of the round under the average strategy.
 priv fn value(g: Game, mut run: Run) -> f64 {
     let z = meet(g)
@@ -722,9 +746,9 @@ pub fn options(g: Game, mut run: Run, i: u64) -> Vec<f64> {
     for j in 0..foe.hands.len() { if !clash(me.hands[i], foe.hands[j]) { z += foe.weight[j] } }
     let out: Vec<f64> = []
     if !(z > 0.0) { return out }
+    let buf: Vec<f64> = Vec.filled(me.hands.len(), 0.0)
     for a in 0..nd.count {
         let child = g.tree.kids[nd.first + a]
-        let buf: Vec<f64> = Vec.filled(me.hands.len(), 0.0)
         walk_into(g, child, me.weight.view_of(), foe.weight.view_of(), mut run, mut scratch, 0, mut buf)
         let v = buf[i]
         out.push(v / z)

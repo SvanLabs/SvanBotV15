@@ -6,6 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood); export BLOOD_TOOLCHAIN
+export BLOOD_JOBS="${SVAN_BLOOD_JOBS:-${BLOOD_JOBS:-4}}"
+export BLOOD_THREADS="${SVAN_BLOOD_THREADS:-${BLOOD_THREADS:-4}}"
+if [ "${SVAN_SERIAL_HELD:-0}" != "1" ] && [ -x tools/serial.sh ]; then
+    exec tools/serial.sh "$0" "$@"
+fi
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "Commit your changes first: a version is a commit." >&2; exit 1; }
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 one=$work/a two=$work/another-folder-with-a-much-longer-name/b

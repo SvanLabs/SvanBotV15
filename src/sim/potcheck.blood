@@ -1,0 +1,52 @@
+/// Adversarial commitment-profile payout reporter for `tools/pot_oracle_check.py`
+/// (TKT-0340). The Python side owns the independent rule-book oracle; this entry only
+/// reports what `svan.poker.Table.payout` does with profiles a dealt/legal hand never
+/// produces (folded players who put in the most, zero live stakes, many ties, odd chips,
+/// uncalled top layers). It judges nothing itself.
+///
+///   svan.sim.potcheck.main pots FILE
+/// Each FILE line: `P n button folded v0..v5 t0..t5` (unused seats are zero).
+/// Each answer line: `O p0..p5`.
+namespace svan.sim.potcheck
+
+fn pots(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let out: str = ""
+    for line in std.sys.Fs.read_text(path)?.lines() {
+        let s = line.trim()
+        if s.is_empty() || s.starts_with("#") { continue }
+        let w = s.split(" ")
+        if w.len() < 16 || w[0] != "P" { continue }
+        let n = std.num.parse_u64(w[1]) ?? 0
+        let button = std.num.parse_u64(w[2]) ?? 0
+        let folded = (std.num.parse_u64(w[3]) ?? 0).to_u32()
+        let values: [u32; 6] = [0u32; 6]
+        let totals: [i32; 6] = [0i32; 6]
+        let committed: i32 = 0
+        for i in 0..6u64 {
+            values[i] = (std.num.parse_u64(w[4 + i]) ?? 0).to_u32()
+            let ti = (std.num.parse_u64(w[10 + i]) ?? 0).to_i32()
+            totals[i] = ti
+            committed += ti
+        }
+        // Payout reads n/button/folded/total_in only; deal() gives a valid shell and its
+        // all-in bits are irrelevant to settlement. The driver keeps n in 2..6 and the
+        // folded mask inside the low n bits so live_count() cannot underflow.
+        let t = svan.poker.Table.deal([0i32; 6], [0i32; 6], 0, 20)
+        t.n = n
+        t.button = button
+        t.folded = folded
+        t.total_in = totals
+        t.pot = committed
+        let paid = t.payout(values)
+        out.push("O")
+        for i in 0..6u64 { out.push(" ${paid[i]}") }
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "pots" { return pots(args[1])? }
+    std.sys.Stdio.write_out("usage: pots FILE\n")?
+}

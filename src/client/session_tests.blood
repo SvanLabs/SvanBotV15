@@ -82,6 +82,23 @@ test "a late idle table state does not lose the hand result" {
     assert s.hands == 1 && s.here_hands == 1
 }
 
+test "a turn for the table we just left still gets its crossing answer" {
+    let s = dealt()
+    s.left = "t1"
+    s.seat.table = "t2"
+    // t1 is the recently-left table: the crossing turn is not dropped as a foreign third table.
+    let outs = feed(mut s, r#"{"type":"your_turn","table_id":"t1","hand_id":"h1","turn_token":"cross","valid_actions":[{"action":"fold"},{"action":"check"}]}"#)
+    assert !outs.is_empty()
+    assert spot_of(outs).is_some()
+}
+
+test "dedup_keep_last keeps the newest occurrence in order" {
+    let keys: Vec<str> = ["a", "b", "a", "c", "b"]
+    assert dedup_keep_last(keys) == ["a", "c", "b"]
+    let one: Vec<str> = ["x"]
+    assert dedup_keep_last(one) == ["x"]
+}
+
 test "a hand is recorded for the opponent model and the log" {
     let s = dealt()
     let _ = feed(mut s, r#"{"type":"player_action","hand_id":"h1","seat":2,"name":"me","action":"call","amount":50,"street":"preflop","stack_before":1990,"stack_after":1940}"#)
@@ -1401,4 +1418,88 @@ test "regime inputs are kept per hand and cold start leaves without a regime pen
     let note = ""
     for o in outs { if o is .Note(text) { note = text.clone() } }
     assert note.contains("regime mixed/calm/steady/normal")
+}
+
+/// Adopted mid-hand from a table_state, so the hand_result live has no record to make.
+priv fn adopted_unrecorded() -> Session {
+    let s = seated()
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h1","street":"preflop","dealer_seat":0,"small_blind":10,"big_blind":20,"pot":30,"board":[],"seats":[{"seat":0,"name":"alice","stack":2000,"bet":0,"status":"active"},{"seat":2,"name":"me","stack":2000,"bet":0,"status":"active"},{"seat":4,"name":"carol","stack":3000,"bet":0,"status":"active"}]}"#)
+    let live = feed(mut s, r#"{"type":"hand_result","hand_id":"h1","table_id":"t1","winners":[{"seat":0,"amount":30}],"final_stacks":{"0":2030,"2":2000,"4":3000}}"#)
+    assert live.is_empty()
+    s
+}
+
+priv fn done_count(outs: Vec<Out>) -> i64 {
+    let n: i64 = 0
+    for o in outs { if o is .Done(_, _, _, _) { n += 1 } }
+    n
+}
+
+test "unrecorded-hand: a resync that replays an adopted hand that ended yields one Done" {
+    let s = adopted_unrecorded()
+    let start = r#"{"type":"hand_start","hand_id":"h1","table_seq":5,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#
+    let end = r#"{"type":"hand_result","hand_id":"h1","table_seq":7,"winners":[{"seat":0,"amount":30}],"final_stacks":{"0":2030,"2":2000,"4":3000}}"#
+    let back = r#"{"type":"resync_response","table_id":"t1","to_table_seq":7,"replayed_events":[START,END],"snapshot":{"hand_id":"h2","street":"idle","dealer_seat":0,"big_blind":20,"pot":0,"seats":[{"seat":0,"name":"alice","stack":2030,"status":"active"},{"seat":2,"name":"me","stack":2000,"status":"active"},{"seat":4,"name":"carol","stack":3000,"status":"active"}],"hero":{"seat":2}}}"#
+        .replace("START", start).replace("END", end)
+    assert done_count(feed(mut s, back)) == 1
+}
+
+test "unrecorded-hand: a duplicate hand_start for a hand that ended unrecorded does not reopen it" {
+    let s = adopted_unrecorded()
+    let again = r#"{"type":"hand_start","hand_id":"h1","table_id":"t1","table_seq":6,"seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#
+    let _ = feed(mut s, again)
+    assert s.table.hand is .None
+}
+
+test "table-epoch: foreign old-epoch frames and rejection cannot clobber live newer table" {
+    // Join t1 (epoch 1), move to t2 (epoch 2), deal live hand h2 on t2.
+    let s = Session.new(5000, "ep")
+    let _ = feed(mut s, r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":2,"name":"me","stack":2000}]}"#)
+    let _ = feed(mut s, r#"{"type":"table_joined","table_id":"t2","seat":2,"players":[{"seat":0,"name":"bob","stack":3000},{"seat":2,"name":"me","stack":3000},{"seat":4,"name":"carol","stack":3000}]}"#)
+    let _ = feed(mut s, r#"{"type":"hand_start","table_id":"t2","table_seq":1,"hand_id":"h2","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)
+    let _ = feed(mut s, r#"{"type":"hole_cards","hand_id":"h2","cards":["As","Ks"]}"#)
+    assert s.seat.table == "t2"
+    let before_id = if s.table.hand is .Some(h) { h.id.clone() } else { "" }
+    assert before_id == "h2"
+
+    // Late/crossed old-epoch table_state and hand_start from t1 must be dropped without touching t2.
+    let out_state = feed(mut s, r#"{"type":"table_state","table_id":"t1","hand_id":"h9","street":"preflop","seats":[{"seat":0,"name":"x","stack":1000},{"seat":2,"name":"me","stack":1000}],"hero":{"seat":2}}"#)
+    assert out_state.is_empty()
+    let out_start = feed(mut s, r#"{"type":"hand_start","table_id":"t1","table_seq":99,"hand_id":"h9","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)
+    assert out_start.is_empty()
+    assert s.seat.table == "t2"
+    assert (if s.table.hand is .Some(h) { h.id.clone() } else { "" }) == "h2"
+    assert s.table.roster.len() == 3
+
+    // Foreign your_turn answers safe without corrupting live h2, and subsequent table-less or
+    // t1-tagged action_rejected(not_at_table) must NOT lost_table our live t2 seat.
+    let out_turn = feed(mut s, r#"{"type":"your_turn","table_id":"t1","hand_id":"h9","turn_token":"old-tok","valid_actions":[{"action":"fold"},{"action":"check"}]}"#)
+    assert sent(out_turn).len() == 1
+    assert (if s.table.hand is .Some(h) { h.id.clone() } else { "" }) == "h2"
+    let _ = feed(mut s, r#"{"type":"action_rejected","table_id":"t1","code":"not_at_table"}"#)
+    assert s.seat.table == "t2"
+    let _ = feed(mut s, r#"{"type":"action_rejected","code":"not_at_table"}"#)
+    assert s.seat.table == "t2"
+    assert (if s.table.hand is .Some(h) { h.id.clone() } else { "" }) == "h2"
+
+    // Live hand on t2 still completes cleanly and produces one Done.
+    let out_end = feed(mut s, r#"{"type":"hand_result","table_id":"t2","table_seq":2,"hand_id":"h2","winners":[{"seat":2,"amount":30}],"final_stacks":{"0":2990,"2":3010,"4":3000}}"#)
+    assert done_count(out_end) == 1
+}
+
+test "table-epoch: stale persisted seat reconciles onto a newer table via table_state" {
+    let s0 = Session.new(5000, "re")
+    let _ = feed(mut s0, r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":2,"name":"me","stack":2000}]}"#)
+    let saved = s0.running(1_000_000)
+
+    let s = Session.new(5000, "re")
+    s.resume(saved, 1_010_000, 100_000)
+    assert s.seat.table == "t1"
+    // Venue has moved us to newer table t2 while our persisted seat was idle on t1.
+    let _ = feed(mut s, r#"{"type":"table_state","table_id":"t2","street":"idle","dealer_seat":0,"big_blind":20,"seats":[{"seat":0,"name":"bob","stack":2000},{"seat":2,"name":"me","stack":2000}]}"#)
+    assert s.seat.table == "t2"
+    // Once t2 is live, late frames from old-epoch t1 are rejected.
+    let _ = feed(mut s, r#"{"type":"hand_start","table_id":"t1","table_seq":5,"hand_id":"h_old","seat":2,"dealer_seat":0,"blinds":{"small_blind":10,"big_blind":20}}"#)
+    assert s.seat.table == "t2"
+    assert s.table.hand is .None
 }

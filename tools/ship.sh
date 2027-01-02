@@ -7,31 +7,35 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
 export BLOOD_TOOLCHAIN
+export BLOOD_JOBS="${SVAN_BLOOD_JOBS:-${BLOOD_JOBS:-4}}"
+export BLOOD_THREADS="${SVAN_BLOOD_THREADS:-${BLOOD_THREADS:-4}}"
+if [ "${SVAN_SERIAL_HELD:-0}" != "1" ] && [ -x tools/serial.sh ]; then
+    exec tools/serial.sh "$0" "$@"
+fi
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     echo "Commit your changes first: a version is a commit." >&2
     exit 1
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# Blood runs one command per checkout, so each part gets its own and they run side by side.
-part() { # name, command...
-    git clone -q . "$work/$1"
-    (cd "$work/$1" && blood pkg fetch >/dev/null && mkdir -p target && "${@:2}") >"$work/$1.log" 2>&1 ||
+# Run strictly one step at a time inside this checkout to reuse target/ and Blood's object cache
+# instead of cloning the repo five times in parallel.
+step() { # name, command...
+    "${@:2}" >"$work/$1.log" 2>&1 ||
         { echo "$1 failed:"; tail -30 "$work/$1.log"; return 1; }
 }
-part check blood check & a=$!
-part tests blood test --release --guard & b=$!
-part bot blood build --release svan.main -o target/svan & c=$!
-part web blood build --release svan.web.main -o target/svan-web & d=$!
-part update blood build --release svan.update.main -o target/svan-update & e=$!
-bad=0
-for p in $a $b $c $d $e; do wait "$p" || bad=1; done
-[ "$bad" = 0 ] || exit 1
+mkdir -p target
+step fetch blood pkg fetch
+step check blood check
+step tests blood test --release --guard
+step bot blood build --release svan.main -o target/svan
+step web blood build --release svan.web.main -o target/svan-web
+step update blood build --release svan.update.main -o target/svan-update
 
 shelf=${SVAN_SHELF:-/srv/svan}
 out=$shelf/next.new
 rm -rf "$out" && mkdir -p "$out"
-cp "$work/bot/target/svan" "$work/web/target/svan-web" "$work/update/target/svan-update" "$out/"
+cp target/svan target/svan-web target/svan-update "$out/"
 git archive HEAD models src/web/page | tar -x -C "$out"
 mv "$out/src/web/page" "$out/page" && rm -r "$out/src"
 git log -1 --abbrev=12 --format='%h %s' > "$out/version"

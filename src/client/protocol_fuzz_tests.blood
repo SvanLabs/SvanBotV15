@@ -1,0 +1,300 @@
+/// Seeded stateful hand-protocol model fuzzer (TKT-0339): replays hands through `Session` under
+/// adverse venue delivery patterns and asserts exact equivalence to an uninterrupted reference run:
+/// - each hand emits `Out.Done` exactly once and in order,
+/// - `s.hands` equals the reference hand count,
+/// - `s.net` equals the reference chip delta (no double-counted `hand_result`).
+///
+/// Covers:
+/// 1. Duplicated frames (no `table_seq`).
+/// 2. Reconnect & `seq=0` `resync_response` replaying finished hands (`h1`, `h2`), delayed stale
+///    `hand_start`/`player_action`/`hand_result` for `h1` (remembered only in `s.finished`), and
+///    late `table_state` for finished `h1` while `h3` is live (`Session.stale` / `long_over`).
+/// 3. Parting-table crossing `leave_table` (both short-stack reload and poor-table `weigh`) plus
+///    duplicate `hand_start`..`hand_result` frames WITHOUT `table_seq` (`parting_message`).
+/// 4. Mid-hand idle and old-done `table_state` snapshots while a `from_start` hand is running
+///    (BUG-033 class in `Table.state`).
+///
+/// Test-only: no live play or flag changes.
+namespace svan.client
+
+priv struct PfResult {
+    done: Vec<str>,
+    hands: u64,
+    net: i64,
+}
+
+priv fn pf_seated() -> Session {
+    let s = Session.new(5000, "t")
+    let _ = s.connected(0)
+    let _ = s.handle(r#"{"type":"lobby_joined","position":1}"#, 1_000)
+    let _ = s.handle(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":2,"name":"me","stack":2000},{"seat":4,"name":"carol","stack":3000}]}"#, 1_000)
+    s
+}
+
+priv fn pf_seats_json(alice: i64, me: i64, carol: i64) -> str {
+    "[{\"seat\":0,\"name\":\"alice\",\"stack\":${alice},\"in_hand\":true,\"status\":\"active\"},{\"seat\":2,\"name\":\"me\",\"stack\":${me},\"in_hand\":true,\"status\":\"active\"},{\"seat\":4,\"name\":\"carol\",\"stack\":${carol},\"in_hand\":true,\"status\":\"active\"}]"
+}
+
+/// The frames of one hand `h<k>`, in venue order, with consistent stacks across hands.
+/// Hero (seat 2) wins +80 each hand (alice -60, carol -20).
+priv fn pf_hand(k: u64) -> Vec<str> {
+    let id = "h${k}"
+    let step = k.to_i64() - 1
+    let a0 = 2000 - step * 60
+    let a1 = a0 - 60
+    let m1 = 2000 + k.to_i64() * 80
+    let c1 = 3000 - k.to_i64() * 20
+    let out: Vec<str> = []
+    out.push("{\"type\":\"hand_start\",\"hand_id\":\"${id}\",\"table_id\":\"t1\",\"seat\":2,\"dealer_seat\":0,\"blinds\":{\"small_blind\":10,\"big_blind\":20}}")
+    out.push("{\"type\":\"hole_cards\",\"hand_id\":\"${id}\",\"cards\":[\"Ah\",\"Kd\"]}")
+    out.push("{\"type\":\"player_action\",\"hand_id\":\"${id}\",\"table_id\":\"t1\",\"seat\":0,\"name\":\"alice\",\"action\":\"raise\",\"amount\":60,\"street\":\"preflop\",\"stack\":${a1},\"stack_before\":${a0},\"stack_after\":${a1},\"pot\":90}")
+    out.push("{\"type\":\"hand_result\",\"hand_id\":\"${id}\",\"table_id\":\"t1\",\"winners\":[{\"seat\":2,\"amount\":140}],\"shown_cards\":{\"0\":[\"Qh\",\"Qs\"],\"2\":[\"Ah\",\"Kd\"]},\"final_stacks\":{\"0\":${a1},\"2\":${m1},\"4\":${c1}}}")
+    out
+}
+
+/// A hand's frames without `table_id`? No, parting requires `table_id:"t1"` and NO `table_seq`.
+priv fn pf_hand_table_state(id: str, street: str, k: u64) -> str {
+    let step = k.to_i64()
+    let seats = pf_seats_json(2000 - step * 60, 2000 + step * 80, 3000 - step * 20)
+    "{\"type\":\"table_state\",\"table_id\":\"t1\",\"hand_id\":\"${id}\",\"street\":\"${street}\",\"dealer_seat\":0,\"big_blind\":20,\"pot\":90,\"hero\":{\"seat\":2},\"seats\":${seats}}"
+}
+
+priv fn pf_idle_state(k: u64) -> str {
+    let step = k.to_i64()
+    let seats = pf_seats_json(2000 - step * 60, 2000 + step * 80, 3000 - step * 20)
+    "{\"type\":\"table_state\",\"table_id\":\"t1\",\"street\":\"idle\",\"dealer_seat\":0,\"big_blind\":20,\"hero\":{\"seat\":2},\"seats\":${seats}}"
+}
+
+priv fn pf_resync_response(events_json: str, snapshot_json: str) -> str {
+    "{\"type\":\"resync_response\",\"table_id\":\"t1\",\"table_seq\":0,\"to_table_seq\":0,\"replayed_events\":${events_json},\"snapshot\":${snapshot_json}}"
+}
+
+/// One xorshift step: the same seed always gives the same delivery plan.
+priv fn pf_next(x: u64) -> u64 {
+    let y = x
+    y ^= y << 13
+    y ^= y >> 7
+    y ^= y << 17
+    y
+}
+
+priv fn pf_collect(outs: Vec<Out>, mut done: Vec<str>) {
+    for o in outs {
+        if o is .Done(hid, _, _, _) { done.push(hid.clone()) }
+    }
+}
+
+priv fn pf_feed(mut s: Session, frame: str, now: u64, mut done: Vec<str>) {
+    pf_collect(s.handle(frame, now), mut done)
+}
+
+/// Uninterrupted reference run of `n_hands` hands.
+priv fn pf_reference(n_hands: u64) -> PfResult {
+    let s = pf_seated()
+    let done: Vec<str> = []
+    for k in 1..=n_hands {
+        for frame in pf_hand(k) {
+            pf_feed(mut s, frame, 1_000 + k * 100, mut done)
+        }
+    }
+    PfResult { done, hands: s.hands, net: s.net }
+}
+
+priv fn pf_assert_eq(got: PfResult, want: PfResult) {
+    assert got.done == want.done
+    assert got.hands == want.hands
+    assert got.net == want.net
+}
+
+/// Plays three hands with random duplicate deliveries.
+priv fn pf_run_dups(seed: u64) -> PfResult {
+    let s = pf_seated()
+    let rng = pf_next(seed + 1)
+    let done: Vec<str> = []
+    for k in 1..=3 {
+        for frame in pf_hand(k) {
+            rng = pf_next(rng)
+            let copies: u64 = if rng % 4 == 0 { 2 } else { 1 }
+            for _ in 0..copies {
+                pf_feed(mut s, frame, 1_000 + k * 100, mut done)
+            }
+        }
+    }
+    PfResult { done, hands: s.hands, net: s.net }
+}
+
+/// Finishes `h1` and `h2` (so `s.table.done == "h2"` and only `s.finished` remembers `"h1"`),
+/// injects delayed stale frames for `h1` (and optionally `h2`), performs a reconnect +
+/// `seq=0` `resync_response` replaying `h1`/`h2`, then plays `h3` with a late `table_state`
+/// for finished `h1` arriving while `h3` is live.
+priv fn pf_run_resync_and_stale(seed: u64) -> PfResult {
+    let s = pf_seated()
+    let rng = pf_next(seed + 101)
+    let done: Vec<str> = []
+    let h1 = pf_hand(1)
+    let h2 = pf_hand(2)
+    let h3 = pf_hand(3)
+
+    // Finish h1 and h2 with random duplicates.
+    for frame in h1 {
+        rng = pf_next(rng)
+        pf_feed(mut s, frame, 1_100, mut done)
+        if rng % 3 == 0 { pf_feed(mut s, frame, 1_101, mut done) }
+    }
+    for frame in h2 {
+        rng = pf_next(rng)
+        pf_feed(mut s, frame, 1_200, mut done)
+        if rng % 3 == 0 { pf_feed(mut s, frame, 1_201, mut done) }
+    }
+
+    // Delayed stale replay of h1 (only s.finished remembers h1 now; s.table.done == "h2").
+    for frame in h1 {
+        pf_feed(mut s, frame, 1_300, mut done)
+    }
+    rng = pf_next(rng)
+    if rng % 2 == 0 {
+        // Also replay h2 frames.
+        for frame in h2 {
+            pf_feed(mut s, frame, 1_310, mut done)
+        }
+    }
+
+    // Reconnect and receive a seq=0 resync_response replaying h1 and h2 events.
+    let _ = s.connected(1_400)
+    let replay_json = "[${h1[0]},${h1[2]},${h1[3]},${h2[0]},${h2[2]},${h2[3]}]"
+    let snap_seats = pf_seats_json(1880, 2160, 2960)
+    let snap_json = "{\"street\":\"idle\",\"dealer_seat\":0,\"big_blind\":20,\"hero\":{\"seat\":2},\"seats\":${snap_seats}}"
+    pf_feed(mut s, pf_resync_response(replay_json, snap_json), 1_450, mut done)
+
+    // Start h3, then inject a late table_state for finished h1 while h3 is live.
+    pf_feed(mut s, h3[0], 1_500, mut done)
+    pf_feed(mut s, h3[1], 1_510, mut done)
+    rng = pf_next(rng)
+    let late_id = if rng % 2 == 0 { "h1" } else { "h2" }
+    pf_feed(mut s, pf_hand_table_state(late_id, "river", 1), 1_520, mut done)
+    pf_feed(mut s, h3[2], 1_530, mut done)
+    rng = pf_next(rng)
+    if rng % 2 == 0 {
+        pf_feed(mut s, pf_hand_table_state("h1", "flop", 1), 1_540, mut done)
+    }
+    pf_feed(mut s, h3[3], 1_550, mut done)
+
+    PfResult { done, hands: s.hands, net: s.net }
+}
+
+/// Triggers a leave (short-stack reload or poor-table `weigh`) after `h1`, plays `h2` on
+/// `s.parting`, then delivers duplicate `h2` (and optionally `h1`) frames WITHOUT `table_seq`.
+priv fn pf_run_parting(seed: u64) -> PfResult {
+    let s = pf_seated()
+    let rng = pf_next(seed + 202)
+    let done: Vec<str> = []
+    let h1 = pf_hand(1)
+    let h2 = pf_hand(2)
+    let h3 = pf_hand(3)
+
+    let short_stack_leave = rng % 2 == 0
+    if short_stack_leave {
+        // With bank=5000 and stack=2080 (<2500), reload() leaves t1 at the end of h1.
+        s.counted(5000, 2000)
+    }
+
+    for frame in h1 {
+        pf_feed(mut s, frame, 1_100, mut done)
+    }
+    if !short_stack_leave {
+        // Poor-table leave via weigh() right after h1 (here_hands == 1).
+        pf_collect(s.weigh(0.0, 1_150), mut done)
+    }
+    // We must have left t1 cleanly so subsequent t1 hand frames go through s.parting.
+    assert s.seat.table.is_empty()
+
+    // Play h2 on s.parting (no table_seq on any frame).
+    for frame in h2 {
+        pf_feed(mut s, frame, 1_200, mut done)
+    }
+    // Duplicate h2 completely without table_seq: parting_message's s.finished guard must drop h2's result.
+    rng = pf_next(rng)
+    let dup_count: u64 = 1 + (rng % 2)
+    for _ in 0..dup_count {
+        for frame in h2 {
+            pf_feed(mut s, frame, 1_250, mut done)
+        }
+    }
+    // Optionally replay h1 without table_seq on s.parting as well.
+    rng = pf_next(rng)
+    if rng % 2 == 0 {
+        for frame in h1 {
+            pf_feed(mut s, frame, 1_280, mut done)
+        }
+    }
+    // Finish h3 on s.parting and duplicate h3 without table_seq.
+    for frame in h3 {
+        pf_feed(mut s, frame, 1_300, mut done)
+    }
+    for frame in h3 {
+        pf_feed(mut s, frame, 1_350, mut done)
+    }
+
+    PfResult { done, hands: s.hands, net: s.net }
+}
+
+/// Injects mid-hand idle and old-done `table_state` snapshots while a `from_start` hand is running
+/// (BUG-033 class) and checks that the running hand is never erased and finishes with `Out.Done`.
+priv fn pf_run_midhand_snapshots(seed: u64) -> PfResult {
+    let s = pf_seated()
+    let rng = pf_next(seed + 303)
+    let done: Vec<str> = []
+    for k in 1..=3 {
+        let frames = pf_hand(k)
+        pf_feed(mut s, frames[0], 1_000 + k * 100, mut done)
+        // Always inject at least one mid-hand idle snapshot with non-empty seats while hand is live.
+        rng = pf_next(rng)
+        pf_feed(mut s, pf_idle_state(k - 1), 1_010 + k * 100, mut done)
+        pf_feed(mut s, frames[1], 1_020 + k * 100, mut done)
+        rng = pf_next(rng)
+        if rng % 2 == 0 {
+            pf_feed(mut s, pf_idle_state(k - 1), 1_030 + k * 100, mut done)
+        }
+        pf_feed(mut s, frames[2], 1_040 + k * 100, mut done)
+        if k > 1 {
+            rng = pf_next(rng)
+            if rng % 2 == 0 {
+                let prev = "h${k - 1}"
+                pf_feed(mut s, pf_hand_table_state(prev, "river", k - 1), 1_050 + k * 100, mut done)
+            }
+        }
+        pf_feed(mut s, frames[3], 1_060 + k * 100, mut done)
+    }
+    PfResult { done, hands: s.hands, net: s.net }
+}
+
+test "protocol fuzz: duplicated frames never finish a hand twice or out of order" {
+    let want = pf_reference(3)
+    assert want.done == ["h1", "h2", "h3"]
+    assert want.hands == 3
+    assert want.net == 240
+    for seed in 1..=300 {
+        pf_assert_eq(pf_run_dups(seed), want)
+    }
+}
+
+test "protocol fuzz: reconnect seq=0 resync and delayed stale hands match reference" {
+    let want = pf_reference(3)
+    for seed in 1..=300 {
+        pf_assert_eq(pf_run_resync_and_stale(seed), want)
+    }
+}
+
+test "protocol fuzz: parting table duplicate hand_result without table_seq matches reference" {
+    let want = pf_reference(3)
+    for seed in 1..=300 {
+        pf_assert_eq(pf_run_parting(seed), want)
+    }
+}
+
+test "protocol fuzz: mid-hand idle and old-done snapshots preserve running hand" {
+    let want = pf_reference(3)
+    for seed in 1..=300 {
+        pf_assert_eq(pf_run_midhand_snapshots(seed), want)
+    }
+}

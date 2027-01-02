@@ -285,22 +285,110 @@ fn halves(field: Option<Style>, who: Pilot, seed: u64) -> (f32, f32) {
     ((early / half).to_f32(), (late / half).to_f32())
 }
 
-/// bb/100 and its 95% interval, taking each sitting as one sample.
-fn rate(v: [f32]) -> str {
-    if v.is_empty() { return "0 ± 0 bb/100" }
+/// Mean and unbiased standard error of `v`.
+pub fn mean_se(v: [f32]) -> (f64, f64) {
+    if v.is_empty() { return (0.0, 0.0) }
     let n = v.len().to_f64()
     let mean: f64 = 0.0
     for x in v { mean += x.to_f64() / n }
+    if v.len() < 2 { return (mean, 0.0) }
     let spread: f64 = 0.0
-    for x in v { spread += (x.to_f64() - mean) * (x.to_f64() - mean) }
-    // Two-sided 95% t values, for 2 to 16 sittings.
-    let t: [f64; 15] = [12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23, 2.20, 2.18, 2.16, 2.14, 2.13]
-    let k = if v.len() >= 2 && v.len() <= 16 { t[v.len() - 2] } else { 2.0 }
-    let half = k * std.f64.sqrt(spread / std.f64.max(n - 1.0, 1.0) / n)
+    for x in v {
+        let d = x.to_f64() - mean
+        spread += d * d
+    }
+    (mean, std.f64.sqrt(spread / (n - 1.0) / n))
+}
+
+/// Complementary error function `erfc(x)` for `x >= 0` (Abramowitz & Stegun 7.1.26, max err 1.5e-7).
+priv fn erfc_pos(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.3275911 * x)
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t
+    std.f64.min(std.f64.max(poly * std.f64.exp(-x * x), 0.0), 1.0)
+}
+
+/// Two-sided Student-t p-value for `mean`, `se`, and `n` samples (Wallace normal-equivalent z).
+pub fn two_sided_p(mean: f64, se: f64, n: u64) -> f64 {
+    if n < 2 { return 1.0 }
+    if se <= 0.0 { return if std.f64.abs(mean) > 0.0 { 0.0 } else { 1.0 } }
+    let t = std.f64.abs(mean / se)
+    let df = (n - 1).to_f64()
+    let z = std.f64.sqrt(df * std.f64.ln(1.0 + (t * t) / df)) * (1.0 - 1.0 / (4.0 * df + 1.0))
+    erfc_pos(z / 1.4142135623730951)
+}
+
+/// Holm-Bonferroni step-down adjusted p-values (same order as `pvals`).
+pub fn holm_adjust(pvals: [f64]) -> Vec<f64> {
+    let m = pvals.len()
+    let out: Vec<f64> = []
+    for _ in 0..m { out.push(1.0) }
+    if m == 0 { return out }
+    let order: Vec<u64> = []
+    for i in 0..m { order.push(i) }
+    order.sort_by { a, b => pvals[a].cmp(pvals[b]) }
+    let running: f64 = 0.0
+    for rank in 0..m {
+        let i = order[rank]
+        let adj = std.f64.min(1.0, pvals[i] * (m - rank).to_f64())
+        if adj > running { running = adj }
+        out[i] = running
+    }
+    out
+}
+
+/// Benjamini-Hochberg FDR q-values (same order as `pvals`).
+pub fn bh_adjust(pvals: [f64]) -> Vec<f64> {
+    let m = pvals.len()
+    let out: Vec<f64> = []
+    for _ in 0..m { out.push(1.0) }
+    if m == 0 { return out }
+    let order: Vec<u64> = []
+    for i in 0..m { order.push(i) }
+    order.sort_by { a, b => pvals[a].cmp(pvals[b]) }
+    let running: f64 = 1.0
+    let rank = m
+    while rank > 0 {
+        let i = order[rank - 1]
+        let q = std.f64.min(1.0, pvals[i] * m.to_f64() / rank.to_f64())
+        if q < running { running = q }
+        out[i] = running
+        rank -= 1
+    }
+    out
+}
+
+/// bb/100 and its 95% interval, taking each sitting as one sample.
+fn rate(v: [f32]) -> str {
+    if v.is_empty() { return "0 ± 0 bb/100" }
+    let (mean, se) = mean_se(v)
+    let k = svan.sim.compare.t_critical_95(v.len())
+    let half = k * se
     "${(mean * 100.0).to_i64()} ± ${(half * 100.0).to_i64()} bb/100"
 }
 
-fn play_field(label: str, field: Option<Style>, sittings: u64, seed: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+struct FieldStat {
+    label: str
+    mean: f64
+    se: f64
+    n: u64
+}
+
+fn print_multiplicity(stats: [FieldStat]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if stats.len < 2 { return }
+    let pvals: Vec<f64> = []
+    for s in stats { pvals.push(two_sided_p(s.mean, s.se, s.n)) }
+    let holm = holm_adjust(pvals.view_of())
+    let bh = bh_adjust(pvals.view_of())
+    std.sys.Stdio.write_out("multiplicity (alpha=0.05, m=${stats.len}):\n")?
+    for i in 0..stats.len {
+        let s = stats[i]
+        let hm = if holm[i] <= 0.05 { "sig" } else { "ns" }
+        let bhm = if bh[i] <= 0.05 { "sig" } else { "ns" }
+        std.sys.Stdio.write_out("  ${s.label}: diff ${(s.mean * 100.0).to_i64()} bb/100, p=${pvals[i]}, holm=${holm[i]} ($hm), bh=${bh[i]} ($bhm)\n")?
+    }
+}
+
+fn play_field(label: str, field: Option<Style>, sittings: u64, seed: u64) -> FieldStat needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let jobs: Vec<u64> = []
     for i in 0..sittings { jobs.push(seed * 1000 + i) }
     let again = jobs.clone()
@@ -309,9 +397,11 @@ fn play_field(label: str, field: Option<Style>, sittings: u64, seed: u64) needs 
     let more: Vec<f32> = []
     for i in 0..engine.len() { more.push(engine[i] - plain[i]) }
     std.sys.Stdio.write_out("$label: engine ${rate(engine)}, plain player ${rate(plain)}, difference ${rate(more)}\n")?
+    let (m, se) = mean_se(more.view_of())
+    FieldStat { label: label.clone(), mean: m, se, n: more.len() }
 }
 
-fn play_pair(label: str, tag: str, who: Pilot, field: Option<Style>, sittings: u64, seed: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+fn play_pair(label: str, tag: str, who: Pilot, field: Option<Style>, sittings: u64, seed: u64) -> FieldStat needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let jobs: Vec<u64> = []
     for i in 0..sittings { jobs.push(seed * 1000 + i) }
     let again = jobs.clone()
@@ -320,6 +410,8 @@ fn play_pair(label: str, tag: str, who: Pilot, field: Option<Style>, sittings: u
     let diff: Vec<f32> = []
     for i in 0..chal.len() { diff.push(chal[i] - base[i]) }
     std.sys.Stdio.write_out("$label: $tag ${rate(chal)}, incumbent ${rate(base)}, diff ${rate(diff)}\n")?
+    let (m, se) = mean_se(diff.view_of())
+    FieldStat { label: label.clone(), mean: m, se, n: diff.len() }
 }
 
 fn work() needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -331,16 +423,19 @@ fn work() needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.
     if args.len() > 2 && (args[2] == "pair-xctrl" || args[2] == "pair-bdamp" || args[2] == "pair-combo") {
         let who = if args[2] == "pair-bdamp" { Pilot.BluffDamp } else if args[2] == "pair-combo" { Pilot.Combo } else { Pilot.Challenger }
         let tag = if args[2] == "pair-bdamp" { "bdamp" } else if args[2] == "pair-combo" { "oppv2+xctrl+bdamp" } else { "oppv2+xctrl" }
-        play_pair("mixed", tag, who, .None, sittings, seed)?
-        play_pair("solid", tag, who, .Some(.Solid), sittings, seed)?
-        play_pair("rocks", tag, who, .Some(.Rock), sittings, seed)?
-        play_pair("callers", tag, who, .Some(.Caller), sittings, seed)?
-        play_pair("maniacs", tag, who, .Some(.Maniac), sittings, seed)?
-        play_pair("raise every limp", tag, who, .Some(.Punisher), sittings, seed)?
-        play_pair("bet when checked to", tag, who, .Some(.Barreler), sittings, seed)?
-        play_pair("hide good hands", tag, who, .Some(.Trapper), sittings, seed)?
-        play_pair("smallest sizes", tag, who, .Some(.Nibbler), sittings, seed)?
-        play_pair("change halfway", tag, who, .Some(.Shifter), sittings, seed)?
+        let stats: Vec<FieldStat> = [
+            play_pair("mixed", tag, who, .None, sittings, seed)?,
+            play_pair("solid", tag, who, .Some(.Solid), sittings, seed)?,
+            play_pair("rocks", tag, who, .Some(.Rock), sittings, seed)?,
+            play_pair("callers", tag, who, .Some(.Caller), sittings, seed)?,
+            play_pair("maniacs", tag, who, .Some(.Maniac), sittings, seed)?,
+            play_pair("raise every limp", tag, who, .Some(.Punisher), sittings, seed)?,
+            play_pair("bet when checked to", tag, who, .Some(.Barreler), sittings, seed)?,
+            play_pair("hide good hands", tag, who, .Some(.Trapper), sittings, seed)?,
+            play_pair("smallest sizes", tag, who, .Some(.Nibbler), sittings, seed)?,
+            play_pair("change halfway", tag, who, .Some(.Shifter), sittings, seed)?,
+        ]
+        print_multiplicity(stats.view_of())?
         return
     }
     if args.len() > 2 && args[2] == "maniacs" {
@@ -364,18 +459,24 @@ fn work() needs { std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.
         return
     }
     if args.len() > 2 && args[2] == "hunters" {
-        play_field("raise every limp", .Some(.Punisher), sittings, seed)?
-        play_field("bet when checked to", .Some(.Barreler), sittings, seed)?
-        play_field("hide good hands", .Some(.Trapper), sittings, seed)?
-        play_field("smallest sizes", .Some(.Nibbler), sittings, seed)?
-        play_field("change halfway", .Some(.Shifter), sittings, seed)?
+        let stats: Vec<FieldStat> = [
+            play_field("raise every limp", .Some(.Punisher), sittings, seed)?,
+            play_field("bet when checked to", .Some(.Barreler), sittings, seed)?,
+            play_field("hide good hands", .Some(.Trapper), sittings, seed)?,
+            play_field("smallest sizes", .Some(.Nibbler), sittings, seed)?,
+            play_field("change halfway", .Some(.Shifter), sittings, seed)?,
+        ]
+        print_multiplicity(stats.view_of())?
         return
     }
-    play_field("mixed", .None, sittings, seed)?
-    play_field("solid", .Some(.Solid), sittings, seed)?
-    play_field("rocks", .Some(.Rock), sittings, seed)?
-    play_field("callers", .Some(.Caller), sittings, seed)?
-    play_field("maniacs", .Some(.Maniac), sittings, seed)?
+    let stats: Vec<FieldStat> = [
+        play_field("mixed", .None, sittings, seed)?,
+        play_field("solid", .Some(.Solid), sittings, seed)?,
+        play_field("rocks", .Some(.Rock), sittings, seed)?,
+        play_field("callers", .Some(.Caller), sittings, seed)?,
+        play_field("maniacs", .Some(.Maniac), sittings, seed)?,
+    ]
+    print_multiplicity(stats.view_of())?
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {

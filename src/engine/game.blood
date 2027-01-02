@@ -147,10 +147,15 @@ pub const POSITION_FLAG_FIX: bool = false
 fn position_flags(t: svan.poker.Table, i: u64, fix: bool) -> (f32, f32) {
     let last_agg: u64 = if t.aggressor < t.n { t.aggressor } else { t.prev_aggressor }
     if last_agg >= t.n || last_agg == i { return (0.0, 0.0) }
-    let actor_pos = (i + t.n - t.button) % t.n
-    let agg_pos = (last_agg + t.n - t.button) % t.n
-    let ip = if fix { actor_pos < agg_pos } else { actor_pos > agg_pos }
-    if ip { (1.0, 0.0) } else { (0.0, 1.0) }
+    if fix {
+        let actor_pos = (i + t.n - t.button - 1) % t.n
+        let agg_pos = (last_agg + t.n - t.button - 1) % t.n
+        if actor_pos > agg_pos { (1.0, 0.0) } else { (0.0, 1.0) }
+    } else {
+        let actor_pos = (i + t.n - t.button) % t.n
+        let agg_pos = (last_agg + t.n - t.button) % t.n
+        if actor_pos > agg_pos { (1.0, 0.0) } else { (0.0, 1.0) }
+    }
 }
 
 /// What the actor's choice depends on, as the net's 64 inputs. No cards of anyone's.

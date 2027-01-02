@@ -25,7 +25,7 @@ Usage: websetup.sh [options]
   --bin-dir DIR                Directory for launcher wrappers (default: ~/.local/bin)
   --config-dir DIR             Directory for svan.env (default: ~/.config/svanbot)
   --data-dir DIR               Personal data dir, kept on uninstall (default: ~/.local/share/svanbot-data)
-  --service                    Install systemd --user units (Linux only)
+  --service                    Install user service (systemd on Linux, launchd on macOS)
   --no-service                 Skip user service setup
   --no-build                   Reuse existing target/ binaries instead of building
   --dry-run                    Print detected specs and planned actions without modifying files
@@ -141,15 +141,32 @@ if [ "$PROFILE" = "dedicated" ]; then
     if [ "$RAM_MIB" -eq 0 ] || [ "$RAM_MIB" -ge 4096 ]; then ATLAS=1; else ATLAS=0; fi
     NICE=0
     IONICE=0
-    CPU_QUOTA=90
+    # Same tiers as src/web/setup.blood (dedicated_quota): 70% on 1-2 cores, 90% on 3-8, 95% on 9+.
+    if [ "$CORES" -le 2 ]; then CPU_QUOTA=70; elif [ "$CORES" -le 8 ]; then CPU_QUOTA=90; else CPU_QUOTA=95; fi
+    OOM_ADJ=0
+    CPU_WEIGHT=100
     if [ "$RAM_MIB" -eq 0 ]; then MEM_MAX_MIB=8192; else MEM_MAX_MIB=$(clamp $((RAM_MIB * 3 / 4)) 1024 22528); fi
 else
     WORKERS=$(clamp $((CORES / 2)) 1 6)
     if [ "$RAM_MIB" -ge 8192 ]; then ATLAS=1; else ATLAS=0; fi
-    NICE=10
     IONICE=1
-    CPU_QUOTA=50
+    # Same tiers as src/web/setup.blood (gentle_knobs): the fewer cores, the more the desktop wins.
+    if [ "$CORES" -le 2 ]; then NICE=19; CPU_QUOTA=40; elif [ "$CORES" -le 4 ]; then NICE=10; CPU_QUOTA=50; elif [ "$CORES" -le 8 ]; then NICE=10; CPU_QUOTA=60; else NICE=5; CPU_QUOTA=70; fi
+    # Under memory pressure the kernel kills the bot before a desktop app (OOM score), and the soft
+    # limit below makes it give memory back before the hard MemoryMax kill.
+    OOM_ADJ=500
+    CPU_WEIGHT=50
     if [ "$ATLAS" -eq 1 ]; then MEM_MAX_MIB=$(clamp $((RAM_MIB / 4)) 1024 4096); else MEM_MAX_MIB=512; fi
+fi
+MEM_HIGH_MIB=$((MEM_MAX_MIB * 85 / 100))
+# Anti-freeze: a freeze is almost always swap thrash or every core busy at once. So the bot never
+# swaps (it is killed instead, and systemd restarts it), it gets a thread budget, low disk weight,
+# and on small machines it runs only when the desktop is idle (SCHED_IDLE).
+TASKS_MAX=$((WORKERS * 8 + 64))
+if [ "$PROFILE" = "dedicated" ]; then IO_WEIGHT=100; SCHED_LINE=""; else
+    IO_WEIGHT=20
+    SCHED_LINE=""
+    [ "$CORES" -le 2 ] && SCHED_LINE="CPUSchedulingPolicy=idle"
 fi
 
 echo "SvanBot V15 websetup"
@@ -375,7 +392,14 @@ TimeoutStopSec=60
 Nice=$NICE
 $IO_LINE
 CPUQuota=${CPU_QUOTA}%
+CPUWeight=$CPU_WEIGHT
+${SCHED_LINE}
+IOWeight=$IO_WEIGHT
+MemoryHigh=${MEM_HIGH_MIB}M
 MemoryMax=${MEM_MAX_MIB}M
+MemorySwapMax=0
+TasksMax=$TASKS_MAX
+OOMScoreAdjust=$OOM_ADJ
 NoNewPrivileges=yes
 PrivateTmp=yes
 
@@ -410,6 +434,22 @@ EOF
         systemctl --user daemon-reload || true
         echo "  User units installed in $UNIT_DIR (enable with: systemctl --user enable --now svan-web svan-bot)"
     fi
+elif [ "$OS" = "Darwin" ] && [ "$SERVICE_MODE" = "yes" ]; then
+    PLIST_DIR="$HOME/Library/LaunchAgents"
+    LOG_DIR="$HOME/Library/Logs/SvanBot"
+    mkdir -p "$PLIST_DIR" "$LOG_DIR"
+    for name in ai.svanlabs.svanbot.plist ai.svanlabs.svanweb.plist; do
+        src_plist="$SRC_DIR/deploy/macos/$name"
+        dst_plist="$PLIST_DIR/$name"
+        if [ -f "$src_plist" ]; then
+            sed -e "s|/Users/YOU/.local/bin|$BIN_DIR|g" \
+                -e "s|/Users/YOU/SvanBotData|$DATA_DIR|g" \
+                -e "s|/Users/YOU/Library/Logs/SvanBot|$LOG_DIR|g" \
+                "$src_plist" > "$dst_plist"
+            record "file:$dst_plist"
+        fi
+    done
+    echo "  LaunchAgents installed in $PLIST_DIR (load with: launchctl load -w $PLIST_DIR/ai.svanlabs.svanweb.plist $PLIST_DIR/ai.svanlabs.svanbot.plist)"
 fi
 
 record "dir:$PREFIX"
@@ -419,6 +459,10 @@ if [ "$OS" = "Linux" ] && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/s
     UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     UNIT_LIST="  $UNIT_DIR/svan-bot.service
   $UNIT_DIR/svan-web.service
+"
+elif [ "$OS" = "Darwin" ] && [ -f "$HOME/Library/LaunchAgents/ai.svanlabs.svanbot.plist" ]; then
+    UNIT_LIST="  $HOME/Library/LaunchAgents/ai.svanlabs.svanbot.plist
+  $HOME/Library/LaunchAgents/ai.svanlabs.svanweb.plist
 "
 fi
 

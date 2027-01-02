@@ -7,8 +7,174 @@ Play-strength changes are only released after passing paired `svan.sim.compare` 
 
 ## [Unreleased]
 
+### Added
+
+- **Binary sidecar JSONL index (`SVANIDX1`) & player dossier pack (`SVANPLR1`) (`src/web/log_index.blood`, `src/web/profile.blood`, `src/web/past.blood`, `src/web/keeper.blood`)**: added compact versioned binary sidecars under `<data>/web/idx/` (`0700`) with incremental tail indexing, atomic replacement, truncation/rotation/corruption recovery, unwritable-directory fallback, and O(log N) cached player lookups validated on `(len, mtime_ns, ctime_ns, inode, dev, head_hash, tail_hash)`. Benchmarked byte-identical on 102 MiB hand logs + 20 MiB decision logs + 2.3 MiB player data: `/api/hands` **435x faster** (`282.80 -> 0.65 ms` p50), `/api/hand` **33x faster** (`261.99 -> 7.84 ms` p50), `/api/player` **249x faster** (`14.93 -> 0.06 ms` p50).
+- **Adversarial 100k payout differential oracle, client session fuzzer & mutation harness (`src/sim/potcheck.blood`, `tools/pot_oracle_check.py`, `src/client/`, `tools/mutate.sh`)**: added independent Python/Blood differential payout oracle (100,005 adversarial profiles including side pots, odd chips, split pots, and all-ins: 0 mismatches), client state-machine fuzzer, and updated mutation harness for Blood 0.0.30.
+- **Detailed OSS publish PR builder (`tools/publish.sh`, `tools/export_public.sh`)**: upgraded `tools/publish.sh` to generate structured OSS PR descriptions (overview, categorized new changes since the previous public sync, per-area diff table, full file diff stat, and export/CI verification notes) and included `docs/platforms.md` in public exports so README platform links stay intact.
+- **Single-flight runner & core-tier setup scaling (`tools/serial.sh`, `tools/websetup.sh`)**: added portable `flock`-based single-flight test/build runner (`tools/serial.sh`) and core-tier nice/CPU quota/anti-freeze scaling in `tools/websetup.sh`.
+
+### Changed
+
+- **Renewed, warmer `README.md`**: refreshed the GitHub landing page with current Season 20 stats, a Verification proof table, Blood `0.0.30` / `SVANNET1` / `SVANIDX1` / `SVANPLR1` architecture notes, friendlier tone, and links to `docs/platforms.md`.
+- **Engine default-off math cleanup (`src/engine/exploit.blood`, `src/engine/opp_belief.blood`, `src/solve/escfr.blood`, `docs/layout.md`)**: corrected `exploit_v2` pre-bet pot domain (`pre = max(pot - call, 1.0)`) and distinct floor terms, replaced degenerate `beta_shrink` with `attenuate_signal` and wired binomial `beta_shrink` into default-off `opp_belief.blood`, renamed `src/solve/dcfr.blood` to `src/solve/escfr.blood` to reflect HU ES-CFR honestly, and removed unwired `src/solve/preflop.blood` (-351 net lines; all strategy flags remain default-off).
+
 ### Fixed
 
+- **Web Lab experiments fallback, plain-HTTP Fixes copy-paste & CSS alignment (`src/web/site.blood`, `src/web/page/page-updates.js`, `src/web/page/page-ops.js`, `src/web/page/page.css`, `tools/experiment.py`, `tools/browser_check.mjs`)**: added `<lab_dir>/experiments.json` fallback to `/api/experiments`, fixed labeled metric extraction in `tools/experiment.py:result_metrics`, added `<textarea>` + `execCommand('copy')` and auto-open/select fallback for plain-HTTP copy buttons in Fixes, fixed missing `%` on Lab CI spark-bar dots, fixed `.sieve` and `.lab-card`/`.fix-card` padding specificity, and refreshed populated `experiments` browser fixtures (130/130 pages pass).
+- **Client table-epoch scoping & finished hand-ID persistence (`src/client/session.blood`, `src/client/table.blood`)**: added monotonic `table_epoch` scoping so late/foreign table frames and `action_rejected`/error teardowns cannot corrupt active hands while preserving stale-seat reconciliation; persisted finished hand IDs only after `Table.hand_result` produces a record.
+- **Simulator gate statistical correctness (`src/sim/compare.blood`, `src/sim/arena.blood`, `src/sim/rivals.blood`, `tools/play_check.sh`)**: switched `compare` and `rivals` to exact two-sided 95% Student-t critical values (`t_critical_95`), fixed `arena.sum_up` to unbiased sample SE, wired Holm-Bonferroni and Benjamini-Hochberg multiplicity reporting into multi-field `rivals`, and added disjoint per-field seed offsets in `tools/play_check.sh`.
+- **Hardening backlog (`src/client/history.blood`, `src/update/`, `deploy/backup.sh`, `deploy/install.sh`, `deploy/svan-*.service`, `tools/readers_hardening_test.py`)**: added exclusive `flock` + guarded partial-write rollback in `history.blood`, backup tar path-traversal/special-file validation in `deploy/backup.sh`, opt-in `SVAN_REQUIRE_SIGNER=1` in the updater, missing-directory guards on user units, and hardened Python log/analysis readers (`ops_panel.py`, `bench_logs.py`, `season_sizes.py`, `leak_check.py`, `shadow_check.py`) against null/truncated records.
+- **Audit100 & updater fixes (`src/client/`, `src/web/`, `src/update/`, `src/engine/`, `tools/`)**: 12 verified audit fixes (including owner login-backoff bypass, reconnect dedupe, held-buffer eviction protection, updater 0-bot outage protection and pause refresh persistence, and `mmap_ro_fd` stat/bounds fix); zero Blood lint warnings.
+- **OSS export sanitization (`tools/changelog_data.py`, `tools/serial.sh`, `tools/auto_experiment.py`, `tools/changelog_check_test.py`, `CHANGELOG.md`)**: replaced remaining local home-path, email, and live player-name literals so `tools/export_public.sh` exits clean with zero private hits.
+
+### Added
+
+- **Bot-scoped `data/canary-xctrl2` kill-switch (`src/client/live.blood`)**: wired `canary_active("data/canary-xctrl2", bot_names)` to toggle `opp_v2` + `exploit_v2` (Counter-Exploit V2 + core math formulas) while cleanly disabling `exploit_ctrl` so V1 and V2 never double-apply. Default remains off unless the canary file is present and `no-reads` is absent.
+
+### Changed
+
+- **Zero-copy `mmap` log scanning (`src/web/past.blood`)**: added a `std.sys.Fs.mmap_ro_fd` fast path in `read_log_lines_indexed` so large `.jsonl` hand-log scans use kernel page-cache offloading with zero chunk allocations and zero cross-chunk `carry` copies, falling back to `read_at` if mmap fails. Fixed `stat_fd` rotation race and overflow-safe `cap_bytes` windowing.
+- **Lab & Fixes dashboard rework (`src/web/page/index.html`, `page-ops.js`, `page.css`)**: added scoreboard pulse strips (`Experiments`, `Kept / Passed`, `Dropped`, `Hit rate` meter, `Gates passing`, and fix priority counts), status/priority pill badges, visual 95% CI range bars in the Experiments table, priority filtering, expandable prompt previews, `Copy all prompts`, and tactile `Copied!` feedback (100% CSP-safe, zero XSS regressions).
+
+### Added
+
+- **Core poker-math formula pack (`src/engine/geometry.blood`, wired into `apply_exploit_v2`)**: added `mdf`, `alpha_bluff`, `rake_pot_odds`, Ganzfried–Sandholm (IJCAI 2013) `pseudo_harmonic`, and Bayesian Beta-Binomial `beta_shrink` primitives with unit tests in `src/engine/geometry_tests.blood`. Wired into the default-off `apply_exploit_v2` path (0-ULP bit-identical off).
+
+- **Counter-Exploit V2 (`src/engine/exploit.blood`, default off)**: added `Brain.apply_exploit_v2` (`Brain.exploit_v2`, `Engine.set_exploit_v2`, `compare` token `xctrl2=1|0`, `opp_bench` flag `xctrl2`) with aggressor-weighted belief pooling (3x weight on active `table.aggressor`), anti-maniac monster trapping and re-bluff penalties, stronger anti-station/loose-passive bluff shutdown and thin/thick value extraction, and stricter anti-nit fold discipline. Default remains off (0-ULP bit-identical) pending paired `opp_bench` / unseen-deal gates.
+- **`POST /login` exponential backoff rate limit (`src/web/doors.blood`, `src/web/site.blood`)**: added `login_wait_ms`, `note_login_fail`, and `clear_login_fail` persisted at `<data>/web/login-limit`. Allows 5 attempts freely, then returns HTTP `429` with `Retry-After` doubling from 2s to 5m, resetting after 15m idle or on successful sign-in.
+- **6-max 100bb GTO preflop RFI opening range prior (`src/engine/preflop_gto.blood`, default off)**: added canonical 13x13 hand-class mapping and seat-specific opening frequencies (UTG ~16.8%, HJ ~22.0%, CO ~27.5%, BTN ~41.8%, SB ~41.5% mix) with `Brain.gto_rfi`, `Engine.set_gto_rfi`, `Track.act` unopened-open weighting, and `compare` token `gtorfi=1|0`. Default remains off (0-ULP bit-identical) pending paired unseen-deal chip gates.
+- **Adaptive CFR+ river solve budget (`src/solve/cfr.blood`, `src/engine/solved.blood`)**: added `svan.solve.solve_budget(g, min_iters, max_iters, budget_ms)` and `adaptive_river_max_rounds(n_mine, n_theirs)` so live river solves (`rounds == 0`) run 20–60 CFR+ iterations within a 120 ms wall-clock cap depending on range-pair size while preserving explicit fixed-round calls.
+
+### Changed
+
+- **Stratified flop runouts & inline single-worker `think_wide` (`src/engine/search.blood`, `src/engine/engine.blood`)**: extended `fill_scene_outs` next-card anti-clustering to `missing == 2` (flop turn cards, resetting `dealt` when all `52 - k_board.len - 2` cards are used) to cut turn-clustering variance; ran `Brain.think_wide` inline when `count <= 1` to avoid unnecessary task-pool wake/join overhead.
+
+### Changed
+
+- **Early-exit `showdown_share` & `sample_se` helper (`src/engine/search.blood`)**: return `0.0` immediately when an opponent beats hero in `showdown_share`, and deduplicate the spread/paired SE calculation in `Brain.finish_thought` into `sample_se(sum, sq, count)` (bit-identical math, 0 play change).
+
+### Fixed
+
+- **Anti-OOM log rotation & gentle memory floor (`src/client/logs.blood`, `src/web/setup.blood`)**: scoped `plain` and compressed buffers inside `seal_file` so they drop before reading back and verifying `.gz` from disk (cutting peak rotation RAM roughly in half on 200 MB logs), and raised the non-atlas Gentle `mem_max_mib` floor from `512` to `768` MiB so log rotation cannot trigger cgroup OOM kills.
+
+### Fixed
+
+- **Turn-to-river runout cap & raise-shrink SE consistency (`src/engine/search.blood`)**: raised `fill_scene_outs` turn→river cap from `44` to `46` (`52 - 2 hero - 4 board = 46`) so 2 legal river cards are no longer omitted when `effort.boards >= 45`; scaled `t.spread[m] *= factor` alongside `t.chips[m] *= factor` when `raise_factor != 1.0`.
+
+### Fixed
+
+- **Postflop `pos_fix` seat ordering (`src/engine/game.blood`, default off)**: fix `position_flags` when `pos_fix` is `true` to compute `postflop_pos(seat) = (seat + t.n - t.button - 1) % t.n` and `actor_pos > agg_pos`, so BTN is last to act (IP vs SB and BB) and BB is IP vs SB postflop (previously `actor_pos < agg_pos` flipped SB vs BB). `POSITION_FLAG_FIX` remains `false` (0-ULP bit-identical off).
+
+### Added
+
+- **Preflop BB-multiple open sizing flag `pfbb=1` (`src/engine/search.blood`, `src/engine/track.blood`, `src/engine/worth.blood`, `src/sim/compare.blood`, default off)**: add `PF_BB_SIZES = false`, `Brain.pf_bb_sizes`, and compare token `pfbb=1|0`. When enabled on unopened/limped preflop spots (`street == 0 && raises == 0 && high <= big_blind`), `Thought.open` emits `2.0, 2.5, 3.0, 3.5, 4.0 * big_blind` clamped to `[min_to, max_to]` instead of pot-fraction multiples of `pot + to_call` (`6bb..16bb` at 10/20). Stays default-off (0-ULP bit-identical) pending paired chip gates.
+
+### Changed
+
+- **Logit-space `emp_sticky` & silent `bdamp_arch` wiring fix (`src/engine/search.blood`, `src/engine/engine.blood`, `src/engine/track.blood`, `src/client/live.blood`, default off)**: replaced linear `-fold_avg / 0.15` scaling with `logit_sticky_score(fold_avg)` (`d_logit / 1.25` relative to the `0.40` field fold baseline); populated `k.beliefs` and OOD `spread` updates whenever `bluff_damp_arch` is enabled (fixing a silent no-op if enabled without `opp_v2`/`exploit_ctrl`); wired bot-scoped `data/canary-bdamp-arch` in `src/client/live.blood` (0-ULP bit-identical off).
+
+### Fixed
+
+- **CLI bounds guards in `src/sim/` (`fulldisk.blood`, `replaycheck.blood`, `watch.blood`, `styles.blood`)**: validate `args.len()` and print usage instead of panicking on missing arguments.
+
+### Added
+
+- **Pot-geometry helpers (`src/engine/geometry.blood`, `src/engine/geometry_tests.blood`)**: extracted pure, zero-allocation `spr` and k-street `geometric_fraction` helpers and wired them into `refine_sizes` (`src/engine/search.blood`, bit-identical 2-street fast path; no default play change).
+
+### Changed
+
+- **Empirical under-folding term in `bluff_damp_arch_scale` (`src/engine/search.blood`, default off)**: extends `bdamp_arch` to take `max(arch_sticky, emp_sticky)` where `emp_sticky = clamp(-0.5 * (fold_big_gap + fold_small_gap) / 0.15, 0, 1)` when `fold_avg < 0`. Catches tight ultra-sticky live callers (e.g. ~21% VPIP / ~8% fold and ~37% VPIP / ~8% fold) while sparing opponents who fold at or above the field average. Unit-tested in `src/engine/exploit_tests.blood`. Stays default-off pending paired chip gate & shadow/canary promotion.
+
+### Changed
+
+- **Pin GitHub Actions & Blood CI installer (`.github/workflows/ci.yml`, `.github/workflows/platforms.yml`)**: pinned `actions/checkout` to its full commit SHA (`11d5960a326750d5838078e36cf38b85af677262`, `# v4`) and pinned `anomalyco/blood` installer clone to `--branch "v${blood_version}"` matching `package.blood`.
+
+### Added
+
+- **Joint `Policy72` × `oppv2+xctrl` (+ `bdamp_arch`) gate wiring (`src/engine/engine.blood`, `src/sim/opp_bench.blood`)**: added `Engine.set_p72`, `SessionFlags.p72_dir`, and `--p72 DIR` CLI flag to `svan.sim.opp_bench` (loads the 6-net `Policy72` pack once before `par_map_dynamic` and passes it only to challenger sessions).
+
+### Changed
+
+- **Zero-heap stack fast path in `Brain.field_with_spread` / `Brain.field72_with_spread` (`src/engine/track.blood`)**: replaced the per-call `Vec<[f32; 192]>` (4.6 KB heap alloc per `Track.act` when `opp_v2 || exploit_ctrl` is active) with a fixed `[[f32; 192]; 6]` stack buffer via `curve_spread_6`, keeping the `Vec` fallback for ensembles larger than 6 nets (bit-identical math, 0 play-behavior change).
+
+### Fixed
+
+- **3-agent whole-server audit fixes (`src/client/`, `src/web/`, `src/engine/`, `src/solve/`, `deploy/`, `tools/`)**:
+  - `src/client/live.blood`: call `sync_dir_os` on the parent directory after `rename` in `replace_private(..., lasting: true)` so power loss cannot drop `players-<bot>.book` renames.
+  - `src/client/settings.blood`: reject ASCII control characters (`<= 32 || == 127`) in `address()`.
+  - `src/web/site.blood`: reject owner `pause` during `v.phase == "waiting"` in `pause_or_play` so the updater's pause marker is not overwritten.
+  - `src/engine/solved.blood` & `src/solve/turn.blood`: guard `foe` search loop with `live_count() != 2` and `foe < n`.
+  - `src/solve/cfr.blood`: hoist `buf: Vec<f64>` allocation outside the root action loop in `options()`.
+  - `src/solve/dcfr.blood`: guard `other >= run.n_players || other >= sides.len()` before indexing in `dcfr_walk_for`.
+  - `deploy/svan-feed.service`: require readable `target/candidates/.until` instead of silently resetting watermark to `0`.
+  - `tools/retrain.sh`: pass `BOT_NAMES` via bash array instead of unquoted word-splitting.
+  - `tools/offer_main.sh`: add explicit `|| true` and `-c advice.detachedHead=false` to silence periodic detached-HEAD advice logs.
+
+### Added
+
+- **Archetype-aware bluff-raise dampener `Brain.bluff_damp_arch` (`bdamp_arch=1`, default off; `TKT-0294`)**: gates `bluff_damp` by active villain sticky-caller archetype mass (`ARCH_LOOSE_STATION + ARCH_MANIAC_LAG + ARCH_SHORT_SHOVER`) weighted by `OpponentBelief.exploit_trust`, sparing thin-sample, shifting, tight-reg, nit, and trapper seats (0-ULP bit-identical when off). Wired `Engine.set_bluff_damp_arch`, `compare` token `bdamp_arch=1|0`, `opp_bench` flag `bdamp_arch`, and unit tests in `src/engine/exploit_tests.blood` / `src/sim/compare_tests.blood`. On paired 300×150 persistent sessions (`seed 2028`, `opp_v2` minus incumbent): `oppv2+xctrl+bdamp_arch` scored **`+2,528.37` chips/session** (95% CI `+1,566.04..+3,490.70`, early `+365.72`, adapted `+853.55`, post-shift `+1,309.09`, `900/900` arch), beating both `oppv2+xctrl` (`+2,415.51`, CI `+1,437.86..+3,393.16`) and global `oppv2+xctrl+bdamp` (`+1,938.79`, CI `+904.27..+2,973.32`) across every phase. Stays default-off pending shadow/canary promotion.
+
+- **Web asset integrity check, macOS/Windows service install flags, `Session.resynced` cleanup, and experiment blueprint (`tools/web_assets_check.py`, `tools/validate.sh`, `tools/websetup.sh`, `tools/websetup.ps1`, `src/client/session.blood`, `docs/engineering/NEXT_EXPERIMENTS_2027.md`, `docs/platforms.md`)**:
+  - Added `tools/web_assets_check.py` (wired into `tools/validate.sh`) verifying every file in `src/web/page/` is served by `src/web/site.blood` (`DIRECT` or `PICTURES`) and every local `<script>`/`<link>` in `index.html` exists and is served.
+  - Added opt-in macOS `launchd` installation via `tools/websetup.sh --service` (substitutes `$BIN_DIR`, `$DATA_DIR`, and `~/Library/Logs/SvanBot` into `deploy/macos/*.plist`) and opt-in Windows Task Scheduler registration via `tools/websetup.ps1 -InstallTask`.
+  - Extracted `Session.sync_hole_after_state` and `Session.merge_resync_answers` from `Session.resynced` in `src/client/session.blood` (0 behavior change).
+  - Added `docs/engineering/NEXT_EXPERIMENTS_2027.md` outlining pre-registration blueprints for archetype-aware `bdamp`, joint `Policy72` × `oppv2+xctrl`, and adaptive `src/solve` iteration budgeting.
+
+- **macOS & Windows platform polish (`deploy/macos/`, `docs/platforms.md`, `README.md`)**:
+  - Added ready-to-use macOS `launchd` LaunchAgent templates (`deploy/macos/ai.svanlabs.svanbot.plist` and `deploy/macos/ai.svanlabs.svanweb.plist`) with `ProcessType: Background` and `LowPriorityIO`.
+  - Added `docs/platforms.md` with a Linux/macOS/Windows support matrix, `websetup.sh`/`websetup.ps1` flags and default paths, `launchd` load/unload steps, and Windows Task Scheduler guidance; linked from `README.md`.
+
+### Changed
+
+- **Extract `page-table.js` from `page.js` and clean up CPU trend label (`src/web/page/`, `src/web/site.blood`, `tools/page_check.mjs`)**:
+  - Extracted the cards/felt/table/thought-panel section (265 lines) from `src/web/page/page.js` (764 -> 499 lines) into `src/web/page/page-table.js` (266 lines) with 0 behavior change. Updated `PICTURES` in `src/web/site.blood`, `<script>` tags in `src/web/page/index.html`, and the VM loader in `tools/page_check.mjs`.
+  - Replaced `"Processor, all 16 cores are 100%".replace("16 ", "")` with `"Processor, all cores are 100%"` in `src/web/page/page-ops.js`.
+
+- **Eliminate per-runout `Order`/`keys` allocations in `Combos.promise` (`src/engine/belief.blood`)**: extracted `Combos.fill_keys` and reused a single `keys: Vec<u64>` buffer across all `runs` iterations (and the final sort), reading `score`/`combo` directly from sorted keys instead of allocating and discarding `Order.at`/`Order.score`/`keys` on every runout. Bit-identical outputs verified on `v-pace 1 60000 1`: **15.9K → 11.7K** allocs (**-26.4%**), **321.5 → 296.3 MiB** allocated (**-25.2 MiB**), profiler wall **1597.18 → 1111.22 ms** (**-30.4%**), `0/3/4`-card latency **404/290/1018 ms → 223/145/540 ms** (**-44.8%/-50.0%/-47.0%**).
+
+- **Search evaluation decomposition (`src/engine/search.blood`)**: decomposed `Brain.eval_thought` into cohesive private helpers (`EvalStats`, `fill_scene_outs`, `reset_eval_scratch`, `deal_sample_hands`, `eval_sample_options`, `showdown_share`, `recycle_scene_outs`, `Brain.finish_thought`) with 0 behavior change and bit-identical math.
+
+- **Website modularity & changelog lazy-loading (`src/web/page/`, `src/web/site.blood`, `tools/changelog_data.py`, `tools/page_check.mjs`, `tools/export_public.sh`, `docs/engineering/KNOWN_LIMITATIONS.md`)**:
+  - Split the 2,123-line `src/web/page/page.js` monolith into 6 focused classic scripts loaded in dependency order: `page.js` (core, home, table), `page-players.js`, `page-hands.js`, `page-ops.js`, `page-updates.js`, and `page-boot.js` (0 behavior change). Updated `PICTURES` in `src/web/site.blood`, `<script>` tags in `src/web/page/index.html`, and the VM loader in `tools/page_check.mjs`.
+  - Split `changelog.json` into a compact index (`changelog.json`, **-83.7%** smaller: ~42 KB vs ~258 KB) and lazily fetched commit bodies (`changelog-bodies.json`), loaded only when opening an Updates changelog modal. Updated `tools/changelog_data.py` and `tools/export_public.sh` sanitization for both files.
+  - Added a section table-of-contents header to `src/web/page/page.css` and refreshed stale release/test-count facts (`15.0.3` / `573` -> `15.0.10+` / `702`) in `docs/engineering/KNOWN_LIMITATIONS.md`.
+
+### Fixed
+
+- **Global owner SSE cap & name-keyed `Told.look` cache (`src/web/push.blood`, `src/web/push_tests.blood`)**:
+  - Enforced `MAX_OWNER_SSE` globally across all active expiry-day owner buckets (`owner_subscriber_count`) instead of only per bucket in `Live.handle`.
+  - Keyed `Told.look` cache entries by bot name (`bot_keys`) instead of positional index so removing a live file in the middle does not shift indices and re-emit trailing bots.
+
+- **Wave 2 megadeep audit batch (`src/main.blood`, `src/client/`, `src/web/page/`, `tools/`, `deploy/`)**:
+  - `src/main.blood`: use `env_bool("SVAN_LOCAL")` instead of `is .Some(_)` so `SVAN_LOCAL=0` cannot enable `allow_http`/`allow_private_ips`.
+  - `src/client/offer.blood`: clear `o.can_call = false` when `o.can_check` is true so `Move.Call` emits free `"check"` instead of `"call"`.
+  - `src/client/logs.blood`: use POSIX atomic rename `.1.gz -> .2.gz` without pre-deleting `.2.gz`, and retry `seal_file("$path.1")` before rotating over an unsealed generation.
+  - `src/web/page/page.js` & `sound.js`: block protocol-relative URLs (`//` and `/\`) in `safeHref`; wrap SSE `JSON.parse` in `try/catch`; lowercase `r.name` in `drawMet()`; guard hidden-tab polling in `count_on()`; guard `past?.hands?.length` in `search()`; wrap `new AudioContext()` in `try/catch`.
+  - `tools/shadow_check.py`: report actual `trouble` count instead of hardcoded `0`, and emit `--verdict not-proven` when `verdict == "pending"`.
+  - `tools/auto_experiment.py`: guard `said`/`got` numeric types in `propose` and include `"stage": st` while omitting `None` fields in `apply_lab_record`.
+  - `deploy/backup.sh` & `deploy/install.sh`: store basename paths in `.sha256` checksums so moved/remote verify & restore succeed; preserve `systemctl status` exit code instead of masking it with `| grep`.
+  - `tools/daily.sh` & `tools/pretend_venue.py`: guard `hands-*.jsonl` glob under `set -euo pipefail`; guard `s.process is not None` during cleanup and validate `len(sys.argv) < 3`.
+- **5-Helium megadeep audit batch (`src/engine/`, `src/client/`, `src/web/`, `src/update/`, `src/sim/`, `tools/`, `.github/workflows/`)**:
+  - `src/engine/track.blood`: skip range weight update when `sum == 0.0` so extreme underflow/degenerate net output cannot wipe out the opponent's range.
+  - `src/engine/search.blood`: copy `spread`/`paired` alongside `to`/`chips` in `refine_thought` (`dynamic_size` stays default-off).
+  - `src/engine/engine.blood`: guard `us >= k.g.t.n` before the neural-net `k.act(...)` catch-up loop.
+  - `src/engine/river.blood`: track per-action `mass[a]` in `Holdings.worth` and skip zero-reach branches.
+  - `src/engine/net.blood`: bound `add192`/`scale192` loops to `PO = 160` instead of `192` (20% less SIMD work on unused padding).
+  - `src/client/session.blood`: deduplicated `weigh` / `weigh_regime` into `weigh_with`.
+  - `src/client/live.blood`: removed unreachable dead `else if` branch in `saved_ids` deduplication.
+  - `src/web/fixes.blood`: added `std.f64.is_finite` guards in `tenth`, `whole`, and `clamp_i64`.
+  - `src/web/setup.blood`: added `sync_dir_os` on the parent directory after `rename` in `replace_setup_private`.
+  - `src/update/updater.blood`: `fsync` `.paused.updater` before `link_os` in `pause_bots` so a power cut cannot leave a truncated marker treated as owner-paused.
+  - `src/sim/checks.blood`: validate `args.len() < 2` before executing 4M simulated hands.
+  - `tools/daily.sh`: emit `ALARM:` into the daily report when `experiment.py lab` fails instead of swallowing with `|| true`.
+  - `.github/workflows/ci.yml`: added `tools/dailyreport_equiv_test.py` to the CI Python unit test loop.
+- **Batch `src/` bug-hunt fixes (`src/sim/teach72.blood`, `src/sim/teach.blood`, `src/client/live.blood`, `src/web/fixes.blood`, `src/web/update.blood`, `src/update/updater.blood`)**: fixed off-by-one board-length guard (`h.board.len() + 1 < g.t.street + 2` -> `h.board.len() < g.t.street + 2`) in `teach72.blood` and `teach.blood` so truncated hands cannot emit stale `view`/`row`; made `format_ws_closed` in `live.blood` walk back UTF-8 continuation bytes before slicing at 120 bytes (matching `doors.blood`) with a regression test in `live_tests.blood`; added `clamp_i64` in `fixes.blood` before `.to_i64()` on JSON floats; prevented invalid `v.ready`/`next` version lines from matching empty `id` in `update.blood`; logged `remove(taken)` errors in `updater.blood` instead of silently dropping an already-read order.
+- **Optional `INCIDENTS_JSON` guard in `tools/daily_report.py`**: check `len(sys.argv) > 2` before indexing `sys.argv[2]` so calling `tools/daily_report.py TMPDIR` without the documented optional second argument exits cleanly instead of crashing with `IndexError`; added standalone `OracleArgs.test_optional_incidents_arg` regression test in `tools/dailyreport_equiv_test.py`.
+- **Health JSON filename guard (`src/web/health.blood`)**: added `!file.ends_with(".jsonl")` to `Health.json` matching `Health.ops_json`, preventing `u64` underflow or truncated bot names on rotated/temp files; hoisted `name` and `log` string allocations out of the per-turn inner loop.
+- **Unchecked CLI args in `svan.sim.teach` (`src/sim/teach.blood`)**: added `args.len()` validation at entry of `work()` so missing arguments print usage and exit cleanly instead of panicking.
+- **Changelog payload privacy sanitization (`tools/changelog_data.py`, `src/web/page/changelog.json`)**: moved `/home/<user>` and email redaction directly into `tools/changelog_data.py` with atomic `.tmp` write and trailing newline, and regenerated `src/web/page/changelog.json` (0 home-path and 0 email hits).
+- **Tooling & CI bugfixes (`tools/play_check.sh`, `tools/publish.sh`, `tools/validate.sh`, `tools/experiment_test.py`, `.github/workflows/ci.yml`, `README.md`)**: guarded `gauntlet` execution in `play_check.sh` and passed `GAUNTLET_LIVE` via an array so non-zero exits log and call `record_gate fail`; removed `|| true` on `gh pr create` in `publish.sh` after checking `gh pr view`; fixed `validate.sh` to scan nested `docs/**/*.md` and close `perf_json_val` files with `with open(...)`; fixed `ResourceWarning` in `experiment_test.py`; removed the duplicate `sbom.py` step in `.github/workflows/ci.yml` and added Python unit tests, `api_check.py`, and `page_check.mjs`; fixed broken `src/book` link and stale Blood `0.0.29` badge in `README.md`.
 - **OSS export sanitization (`tools/export_public.sh`, `src/main_tests.blood`, `tools/regime_gate.py`, `tools/shadow_check.py`, `tools/changelog_check_test.py`)**: stripped server home paths and email addresses from exported `src/web/page/changelog.json`, replaced fake `sk-...` test placeholders in `src/main_tests.blood` so secret scanners stay clean, and removed hardcoded local path/email strings from helper tools and tests.
 - **WebSocket close code & reason logging (`src/client/live.blood`)**: added `format_ws_closed(http.WsClosed)` so venue-initiated WebSocket closes preserve the exact RFC 6455 close code and sanitized reason string (e.g. `closed by the venue (1008: ...)`) in logs and dashboard trouble status instead of discarding `.Closed(_)`; verified with unit tests in `src/client/live_tests.blood`.
 
@@ -23,6 +189,8 @@ Play-strength changes are only released after passing paired `svan.sim.compare` 
 
 ### Changed
 
+- **Single-pass ensemble spread in `Brain.field72_with_spread` and `Brain.field_with_spread` (`src/engine/track.blood`)**: cached per-network output curves during the first pass instead of re-running every ensemble network a second time to compute mean absolute disagreement (2x faster ensemble spread, identical math, 0 play-behavior change).
+- **Decomposed `replay_shadow` (`src/sim/shadow.blood`)**: extracted `eval_shadow_turn` and `replay_shadow_hand` with early returns to flatten depth-10 nesting to <= 3 levels for readability and maintenance.
 - **Opponent Intelligence V2 warm-up gating (TKT-0294, Helium-2)**: added `MIN_EXPLOIT_HANDS = 25.0` / `EXPLOIT_RAMP_HANDS = 25.0` in `src/engine/opp_belief.blood` and `MIN_ARCH_HANDS = 10.0` / `MIN_ARCH_OBS = 12.0` in `src/engine/archetype.blood` (both `Brain.opp_v2` and `Brain.exploit_ctrl` remain `false` default-off, bit-identical when off). Eliminated early-phase drag on 96×150 persistent sessions (`-262.1 -> +115.7` early, `+432.7` adapted, `+470.2` post-shift, overall `+1018.6` CI `-438.7..+2475.9`, 288/288 archetype recovery) while preserving `-59.0%` ECE (`0.00761`).
 
 ## [15.0.10] - 2027-01-01
@@ -30,6 +198,12 @@ Play-strength changes are only released after passing paired `svan.sim.compare` 
 ### Fixed
 
 - **Independent fresh-context review fixes (V15.0.10 M8)**: wired `oppv2=1` / `xctrl=1` through `src/sim/arena.blood` (`Setup.beliefs`, `hierarchical_lean`, `apply_exploit_ctrl`), wired live 6-net OOD spread updates (`Brain.field_with_spread` -> `OpponentBelief.with_spread`) in `Track.act` when `opp_v2 || exploit_ctrl`, added showdown card bounds/distinctness guard and phase-breakdown JSON fields in `src/sim/opp_bench.blood`, and synced all binary version strings (`svan`, `svan-web`, `svan-update`, `package.blood`, `docs/engineering/SBOM.md`) to `15.0.10` with CycloneDX SBOM (`docs/engineering/sbom-v15.0.10.cdx.json`) and acceptance report (`docs/engineering/V15_0_10_ACCEPTANCE_REPORT.md`).
+- **`#fixes` prompt file paths and integer count formatting**: replaced nonexistent `src/engine/brain.blood` references with `src/engine/search.blood` and `src/engine/track.blood` in `src/web/fixes.blood` (plus `fixes_tests.blood` and `tools/browser_check.mjs`), and formatted decision/hand counts as whole integers (`whole()`) instead of `.0` floats (`11202 decisions in 8208 hands`).
+- **100x bug/gap/refactor audit (TKT-0254–TKT-0271, PR #345)**: 29 files across `poker`, `engine`, `solve`, `web`, `update`, `client`, `sim`, `stats`, `main`, `deploy`, and `tools` (no play-changing defaults flipped): actor/seat bounds guards in `table`/`track`/`game`/`hands`, strict `b"r"`/`b"b"` and `added` bounds, DCFR `run.t == 0` guard / weighting / `k > 11` guard, preflop double-counted blind and hardcoded player `0` fixes, `add_bot_key` key-wipe fix, atomic `owner_key` write, `IoError` separation in `keeper`/`trend`, protocol-relative link block in `fixes`, dangling `aria-labelledby` fix, atomic `order.json` rename-before-read, backward clock-jump guard, duplicate `SUMS` rejection, `Fs.size(fd)` fixes, `env_bool` for `SVAN_LOCAL`/`SVAN_WIRE`, `deploy/install.sh` symlink guard, `tools/daily.sh` `|| true` on alarm `grep`. Verified 664/664 tests.
+- **Updater pause/release hardening & power-cut fix (TKT-0226, TKT-0243, TKT-0253, PRs #296, #304, #344)**: pauses bots 20 s before switch, owns the pause marker, recovers cleanly on clock jumps, and uses `.paused.updater` + `Fs.link_os` atomic/exclusive link to prevent half-written `data/web/paused` on power cut (`svan.update` 40/40).
+- **Preflop blueprint root slot guard (TKT-0249, PR #343)** and **DCFR payoff/slot/discount fixes (TKT-0246, PR #339)**.
+- **Client & engine correctness fixes (PRs #295, #336, #337, #338, #341, #342)**: hand-leave crossing logging (`TKT-0225`), `changelog.json` serving + empty-hash guard + systemd escaping (`TKT-0241`/`0244`), `Session.take_turn` `s.before` check (`TKT-0242`), paired SE pooling in `Thought.add` (`TKT-0240`), `worth.blood` roots/counts + `regime.blood` timed hph (`TKT-0247`), and duplicate parting `hand_result` dedupe (`TKT-0245`).
+- **Health colors follow recent 30 min window (TKT-0228, PR #302)** and **Fixes page layout stabilization (PR #307)**.
 
 ### Removed
 
@@ -61,15 +235,6 @@ Play-strength changes are only released after passing paired `svan.sim.compare` 
 - **Toolchain upgraded to Blood 0.0.30 (PR #310)**: bumped `package.blood` pin and `package.lock` (0 API/migration changes); cleared the 4 lint warnings (PR #308) and refreshed `browser_check` health looks (PR #309).
 - **Personal Lean push layout enabled live (TKT-0294, PR #347)**: flipped `LEAN_PUSH_LAYOUT_FIX = true` in `src/engine/lean.blood` to match `Lean.table` (always writes `8 * 192 = 1536` floats/player; previously `false` read stride `1024 x 128`, corrupting personal-push reads for `t.actor >= 1` and `kind >= 1` in live play). Made compare token `lean=0|1` toggle both ways; updated `lean_tests.blood` and `compare_tests.blood` (`svan.engine` 149/149, `svan.sim.compare` 10/10). Live-only effect (`compare` does not populate `k.push`).
 - **Policy output stride trimmed 192 → 160 (TKT-0212, PR #301)**: `16,688 -> 15,120` weights, bit-identical.
-
-### Fixed
-
-- **`#fixes` prompt file paths and integer count formatting**: replaced nonexistent `src/engine/brain.blood` references with `src/engine/search.blood` and `src/engine/track.blood` in `src/web/fixes.blood` (plus `fixes_tests.blood` and `tools/browser_check.mjs`), and formatted decision/hand counts as whole integers (`whole()`) instead of `.0` floats (`11202 decisions in 8208 hands`).
-- **100x bug/gap/refactor audit (TKT-0254–TKT-0271, PR #345)**: 29 files across `poker`, `engine`, `solve`, `web`, `update`, `client`, `sim`, `stats`, `main`, `deploy`, and `tools` (no play-changing defaults flipped): actor/seat bounds guards in `table`/`track`/`game`/`hands`, strict `b"r"`/`b"b"` and `added` bounds, DCFR `run.t == 0` guard / weighting / `k > 11` guard, preflop double-counted blind and hardcoded player `0` fixes, `add_bot_key` key-wipe fix, atomic `owner_key` write, `IoError` separation in `keeper`/`trend`, protocol-relative link block in `fixes`, dangling `aria-labelledby` fix, atomic `order.json` rename-before-read, backward clock-jump guard, duplicate `SUMS` rejection, `Fs.size(fd)` fixes, `env_bool` for `SVAN_LOCAL`/`SVAN_WIRE`, `deploy/install.sh` symlink guard, `tools/daily.sh` `|| true` on alarm `grep`. Verified 664/664 tests.
-- **Updater pause/release hardening & power-cut fix (TKT-0226, TKT-0243, TKT-0253, PRs #296, #304, #344)**: pauses bots 20 s before switch, owns the pause marker, recovers cleanly on clock jumps, and uses `.paused.updater` + `Fs.link_os` atomic/exclusive link to prevent half-written `data/web/paused` on power cut (`svan.update` 40/40).
-- **Preflop blueprint root slot guard (TKT-0249, PR #343)** and **DCFR payoff/slot/discount fixes (TKT-0246, PR #339)**.
-- **Client & engine correctness fixes (PRs #295, #336, #337, #338, #341, #342)**: hand-leave crossing logging (`TKT-0225`), `changelog.json` serving + empty-hash guard + systemd escaping (`TKT-0241`/`0244`), `Session.take_turn` `s.before` check (`TKT-0242`), paired SE pooling in `Thought.add` (`TKT-0240`), `worth.blood` roots/counts + `regime.blood` timed hph (`TKT-0247`), and duplicate parting `hand_result` dedupe (`TKT-0245`).
-- **Health colors follow recent 30 min window (TKT-0228, PR #302)** and **Fixes page layout stabilization (PR #307)**.
 
 ### Performance
 

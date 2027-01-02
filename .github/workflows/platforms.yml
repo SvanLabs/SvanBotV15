@@ -15,7 +15,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The very script a user runs: Blood, packages, tests, build.
       - run: tools/setup.sh
       - name: The bot plays a spot, the page is whole
@@ -31,7 +31,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The very script a user runs: Blood, packages, tests, build.
       - run: ./tools/setup.ps1
       - name: The bot plays a spot, the page is whole

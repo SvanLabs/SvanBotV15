@@ -124,6 +124,41 @@ class DailyEquiv(unittest.TestCase):
         self.assertIn("ALARM: incidents.json could not be read", out)
         self.assertIn("longest 10001.0 ms", out)
 
+    def test_malformed_samples_do_not_crash_and_match_blood(self):
+        # 200 recent rows at 10 ms / 10 samples (speed 1.0 sample/ms), then three
+        # malformed samples that must normalize to 0 (a bool must not count as 1);
+        # 200 old rows at 10 ms / 100 samples (speed 10.0) so the speed alarm fires
+        # and prints the normalized recent speed. Before the fix the Python twin
+        # raised TypeError on the present null once both windows had 200 rows.
+        dec = []
+        for i in range(200):
+            dec.append(json.dumps({"at": NOW - 1000 - i * 1000, "ms": 10,
+                                   "think": {"samples": 10}}))
+        for j, bad in enumerate((None, "100", True)):
+            dec.append(json.dumps({"at": NOW - 300000 - j * 1000, "ms": 10,
+                                   "think": {"samples": bad}}))
+        for i in range(200):
+            dec.append(json.dumps({"at": NOW - 2 * 86400000 - i * 1000, "ms": 10,
+                                   "think": {"samples": 100}}))
+        out = self.run_pair("badsamples", "one line\n", "", "t\n", KNOWLEDGE_BARE,
+                            "\n".join(dec) + "\n", "")
+        self.assertIn(
+            "ALARM: thinking is slower than it was: 985 deals looked at in a second, "
+            "before the last day 10000", out)
+        self.assertIn("Last 24 hours: 203 decisions, 0 without thought, longest 10 ms.", out)
+
+
+class OracleArgs(unittest.TestCase):
+    def test_optional_incidents_arg(self):
+        tmp = tempfile.mkdtemp(prefix="svan-daily-args-")
+        for fname, text in [("results", "one line\n"), ("truth", ""), ("times", ""),
+                            ("knowledge", KNOWLEDGE_BARE), ("decisions", "")]:
+            with open(os.path.join(tmp, fname), "w") as f:
+                f.write(text)
+        res = subprocess.run([sys.executable, "-I", ORACLE, tmp], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("# The bots about themselves,", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]])

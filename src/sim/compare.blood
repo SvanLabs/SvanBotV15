@@ -32,6 +32,25 @@ pub struct Verdict {
     pub outcome: Outcome
 }
 
+/// Two-sided 95% Student-t critical value for `n` samples (`df = n - 1`).
+/// Uses exact tabulated values for `df = 1..=30` and Cornish-Fisher expansion above 30.
+pub fn t_critical_95(n: u64) -> f64 {
+    if n < 2 { return 0.0 }
+    let df = n - 1
+    // Exact two-sided t_{0.975, df} for df = 1..=30.
+    let table: [f64; 30] = [
+        12.706204736, 4.302652730, 3.182446305, 2.776445105, 2.570581836,
+        2.446911851, 2.364624252, 2.306004135, 2.262157163, 2.228138852,
+        2.200985160, 2.178812830, 2.160368656, 2.144786688, 2.131449546,
+        2.119905299, 2.109815578, 2.100922040, 2.093024054, 2.085963447,
+        2.079613845, 2.073873068, 2.068657610, 2.063898562, 2.059538553,
+        2.055529439, 2.051830516, 2.048407142, 2.045229642, 2.042272456,
+    ]
+    if df <= 30 { return table[df - 1] }
+    let d = df.to_f64()
+    1.95996398454 + 2.37227 / d + 2.8225 / (d * d)
+}
+
 /// Judges paired differences: one per table, A minus B.
 pub fn judge(d: [f32]) -> Verdict {
     let n = d.len()
@@ -48,8 +67,9 @@ pub fn judge(d: [f32]) -> Verdict {
         spread += y * y
     }
     let error = std.f64.sqrt(spread / (count - 1.0) / count)
-    let low = mean - 1.96 * error
-    let high = mean + 1.96 * error
+    let crit = t_critical_95(n)
+    let low = mean - crit * error
+    let high = mean + crit * error
     let outcome = if low > 0.0 { Outcome.Better } else if high < 0.0 { Outcome.Worse } else { Outcome.Unclear }
     Verdict { tables: n, mean, error, low, high, outcome }
 }
@@ -59,7 +79,10 @@ pub fn passed(v: Verdict) -> bool { v.outcome == Outcome.Better }
 
 /// The smallest true gain that this many tables would call better four times out of five. An
 /// unclear answer says nothing about gains below it: play more tables, or judge by `regret`.
-pub fn sees(v: Verdict) -> f64 { (1.96 + 0.84) * v.error }
+pub fn sees(v: Verdict) -> f64 {
+    let crit = if v.tables >= MIN_TABLES { t_critical_95(v.tables) } else { 1.95996398454 }
+    (crit + 0.84162123) * v.error
+}
 
 /// Which builds have a shared board table: build `a`, build `b`, and the field stand-ins.
 @derive(Copy, Eq, Show)
@@ -182,6 +205,7 @@ pub fn switch_on(mut b: svan.engine.Brain, tok: str) -> bool {
     else if tok.starts_with("drshrink=") { b.deep_rshrink = tok[9..] == "1" }
     else if tok.starts_with("oppv2=") { b.opp_v2 = tok[6..] == "1" }
     else if tok.starts_with("xctrl=") { b.exploit_ctrl = tok[6..] == "1" }
+    else if tok.starts_with("xctrl2=") { b.exploit_v2 = tok[7..] == "1" }
     else if tok.starts_with("bdamp=") {
         let raw = tok[6..]
         if raw == "0" { b.bluff_damp = 0.0 }
@@ -192,17 +216,20 @@ pub fn switch_on(mut b: svan.engine.Brain, tok: str) -> bool {
             b.bluff_damp = v.to_f32()
         }
     }
+    else if tok.starts_with("bdamp_arch=") { b.bluff_damp_arch = tok[11..] == "1" }
     else if tok.starts_with("regime=") { b.regime = tok[7..] == "1" }
     else if tok.starts_with("lean=") { b.lean_layout = tok[5..] == "1" }
     else if tok.starts_with("sure=") { if tok == "sure=1" { b.sure_fold = true } }
     else if tok.starts_with("pos=") { if tok == "pos=1" { b.pos_fix = true } }
     else if tok.starts_with("clamp=") { if tok == "clamp=1" { b.clamp_min = true } }
+    else if tok.starts_with("pfbb=") { b.pf_bb_sizes = tok[5..] == "1" }
+    else if tok.starts_with("gtorfi=") { b.gto_rfi = tok[7..] == "1" }
     else { return false }
     true
 }
 
 /// A build from a folder, and after commas what is switched on:
-/// `models/a,atlas,apart,doubt=0.5,reach=250,solve=1,count=1,dev=1,exp=1,value=1,ev=1,dyn=1,rshrink=1,drshrink=1,lean=1,sure=1,pos=1,clamp=1`.
+/// `models/a,atlas,apart,doubt=0.5,reach=250,solve=1,count=1,dev=1,exp=1,value=1,ev=1,dyn=1,rshrink=1,drshrink=1,lean=1,sure=1,pos=1,clamp=1,pfbb=1`.
 pub fn build(spec: str) -> svan.engine.Brain needs { std.sys.Fs } fails { std.sys.IoError } {
     let parts = spec.split(",")
     let b = svan.sim.arena.load_brain("${parts[0]}/policy.net")?

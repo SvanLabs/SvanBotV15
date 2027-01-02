@@ -1,0 +1,272 @@
+/// Heads-up (2-player) external-sampling Monte Carlo CFR (`escfr`) with optional uniform
+/// per-iteration regret decay.
+///
+/// Each iteration samples one hand per player, decays stored regrets by `run.decay`, and walks
+/// the betting tree once per player (sampling opponent actions from their current regret-matched
+/// strategy). Regrets are NOT clipped to >= 0 and decay is a uniform scalar multiplier, so this
+/// is external-sampling MCCFR with exponential regret decay—not 6-max CFR+ and not α/β/γ DCFR.
+/// Experimental / offline only; not wired into live `Engine.decide`.
+namespace svan.solve
+
+/// A sampled heads-up hand pair (one hand per player) for one external-sampling CFR iteration.
+@derive(Copy)
+pub struct Sample {
+    pub hands: [Hand; 2]
+    pub reach: [f64; 2]
+}
+
+/// Heads-up (2-player) external-sampling CFR solver state.
+pub struct EsCfrRun {
+    /// Flat regret array indexed by `escfr_offset()`.
+    pub regret: Vec<f64>
+    /// Flat strategy-sum array indexed by `escfr_offset()`.
+    pub sum: Vec<f64>
+    /// Iteration counter (set by caller; `0` is promoted to `1` on first iteration).
+    pub t: u64
+    /// Number of hands for each heads-up player `[p0, p1]`.
+    pub hands_per: [u64; 2]
+    /// Number of PLAY-node decision slots allocated per player.
+    pub total_slots: u64
+    /// Uniform per-iteration regret decay factor in `(0, 1]` (`1.0` = no decay).
+    pub decay: f64
+}
+
+/// Offset into the flat regret/sum arrays for player `p` (`0` or `1`), slot `s`, hand `h`, action `a`.
+@inline
+priv fn escfr_offset(run: EsCfrRun, p: u64, s: u64, h: u64, a: u64) -> u64 {
+    let base = if p == 0 { 0u64 } else { run.hands_per[0] * run.total_slots * 11 }
+    base + s * run.hands_per[p] * 11 + h * 11 + a
+}
+
+/// Allocates a fresh zero-initialized heads-up external-sampling CFR state.
+priv fn new_escfr(hands_per: [u64; 2], total_slots: u64, decay: f64) -> EsCfrRun {
+    let total = (hands_per[0] + hands_per[1]) * total_slots * 11
+    let regret: Vec<f64> = Vec.with_capacity<f64>(total)
+    let sum: Vec<f64> = Vec.with_capacity<f64>(total)
+    for _ in 0..total {
+        regret.push(0.0)
+        sum.push(0.0)
+    }
+    EsCfrRun { regret, sum, t: 0, hands_per, total_slots, decay }
+}
+
+/// Sample one hand per heads-up player from their ranges, weighted by chance weights.
+priv fn sample_hands(mut rng: svan.poker.Rng, sides: Vec<Vec<Hand>>, weights: Vec<Vec<f64>>, hands_per: [u64; 2]) -> Sample {
+    let hands: [Hand; 2] = [Hand { a: 0, b: NONE }, Hand { a: 0, b: NONE }]
+    let reach: [f64; 2] = [0.0f64; 2]
+    if sides.len() < 2 || weights.len() < 2 { return Sample { hands, reach } }
+    for p in 0..2u64 {
+        let n = std.num.min(hands_per[p], std.num.min(sides[p].len(), weights[p].len()))
+        if n == 0 { continue }
+        let total: f64 = 0.0
+        for i in 0..n { total += weights[p][i] }
+        let r = if total > 0.0 { rng.unit().to_f64() * total } else { 0.0 }
+        let acc: f64 = 0.0
+        let idx: u64 = 0
+        for j in 0..n {
+            acc += weights[p][j]
+            idx = j
+            if r <= acc { break }
+        }
+        hands[p] = sides[p][idx]
+        reach[p] = if total > 0.0 { weights[p][idx] / total } else { 1.0 / n.to_f64() }
+    }
+    Sample { hands, reach }
+}
+
+/// Count sequential PLAY decision nodes in `tree`.
+priv fn count_play_slots(tree: Tree) -> u64 {
+    let count: u64 = 0
+    for i in 0..tree.nodes.len() {
+        if tree.nodes[i].kind == PLAY { count += 1 }
+    }
+    count
+}
+
+/// Map each raw tree node id to its sequential PLAY-node slot index (`0` for non-PLAY nodes).
+priv fn build_play_slots(tree: Tree) -> Vec<u64> {
+    let n = tree.nodes.len()
+    let slots = Vec.with_capacity<u64>(n)
+    let next: u64 = 0
+    for i in 0..n {
+        if tree.nodes[i].kind == PLAY {
+            slots.push(next)
+            next += 1
+        } else {
+            slots.push(0)
+        }
+    }
+    slots
+}
+
+/// Simple hand strength ordering for heads-up external-sampling CFR showdown evaluation.
+/// Supports both 1-card toy games (`b == NONE`) and 2-card preflop hands.
+priv fn escfr_hand_rank(h: Hand) -> u32 {
+    if h.b == NONE { return h.a.to_u32() }
+    let r0 = (h.a / 4).to_u32()
+    let r1 = (h.b / 4).to_u32()
+    let hi = if r0 > r1 { r0 } else { r1 }
+    let lo = if r0 > r1 { r1 } else { r0 }
+    if r0 == r1 { 1000u32 + hi } else { hi * 13u32 + lo }
+}
+
+/// Terminal heads-up payoff for player `p` (`0` or `1`) at a FOLD or SHOW node.
+priv fn escfr_payoff(tree: Tree, nd: Node, p: u64, sample: Sample) -> f64 {
+    if p >= 2 { return 0.0 }
+    let other = 1 - p
+    let me_h = sample.hands[p]
+    let foe_h = sample.hands[other]
+    if clash(me_h, foe_h) { return 0.0 }
+    if nd.kind == FOLD {
+        return if nd.actor == p { -(tree.half + nd.put[p]) } else { tree.half + nd.put[other] }
+    }
+    if nd.kind == SHOW {
+        let win = tree.half + nd.put[other]
+        let lose = -(tree.half + nd.put[p])
+        let rm = escfr_hand_rank(me_h)
+        let rf = escfr_hand_rank(foe_h)
+        if rm > rf { return win }
+        if rm < rf { return lose }
+        return 0.5 * (win + lose)
+    }
+    0.0
+}
+
+/// Uniformly decay all stored regrets once per iteration (outside player walks).
+priv fn escfr_decay_regrets(mut run: EsCfrRun) {
+    let df = run.decay
+    for i in 0..run.regret.len() {
+        run.regret[i] = run.regret[i] * df
+    }
+}
+
+/// Regret-matching over `k` actions starting at `base`; falls back to uniform when total <= 0.
+priv fn regret_match(regret: [f64], base: u64, k: u64) -> [f64; 11] {
+    let probs: [f64; 11] = [0.0f64; 11]
+    let total: f64 = 0.0
+    for a in 0..k {
+        let r = regret[base + a]
+        if r > 0.0 { total += r }
+    }
+    if total > 0.0 {
+        for a in 0..k {
+            let r = regret[base + a]
+            probs[a] = if r > 0.0 { r / total } else { 0.0 }
+        }
+    } else {
+        let inv_k = 1.0 / k.to_f64()
+        for a in 0..k { probs[a] = inv_k }
+    }
+    probs
+}
+
+/// Run one heads-up external-sampling CFR iteration. Caller sets `run.t` before calling.
+priv fn escfr_iteration(tree: Tree, sides: Vec<Vec<Hand>>, weights: Vec<Vec<f64>>, mut run: EsCfrRun, mut rng: svan.poker.Rng) {
+    if run.t == 0 { run.t = 1 }
+    if sides.len() < 2 || weights.len() < 2 { return }
+    let play_slots = build_play_slots(tree)
+    let sample = sample_hands(mut rng, sides, weights, run.hands_per)
+    escfr_decay_regrets(mut run)
+    let weight_t = run.t.to_f64()
+    for p in 0..2u64 {
+        escfr_walk_for(tree, play_slots, p, sample, sides, mut run, mut rng, weight_t, 1.0, tree.root)
+    }
+}
+
+/// Walk the betting tree computing counterfactual values and updating regrets for traverser `p`.
+priv fn escfr_walk_for(tree: Tree, play_slots: Vec<u64>, p: u64, sample: Sample, sides: Vec<Vec<Hand>>, mut run: EsCfrRun, mut rng: svan.poker.Rng, weight_t: f64, reach_p: f64, node: u64) -> f64 {
+    let nd = tree.nodes[node]
+    if nd.kind != PLAY { return escfr_payoff(tree, nd, p, sample) }
+    let k = nd.count
+    let slot = play_slots[node]
+    if k == 0 || k > 11 || slot >= run.total_slots { return 0.0 }
+    let kids: [u64] = tree.kids.view_of()[nd.first..nd.first + k]
+
+    if nd.actor == p {
+        let h_idx = find_hand_index(sides[p], run.hands_per[p], sample.hands[p])
+        if h_idx >= run.hands_per[p] { return 0.0 }
+        let base = escfr_offset(run, p, slot, h_idx, 0)
+        let probs = regret_match(run.regret, base, k)
+        let vals: [f64; 11] = [0.0f64; 11]
+        let v: f64 = 0.0
+        for a in 0..k {
+            vals[a] = escfr_walk_for(tree, play_slots, p, sample, sides, mut run, mut rng, weight_t, reach_p * probs[a], kids[a])
+            v += probs[a] * vals[a]
+        }
+        // External sampling draws opponent actions from their strategy, so regrets/sums are
+        // unscaled by opponent reach; average strategy sums use linear iteration weight `t`.
+        for a in 0..k {
+            run.regret[base + a] += vals[a] - v
+            run.sum[base + a] += reach_p * probs[a] * weight_t
+        }
+        return v
+    }
+
+    let other = nd.actor
+    if other >= 2 || other >= sides.len() { return 0.0 }
+    let o_idx = find_hand_index(sides[other], run.hands_per[other], sample.hands[other])
+    if o_idx >= run.hands_per[other] { return 0.0 }
+    let o_base = escfr_offset(run, other, slot, o_idx, 0)
+    let o_strat = regret_match(run.regret, o_base, k)
+    let r = rng.unit().to_f64()
+    let acc: f64 = 0.0
+    let chosen: u64 = 0
+    for a in 0..k {
+        acc += o_strat[a]
+        chosen = a
+        if r <= acc { break }
+    }
+    escfr_walk_for(tree, play_slots, p, sample, sides, mut run, mut rng, weight_t, reach_p, kids[chosen])
+}
+
+priv fn find_hand_index(hands: Vec<Hand>, n: u64, h: Hand) -> u64 {
+    let lim = std.num.min(n, hands.len())
+    for i in 0..lim {
+        if hands[i].a == h.a && hands[i].b == h.b { return i }
+    }
+    n
+}
+
+/// Returns the average strategy over `k` actions for player `p`, slot `s`, hand `h`.
+priv fn escfr_average(run: EsCfrRun, p: u64, s: u64, h: u64, k: u64) -> [f64; 11] {
+    let out: [f64; 11] = [0.0f64; 11]
+    if k == 0 || k > 11 || p >= 2 || s >= run.total_slots || h >= run.hands_per[p] {
+        return out
+    }
+    let total: f64 = 0.0
+    let base = escfr_offset(run, p, s, h, 0)
+    for a in 0..k { total += run.sum[base + a] }
+    if total > 0.0 {
+        for a in 0..k { out[a] = run.sum[base + a] / total }
+    } else {
+        let inv_k = 1.0 / k.to_f64()
+        for a in 0..k { out[a] = inv_k }
+    }
+    out
+}
+
+priv fn slot_max_regret(run: EsCfrRun, p: u64, s: u64) -> f64 {
+    let best: f64 = 0.0
+    for h in 0..run.hands_per[p] {
+        let base = escfr_offset(run, p, s, h, 0)
+        for a in 0..11u64 {
+            let r = run.regret[base + a]
+            if r > best { best = r }
+        }
+    }
+    best
+}
+
+/// Regret-convergence diagnostic (`max_regret / sqrt(t)`) across stored heads-up slots.
+priv fn escfr_regret_bound(run: EsCfrRun, total_slots: u64) -> f64 {
+    let max_regret: f64 = 0.0
+    let slot_lim = std.num.min(total_slots, run.total_slots)
+    for p in 0..2u64 {
+        for s in 0..slot_lim {
+            let m = slot_max_regret(run, p, s)
+            if m > max_regret { max_regret = m }
+        }
+    }
+    let t = run.t.to_f64()
+    if t > 0.0 { max_regret / t.sqrt() } else { 0.0 }
+}

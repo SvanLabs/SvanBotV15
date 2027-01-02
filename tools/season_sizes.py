@@ -12,17 +12,37 @@ sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEASON_MS = 14 * 86400000
 
+def _num(val, default=0):
+    return val if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+def _read_jsonl(path):
+    if not os.path.exists(path): return []
+    out = []
+    with open(path) as f:
+        for l in f:
+            if not l.strip(): continue
+            try:
+                rec = json.loads(l)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict): out.append(rec)
+    return out
+
 def make(src, out, hands):
     os.makedirs(f'{out}/live', exist_ok=True)
-    logs = {os.path.basename(p)[6:-6]: [l for l in open(p) if l.strip()] for p in sorted(glob.glob(f'{src}/hands-*.jsonl'))}
-    have = sum(map(len, logs.values())); times = hands / have; now = int(time.time() * 1000)
-    newest = max(json.loads(l).get('t', 0) for ls in logs.values() for l in ls)
-    for bot, lines in logs.items():
-        thought = [json.loads(l) for l in open(f'{src}/decisions-{bot}.jsonl') if l.strip()]
-        want, copies = round(len(lines) * times), int(times) + 1
-        read = [json.loads(l) for l in lines]
-        oldest = min(d.get('t', newest) for d in read)
-        step = min(newest - oldest, SEASON_MS // copies)
+    logs = {os.path.basename(p)[6:-6]: _read_jsonl(p) for p in sorted(glob.glob(f'{src}/hands-*.jsonl'))}
+    logs = {k: v for k, v in logs.items() if v}
+    have = sum(map(len, logs.values()))
+    if not have:
+        print(f'season_sizes: no valid hands in {src}')
+        return
+    times = hands / have; now = int(time.time() * 1000)
+    newest = max(_num(d.get('t'), 0) for ls in logs.values() for d in ls)
+    for bot, read in logs.items():
+        thought = _read_jsonl(f'{src}/decisions-{bot}.jsonl')
+        want, copies = round(len(read) * times), max(1, int(times) + 1)
+        oldest = min(_num(d.get('t'), newest) for d in read)
+        step = min(max(newest - oldest, 0), SEASON_MS // copies)
         for name, rows, stamp, key, most in (('hands', read, 't', 'id', want), ('decisions', thought, 'at', 'hand', round(len(thought) * times))):
             with open(f'{out}/{name}-{bot}.jsonl', 'w') as f:
                 done = 0
@@ -31,7 +51,9 @@ def make(src, out, hands):
                     skip = max(0, len(rows) * copies - most - (copies - 1 - k) * len(rows))
                     for d in rows[min(skip, len(rows)):]:
                         e = dict(d)
-                        if e.get(stamp): e[stamp] += now - newest - k * step
+                        st = e.get(stamp)
+                        if isinstance(st, (int, float)) and not isinstance(st, bool) and st:
+                            e[stamp] = st + now - newest - k * step
                         if e.get(key): e[key] = f'{e[key]}-{k}'
                         f.write(json.dumps(e, separators=(',', ':')) + '\n'); done += 1
             print(f'{name}-{bot}: {done} lines, {os.path.getsize(f"{out}/{name}-{bot}.jsonl") / 1e6:.0f} MB')
@@ -115,6 +137,8 @@ def bots(program, season, folder):
         asyncio.run(v.once())
 
 if __name__ == '__main__':
+    if len(sys.argv) < 4 or sys.argv[1] not in ('make', 'web', 'bots'):
+        sys.exit(__doc__)
     what = sys.argv[1]
     if what == 'make': make(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 100000); sys.exit()
     with tempfile.TemporaryDirectory(prefix='season-') as folder:

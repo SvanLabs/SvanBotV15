@@ -55,3 +55,33 @@ test "told is due immediately after the wall clock goes back" {
     let _ = t.look([], 2000, .Some((Known {}, Version {}, false)))
     assert !t.due(2500) && t.due(1500) && t.due(3000)
 }
+
+test "Told.look removing a middle bot does not re-emit trailing bots" {
+    let t = Told {}
+    let a = std.json.encode(Bot { bot: "A", at: 1000, state: "playing" })
+    let b = std.json.encode(Bot { bot: "B", at: 1000, state: "playing" })
+    let c = std.json.encode(Bot { bot: "C", at: 1000, state: "playing" })
+    let _ = t.look([a.clone(), b, c.clone()], 1000, .None)
+    let after = t.look([a, c], 1100, .None)
+    for n in after {
+        assert n.kind != "bot"
+    }
+}
+
+test "MAX_OWNER_SSE is enforced globally across expiry-day buckets" {
+    provide { std.sys.Host, http.SseHub.Memory(web_sse_hub_config()) } {
+        let now = wall_ms()
+        let base_day = now / OWNER_BUCKET_MS
+        for i in 0u64..MAX_OWNER_SSE {
+            let c = http.ConnId { slot: (i + 1).to_u32(), gen: 1u32 }
+            let day_offset = (i % 4).to_i64()
+            assert http.SseHub.subscribe(c, owner_topic("/nowhere", base_day + day_offset + 1))
+        }
+        assert owner_subscriber_count("/nowhere", now) == MAX_OWNER_SSE
+        provide { Site("/nowhere", KEY, assets(), Updates {}, "/nowhere/lab.json", "/nowhere/keys"), Live(KEY, "/nowhere") } {
+            let extra_cookie = http.Cookie.sign(std.bytes.of_str(KEY), "owner ${now + 10 * OWNER_BUCKET_MS}")
+            let refused = http.call_exchange(http.TestReq.get("/api/stream").header("Cookie", "$COOKIE=$extra_cookie"))
+            assert refused.status == 503
+        }
+    }
+}

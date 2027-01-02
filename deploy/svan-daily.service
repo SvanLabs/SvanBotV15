@@ -1,3 +1,4 @@
+# USER UNIT ONLY: install under ~/.config/systemd/user/ and enable with systemctl --user (never /etc/systemd/system/).
 [Unit]
 Description=SvanBot V15 daily self-check of the bots
 
@@ -5,7 +6,7 @@ Description=SvanBot V15 daily self-check of the bots
 Type=oneshot
 Nice=10
 # FOLDER OUT NAME [NAME...]: the copies of the hand and decision logs, the report, and the bots' names.
-ExecStart=/bin/sh -c 'cd "%h/svan-offer" && names=$$(ls "%h/svanbot-v15/data"/hands-*.jsonl 2>/dev/null | sed "s#.*/hands-##;s#\\.jsonl\\$$##"); [ -n "$$names" ] || exit 0; tools/daily.sh "%h/svanbot-v15/data" "%h/reports/daily.md" $$names'
+ExecStart=/bin/sh -c '[ -d "%h/svan-offer" ] || { echo "svan-daily: missing %h/svan-offer (install as a user unit with systemctl --user)" >&2; exit 1; }; [ -d "%h/svanbot-v15/data" ] || { echo "svan-daily: missing %h/svanbot-v15/data (install as a user unit with systemctl --user)" >&2; exit 1; }; cd "%h/svan-offer" && names=$$(ls "%h/svanbot-v15/data"/hands-*.jsonl 2>/dev/null | sed "s#.*/hands-##;s#\\.jsonl\\$$##"); [ -n "$$names" ] || exit 0; tools/daily.sh "%h/svanbot-v15/data" "%h/reports/daily.md" $$names'
 
 [Install]
 WantedBy=default.target

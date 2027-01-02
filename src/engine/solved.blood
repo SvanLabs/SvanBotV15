@@ -7,6 +7,17 @@ namespace svan.engine
 /// Live river solving is on: the CFR river solver runs first and falls back to rollout when it does not fit.
 pub const SOLVE_RIVER: bool = true
 const SOLVE_ROUNDS: u64 = 20
+const SOLVE_MAX_ROUNDS: u64 = 60
+const SOLVE_BUDGET_MS: u64 = 120
+
+/// Adaptive upper round limit for river CFR+ based on range-pair count (`n_mine * n_theirs`).
+/// Small ranges converge quickly and afford extra rounds within `SOLVE_BUDGET_MS`.
+pub fn adaptive_river_max_rounds(n_mine: u64, n_theirs: u64) -> u64 {
+    let pairs = n_mine * n_theirs
+    if pairs <= 20_000 { SOLVE_MAX_ROUNDS }
+    else if pairs <= 60_000 { 40 }
+    else { SOLVE_ROUNDS }
+}
 /// Bets and raises later in the round, as parts of the pot. Our own next move has the exact sizes
 /// of the options instead.
 const LATER_BETS: [f64; 2] = [0.5, 1.0]
@@ -41,9 +52,11 @@ fn Brain.river_side(b: Brain, k: Track, who: u64, keep: Option<u64>) -> Option<s
 fn Brain.solve_river(b: Brain, k: Track, hand: u64, mut t: Thought, rounds: u64, theirs_opt: Option<svan.solve.Side>) -> bool {
     if !b.solve_river { return false }
     let table = k.g.t
+    if table.live_count() != 2 { return false }
     let hero = table.actor
     let foe: u64 = 0
-    while foe == hero || !table.live(foe) { foe += 1 }
+    while foe < table.n && (foe == hero || !table.live(foe)) { foe += 1 }
+    if foe >= table.n { return false }
     // Unequal shares from before this street would need side pots.
     if table.total_in[hero] - table.street_in[hero] != table.total_in[foe] - table.street_in[foe] { return false }
     // Chips beyond the smaller stack can't be won or lost.
@@ -110,9 +123,15 @@ fn Brain.solve_river(b: Brain, k: Track, hand: u64, mut t: Thought, rounds: u64,
     let n1 = if me == 0 { count } else { mine.hands.len() }
     let tree = svan.solve.builder(half, n0, n1)
     let root = svan.solve.build_to(mut tree, sp, put, me, raised, tos)
+    let n_mine = mine.hands.len()
     let g = if me == 0 { svan.solve.finish(move tree, root, move mine, move theirs) } else { svan.solve.finish(move tree, root, move theirs, move mine) }
-    let iters = if rounds == 0 { SOLVE_ROUNDS } else { rounds }
-    let run = svan.solve.solve(g, iters)
+    let run = if rounds == 0 {
+        let max_r = adaptive_river_max_rounds(n_mine, count)
+        let (r, _done) = svan.solve.solve_budget(g, SOLVE_ROUNDS, max_r, SOLVE_BUDGET_MS)
+        move r
+    } else {
+        svan.solve.solve(g, rounds)
+    }
     let worth = svan.solve.options(g, mut run, i)
     if worth.len() != first + tos.len() { return false }
     // The solver counts from the start of the street, half the pot ours. We count from now.

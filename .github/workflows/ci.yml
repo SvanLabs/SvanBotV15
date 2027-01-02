@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install clang and lld
         run: |
@@ -30,7 +30,7 @@ jobs:
         run: |
           blood_version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
           test -n "$blood_version"
-          git clone --quiet --depth 1 https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
+          git clone --quiet --depth 1 --branch "v${blood_version}" https://github.com/anomalyco/blood "$RUNNER_TEMP/blood"
           sh "$RUNNER_TEMP/blood/tools/install/install.sh" --version "$blood_version"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
@@ -39,9 +39,6 @@ jobs:
 
       - name: Verify Blood package digests
         run: blood pkg fetch --frozen
-
-      - name: Generate SBOM
-        run: python3 tools/sbom.py --out sbom.cdx.json
 
       - name: Build release binary
         run: blood build --release svan.main -o target/svan
@@ -57,6 +54,14 @@ jobs:
 
       - name: Check
         run: blood check
+
+      - name: Python unit tests and API check
+        run: |
+          for t in tools/auto_experiment_test.py tools/changelog_check_test.py tools/dailyreport_equiv_test.py tools/experiment_test.py tools/impact_test.py tools/lab_build_test.py tools/leak_check_test.py tools/regime_gate_test.py tools/shadow_check_test.py; do
+            python3 -B -I "$t"
+          done
+          python3 -B -I tools/api_check.py
+          node tools/page_check.mjs
 
       - name: Lint
         run: |

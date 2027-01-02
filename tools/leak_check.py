@@ -16,10 +16,21 @@ from collections import Counter, defaultdict
 OURS = {'svanbotv15', 'svanbotv14', 'sursvan', 'suragunnar', 'svanar', 'svanism'}
 KNOWN = {'at', 'v', 'hand', 'street', 'hole', 'board', 'call', 'players', 'ms', 'think', 'pot', 'hero', 'button', 'bb'}
 THINK = {'move', 'win', 'samples', 'options', 'others'}
+def _is_num(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
 def rows(p):
     try:
+        out = []
         with open(p) as f:
-            return [json.loads(l) for l in f if l.strip()]
+            for l in f:
+                if not l.strip(): continue
+                try:
+                    rec = json.loads(l)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict): out.append(rec)
+        return out
     except FileNotFoundError:
         sys.exit(f'leak_check: missing file: {p}')
 pairs = lambda t: [t[i:i + 2] for i in range(0, len(t), 2)]
@@ -71,43 +82,76 @@ def faults(h, ds):
 
 def against(h, seat, ds, turns):
     bad, before = [], 0
+    hand_t = h.get('t')
     for d, (n, (street, _, call, what, answer)) in zip(ds, turns):
         def wrong(x): bad.append(f'{x} at action {n}')
-        if d['at'] > h['t']: wrong('made after the hand was over')
-        if d['at'] < before: wrong('out of order')
-        before = d['at']
+        at = d.get('at')
+        if not _is_num(at): wrong('missing or non-numeric time')
+        else:
+            if _is_num(hand_t) and at > hand_t: wrong('made after the hand was over')
+            if at < before: wrong('out of order')
+            before = at
         if 'safe' in d: continue
-        if set(d) - KNOWN or set(d['think']) - THINK: wrong(f'unknown field {sorted(set(d) - KNOWN | set(d["think"]) - THINK)}')
-        if d['street'] != street: wrong(f'thinks it is street {d["street"]}, it was {street}')
+        think = d.get('think')
+        if not isinstance(think, dict):
+            wrong('missing or non-object think')
+            continue
+        if set(d) - KNOWN or set(think) - THINK: wrong(f'unknown field {sorted(set(d) - KNOWN | set(think) - THINK)}')
+        if d.get('street') != street: wrong(f'thinks it is street {d.get("street")}, it was {street}')
         lay = h['b'][:[0, 6, 8, 10][street]]
-        if d['board'] != lay: wrong(f'saw the board {d["board"]}, there lay {lay}')
-        if d['call'] != call: wrong(f'saw a price of {d["call"]}, it was {call}')
+        if d.get('board') != lay: wrong(f'saw the board {d.get("board")}, there lay {lay}')
+        if d.get('call') != call: wrong(f'saw a price of {d.get("call")}, it was {call}')
         seats = [s[0] for s in h['deal']['seats']]
-        if not (2 <= d['players'] <= 6): wrong('another number of players')
-        # The table's roster can hold someone who was guessed dealt and dropped later, so a decision
-        # may count more players than the finished hand. Never fewer than two or more than six.
-        extra = max(d['players'] - len(seats), 0)
+        players = d.get('players')
+        if not (_is_num(players) and 2 <= players <= 6):
+            wrong('another number of players')
+            extra = 0
+        else:
+            # The table's roster can hold someone who was guessed dealt and dropped later, so a decision
+            # may count more players than the finished hand. Never fewer than two or more than six.
+            extra = max(players - len(seats), 0)
         if 'hero' in d and d['hero'] != seat: wrong('another seat as us')
         if 'button' in d and d['button'] != h['deal'].get('btn'): wrong('another button')
         if 'bb' in d and d['bb'] != h.get('bb'): wrong('another big blind')
-        if 'pot' in d and d['players'] == len(seats):
+        if 'pot' in d and players == len(seats):
             pot = sum(s[3] for s in h['deal']['seats']) + sum(a[2] for a in h['a'][:n])
             if d['pot'] != pot: wrong(f'saw a pot of {d["pot"]}, it was {pot}')
         # What we thought the others held: an estimate for players in the hand, never for us.
         unknown = 0
-        for who, *rest in d['think'].get('others', []):
-            if who == seat or len(rest) != 2 or len(rest[1]) != 57:
-                wrong('a guess at the others that is not one')
-            elif who not in seats:
-                unknown += 1
-                if unknown > extra or not (0 <= who <= 15): wrong('a guess at the others that is not one')
-        cards = pairs(d['hole'])
-        if len(cards) != 2 or len(set(cards) | set(pairs(h['b']))) != 2 + len(h['b']) // 2: wrong('holds more than two cards, or one of the board')
+        others = think.get('others', [])
+        if not isinstance(others, list):
+            wrong('a guess at the others that is not one')
+        else:
+            for item in others:
+                if not isinstance(item, (list, tuple)) or len(item) != 3:
+                    wrong('a guess at the others that is not one')
+                    continue
+                who, *rest = item
+                if who == seat or not isinstance(rest[1], str) or len(rest[1]) != 57:
+                    wrong('a guess at the others that is not one')
+                elif who not in seats:
+                    unknown += 1
+                    if unknown > extra or not (_is_num(who) and 0 <= who <= 15): wrong('a guess at the others that is not one')
+        hole = d.get('hole')
+        if not isinstance(hole, str):
+            wrong('holds more than two cards, or one of the board')
+            cards = []
+        else:
+            cards = pairs(hole)
+            if len(cards) != 2 or len(set(cards) | set(pairs(h['b']))) != 2 + len(h['b']) // 2: wrong('holds more than two cards, or one of the board')
         shown = h['sd'].get(str(seat))
         if shown and set(pairs(shown)) != set(cards): wrong('cards that are not ours')
-        names = [o[0] for o in d['think']['options']]; move = d['think']['move']
+        opts = think.get('options', [])
+        if not isinstance(opts, list):
+            wrong('an option of an unknown kind')
+            opts = []
+        names = [o[0] for o in opts if isinstance(o, (list, tuple)) and len(o) == 3 and isinstance(o[0], str)]
+        move = think.get('move')
+        if not isinstance(move, str) or not move.split():
+            wrong('a move that was no option')
+            continue
         if move not in names: wrong('a move that was no option')
-        if any(len(o) != 3 or o[0].split()[0] not in ('fold', 'check', 'call', 'raise') for o in d['think']['options']): wrong('an option of an unknown kind')
+        if any(not isinstance(o, (list, tuple)) or len(o) != 3 or not isinstance(o[0], str) or not o[0].split() or o[0].split()[0] not in ('fold', 'check', 'call', 'raise') for o in opts): wrong('an option of an unknown kind')
         played, chose = {'f': 'fold', 'x': 'check', 'c': 'call', 'r': 'raise'}[what], move.split()[0]
         # A raise nobody can answer is a call: the venue takes it as one.
         if played != chose and not (chose == 'raise' and played == 'call' and not answer): wrong(f'chose {move}, but played {what}')
@@ -115,7 +159,9 @@ def against(h, seat, ds, turns):
 
 def look(hands, decisions):
     byid, of = {h['id']: h for h in hands if h.get('id')}, defaultdict(list)
-    for d in decisions: of[d['hand']].append(d)
+    for d in decisions:
+        hid = d.get('hand')
+        if hid: of[hid].append(d)
     found = {i: faults(byid[i], ds) for i, ds in of.items() if i in byid}
     return {i: f for i, f in found.items() if f}, sum(len(of[i]) for i in found), len(decisions)
 

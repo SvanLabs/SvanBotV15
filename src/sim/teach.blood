@@ -86,7 +86,7 @@ pub fn read(c: svan.engine.Combos, places: svan.sim.places.Places, hands: [svan.
                 row = places.row(j.record, g.t.street)
             }
             let i = g.t.actor
-            if i >= g.t.n || a.seat > 15 || h.board.len() + 1 < g.t.street + 2 && g.t.street > 0 || r.at[a.seat.to_u64()].to_u64() != i { break }
+            if i >= g.t.n || a.seat > 15 || h.board.len() < g.t.street + 2 && g.t.street > 0 || r.at[a.seat.to_u64()].to_u64() != i { break }
             let to = g.t.street_in[i] + a.added.to_i32()
             let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
             if !a.forced && !svan.sim.train.ours(h.players[i].name) {
@@ -444,6 +444,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() < 4 || (args.len() > 4 && args[4] == "on" && args.len() < 8) {
+        std.sys.Stdio.write_err_bytes("usage: teach <hands.jsonl> <out.net> <passes> <seed> [part | on <base.net> <rate> <recent>] [opts...]\n")?
+        return
+    }
     let (hands, file_sum) = svan.sim.train.load_hands_file_sum(args[0])?
     let passes = std.num.parse_u64(args[2]) ?? 8
     let seed = std.num.parse_u64(args[3]) ?? 1

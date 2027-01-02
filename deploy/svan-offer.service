@@ -1,3 +1,4 @@
+# USER UNIT ONLY: install under ~/.config/systemd/user/ and enable with systemctl --user (never /etc/systemd/system/).
 # For whoever builds, as a user unit (systemctl --user): offers what is newest on main.
 [Unit]
 Description=Build SvanBot V15 from main and offer it on the website

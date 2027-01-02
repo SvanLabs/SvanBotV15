@@ -45,6 +45,12 @@ pub struct Brain {
     /// Clamp sizing candidates up to the minimum legal raise in `Thought.open` (`search.blood`).
     /// Default follows `CLAMP_RAISE_MIN`; compare build token `clamp=1` turns it on for one side.
     pub clamp_min: bool = CLAMP_RAISE_MIN
+    /// Use realistic 2bb..4bb preflop open sizes in `Thought.open` (`search.blood`).
+    /// Default follows `PF_BB_SIZES` (off); compare build token `pfbb=1` turns it on for one side.
+    pub pf_bb_sizes: bool = PF_BB_SIZES
+    /// Weight opponent unopened preflop open/raise priors by 6-max 100bb GTO RFI seat charts
+    /// (`preflop_gto.blood`). Default off (0-ULP bit-identical); compare token `gtorfi=1`.
+    pub gto_rfi: bool = GTO_RFI_PRIOR
     /// Use the gated EV/sizing candidate (`game.blood`). Default off; the simulator's `ev=1`
     /// token turns it on for one side only.
     pub ev_size_adjust: bool = false
@@ -63,10 +69,17 @@ pub struct Brain {
     /// V15.0.10 M3: Uncertainty-aware exploitative strategy controller (`exploit.blood`).
     /// Default off; compare token `xctrl=1` enables it per side.
     pub exploit_ctrl: bool = false
+    /// Counter-Exploit V2 (`exploit.blood:apply_exploit_v2`): aggressor-weighted pooling,
+    /// anti-maniac trap/re-bluff guard, and stronger anti-station value/bluff separation.
+    /// Default off (0-ULP bit-identical); compare token `xctrl2=1`.
+    pub exploit_v2: bool = false
     /// TKT-0294: Equity-gated fold-equity overestimation dampener on low-equity bluff raises
     /// (`search.blood:apply_bluff_damp`). Extra opponent call rate `df` in `[0.0, 0.30]`; `0.0`
     /// default off (0-ULP bit-identical). Compare token `bdamp=1` (`0.08`) or `bdamp=<f32>`.
     pub bluff_damp: f32 = 0.0
+    /// TKT-0294: Gate `bluff_damp` by active villain sticky-caller archetype posterior weighted by
+    /// `OpponentBelief.exploit_trust`. Default off (0-ULP bit-identical). Compare token `bdamp_arch=1`.
+    pub bluff_damp_arch: bool = false
     /// Risk- and pace-adjusted table-worth/leave decision from `regime.blood` (TKT-0235).
     /// Default off; the simulator's `regime=1` token turns it on for one side only.
     pub regime: bool = REGIME
@@ -189,25 +202,48 @@ pub fn Brain.field72(b: Brain, x: [f32; 64], ctx: [f32; 8]) -> [f32; 192] {
     out
 }
 
+/// Computes mean absolute L1 disagreement across `n` cached curve rows against `mean`.
+priv fn curve_spread_6(curves: [[f32; 192]; 6], n: u64, mean: [f32; 192]) -> f32 {
+    let diff: f32 = 0.0
+    for j in 0..n {
+        let c = curves[j]
+        for k in 0..160u64 { diff += std.f32.abs(c[k] - mean[k]) }
+    }
+    diff / (n.to_f32() * 160.0)
+}
+
 /// Mean opponent curve plus ensemble disagreement, using `Policy72` when configured.
+/// Uses a zero-heap stack buffer for ensembles of up to 6 nets (the production case).
 pub fn Brain.field72_with_spread(b: Brain, x: [f32; 64], ctx: [f32; 8]) -> ([f32; 192], f32) {
     let .Some(p0) = b.p72 else { return b.field_with_spread(x) }
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
     let x72 = inputs72_of(x, ctx)
     let c0 = p0.run(x72, mut h1, mut h2)
-    if b.more72.len() == 0 { return (c0, 0.0) }
+    let extra = b.more72.len()
+    if extra == 0 { return (c0, 0.0) }
     let mean = c0
+    if extra <= 5 {
+        let curves: [[f32; 192]; 6] = [c0, c0, c0, c0, c0, c0]
+        for i in 0..extra {
+            let c = b.more72[i].run(x72, mut h1, mut h2)
+            add192(mut mean, c)
+            curves[i + 1] = c
+        }
+        let n = extra + 1
+        scale192(mut mean, 1.0 / n.to_f32())
+        return (mean, curve_spread_6(curves, n, mean))
+    }
+    let curves: Vec<[f32; 192]> = [c0]
     for net in b.more72 {
         let c = net.run(x72, mut h1, mut h2)
         add192(mut mean, c)
+        curves.push(c)
     }
-    let total = (b.more72.len() + 1).to_f32()
+    let total = curves.len().to_f32()
     scale192(mut mean, 1.0 / total)
     let diff: f32 = 0.0
-    for k in 0..160u64 { diff += std.f32.abs(c0[k] - mean[k]) }
-    for net in b.more72 {
-        let c = net.run(x72, mut h1, mut h2)
+    for c in curves {
         for k in 0..160u64 { diff += std.f32.abs(c[k] - mean[k]) }
     }
     (mean, diff / (total * 160.0))
@@ -252,24 +288,37 @@ pub fn Brain.field(b: Brain, x: [f32; 64]) -> [f32; 192] {
 }
 
 /// Mean opponent curve plus mean absolute ensemble disagreement across the 6 nets (OOD signal).
+/// Uses a zero-heap stack buffer for ensembles of up to 6 nets (the production case).
 pub fn Brain.field_with_spread(b: Brain, x: [f32; 64]) -> ([f32; 192], f32) {
     let h1: [f32; 64] = [0.0f32; 64]
     let h2: [f32; 48] = [0.0f32; 48]
     let on: [u8; 64] = [0u8; 64]
     let count = active_inputs(x, mut on)
     let c0 = b.policy.run_on(x, on, count, mut h1, mut h2)
-    if b.more.len() == 0 { return (c0, 0.0) }
+    let extra = b.more.len()
+    if extra == 0 { return (c0, 0.0) }
     let mean = c0
+    if extra <= 5 {
+        let curves: [[f32; 192]; 6] = [c0, c0, c0, c0, c0, c0]
+        for i in 0..extra {
+            let c = b.more[i].run_on(x, on, count, mut h1, mut h2)
+            add192(mut mean, c)
+            curves[i + 1] = c
+        }
+        let n = extra + 1
+        scale192(mut mean, 1.0 / n.to_f32())
+        return (mean, curve_spread_6(curves, n, mean))
+    }
+    let curves: Vec<[f32; 192]> = [c0]
     for net in b.more {
         let c = net.run_on(x, on, count, mut h1, mut h2)
         add192(mut mean, c)
+        curves.push(c)
     }
-    let total = (b.more.len() + 1).to_f32()
+    let total = curves.len().to_f32()
     scale192(mut mean, 1.0 / total)
     let diff: f32 = 0.0
-    for k in 0..160u64 { diff += std.f32.abs(c0[k] - mean[k]) }
-    for net in b.more {
-        let c = net.run_on(x, on, count, mut h1, mut h2)
+    for c in curves {
         for k in 0..160u64 { diff += std.f32.abs(c[k] - mean[k]) }
     }
     (mean, diff / (total * 160.0))
@@ -338,7 +387,7 @@ pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
     let raising = did == 2 && k.g.t.can_raise()
     let what: u64 = if raising { 2 + size_kind(k.g.t, to) } else { 1 }
     let curve: [f32; 192] = [0.0f32; 192]
-    if brain.opp_v2 || brain.exploit_ctrl {
+    if brain.opp_v2 || brain.exploit_ctrl || brain.exploit_v2 || brain.bluff_damp_arch {
         let (base_c, spread) = brain.field72_with_spread(inputs(k.g, k.view, k.looks[i], brain.pos_fix), k.ctxs[i])
         curve = base_c
         lean_on(mut curve, k.push, k.g.t, brain.lean_layout)
@@ -363,13 +412,25 @@ pub fn Track.act(mut k: Track, brain: Brain, did: u64, to: i32) {
         all += w
     }
     k.surprise = sum / std.f32.max(all, 1.0e-20)
-    let sl = slack(k.g.t.street, k.surprise)
-    let extra = sl * sum / all
-    // Keep the weights near 1, so long hands don't run out of digits.
-    let scale = all / std.f32.max(sum, 1.0e-20)
-    for h in 0..COMBOS { k.weight[row + h] *= std.f32.max((chance[h] * (1.0 - sl) + extra) * scale, 0.0) }
+    if sum > 0.0 {
+        let sl = slack(k.g.t.street, k.surprise)
+        let extra = sl * sum / all
+        // Keep the weights near 1, so long hands don't run out of digits.
+        let scale = all / sum
+        for h in 0..COMBOS { k.weight[row + h] *= std.f32.max((chance[h] * (1.0 - sl) + extra) * scale, 0.0) }
+    }
     if RESET_ON_SURPRISE && k.surprise < SURPRISE_FLOOR {
         for h in 0..COMBOS { k.weight[row + h] = (k.weight[row + h] + 1.0) * 0.5 }
     }
-    if raising { k.g.raise_to(to) } else { k.g.call() }
+    if raising {
+        if brain.gto_rfi && k.g.t.street == 0 && k.g.t.raises == 0 {
+            if gto_seat_of(k.g.t.n, k.g.t.button, i) is .Some(seat_idx) {
+                for h in 0..COMBOS {
+                    let gto_w = gto_rfi_prior_weight(seat_idx, brain.combos.a[h], brain.combos.b[h])
+                    k.weight[row + h] *= gto_w
+                }
+            }
+        }
+        k.g.raise_to(to)
+    } else { k.g.call() }
 }

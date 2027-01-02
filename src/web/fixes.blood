@@ -49,6 +49,7 @@ fn clean(text: str, most: u64) -> str {
 
 /// One decimal place, deterministic and bounded.
 fn tenth(x: f64) -> str {
+    if !std.f64.is_finite(x) { return "0.0" }
     let y = std.f64.max(-1_000_000_000.0, std.f64.min(x, 1_000_000_000.0))
     let sign = if y < 0.0 { "-" } else { "" }
     let scaled = std.f64.round(std.f64.abs(y) * 10.0).to_i64()
@@ -57,6 +58,7 @@ fn tenth(x: f64) -> str {
 
 /// Whole number, deterministic and bounded (for decision/hand counts).
 fn whole(x: f64) -> str {
+    if !std.f64.is_finite(x) { return "0" }
     let y = std.f64.max(-1_000_000_000.0, std.f64.min(x, 1_000_000_000.0))
     "${std.f64.round(y).to_i64()}"
 }
@@ -69,11 +71,16 @@ fn num_of(v: std.json.Value, at: u64, fallback: f64) -> f64 {
     fallback
 }
 
+fn clamp_i64(x: f64, limit: f64) -> i64 {
+    if !std.f64.is_finite(x) { return 0 }
+    std.f64.round(std.f64.max(-limit, std.f64.min(x, limit))).to_i64()
+}
+
 fn int_at(v: std.json.Value, key: str, fallback: i64) -> i64 {
     if v.get_view(key) is .Some(x) {
         if x.as_i64() is .Some(i) { return i }
         if x.as_u64() is .Some(u) { return std.num.min(u, 9_223_372_036_854_775_807).to_i64() }
-        if x.as_f64() is .Some(f) { return std.f64.round(f).to_i64() }
+        if x.as_f64() is .Some(f) { return clamp_i64(f, 9_000_000_000_000_000_000.0) }
     }
     fallback
 }
@@ -368,15 +375,15 @@ fn from_health(health: str, now: i64, mut out: Vec<Fix>) {
             let missing = num_of(row, 4, 0.0)
             let broken = num_of(row, 5, 0.0)
             if missing > 0.0 {
-                missing_total += missing.to_i64()
+                missing_total += clamp_i64(missing, 1_000_000_000.0)
                 missing_bots.push("${clean(bot, 40)} (${tenth(missing)})")
             }
             if broken > 0.0 {
-                broken_total += broken.to_i64()
+                broken_total += clamp_i64(broken, 1_000_000_000.0)
                 broken_bots.push("${clean(bot, 40)} (${tenth(broken)})")
             }
             if safe > 0.0 {
-                safe_total += safe.to_i64()
+                safe_total += clamp_i64(safe, 1_000_000_000.0)
                 safe_bots.push("${clean(bot, 40)} (${tenth(safe)}/${tenth(turns)})")
             }
         }
@@ -389,7 +396,7 @@ fn from_health(health: str, now: i64, mut out: Vec<Fix>) {
             let what = if e.at_view(4) is .Some(x) { x.as_str() ?? "" } else { "" }
             if what == "hand not saved" {
                 event_missing += 1
-                let when = num_of(e, 0, 0.0).to_i64()
+                let when = clamp_i64(num_of(e, 0, 0.0), 9_000_000_000_000_000_000.0)
                 if when > event_latest { event_latest = when }
             }
         }

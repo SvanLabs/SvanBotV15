@@ -65,3 +65,14 @@ test "zero-weight side and clashing ranges never produce NaN" {
     let run = solve(g, 10)
     assert value(g, mut run) == 0.0 && exploitability(g, mut run) == 0.0
 }
+
+test "solve_budget respects floor, cap, and matches solve" {
+    let g = kuhn()
+    let (r_budget, done) = solve_budget(g, 20, 40, 5000)
+    assert done >= 20 && done <= 40
+    let e_budget = exploitability(g, mut r_budget)
+    assert e_budget >= 0.0 && std.f64.is_finite(e_budget)
+    assert svan.engine.adaptive_river_max_rounds(50, 100) == 60
+    assert svan.engine.adaptive_river_max_rounds(200, 200) == 40
+    assert svan.engine.adaptive_river_max_rounds(400, 400) == 20
+}

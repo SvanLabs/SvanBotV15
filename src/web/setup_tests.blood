@@ -2,7 +2,7 @@ namespace svan.web
 
 test "recommend_tuning picks gentle desktop defaults and dedicated server defaults" {
     let small = recommend_tuning(HostSpecs { cores: 2, ram_mib: 4096, avail_mib: 2048 }, false)
-    assert small.profile == "gentle" && small.workers == 1 && !small.atlas && small.nice == 10 && small.cpu_quota == 50 && small.mem_max_mib == 512
+    assert small.profile == "gentle" && small.workers == 1 && !small.atlas && small.nice == 19 && small.cpu_quota == 40 && small.mem_max_mib == 768
 
     let mid = recommend_tuning(HostSpecs { cores: 4, ram_mib: 8192, avail_mib: 4096 }, false)
     assert mid.workers == 2 && mid.atlas && mid.mem_max_mib == 2048
@@ -11,12 +11,31 @@ test "recommend_tuning picks gentle desktop defaults and dedicated server defaul
     assert big.workers == 6 && big.atlas && big.mem_max_mib == 4096
 
     let ded = recommend_tuning(HostSpecs { cores: 16, ram_mib: 32768, avail_mib: 24000 }, true)
-    assert ded.profile == "dedicated" && ded.workers == 15 && ded.atlas && ded.nice == 0 && ded.cpu_quota == 90 && ded.mem_max_mib == 22528
+    assert ded.profile == "dedicated" && ded.workers == 15 && ded.atlas && ded.nice == 0 && ded.cpu_quota == 95 && ded.mem_max_mib == 22528
 
+    // Unknown core count (0) falls back conservatively to 2 cores, matching tools/websetup.sh.
     let unknown_g = recommend_tuning(HostSpecs {}, false)
-    assert unknown_g.workers == 2 && !unknown_g.atlas && unknown_g.nice == 10
+    assert unknown_g.workers == 1 && !unknown_g.atlas && unknown_g.nice == 19 && unknown_g.cpu_quota == 40
     let unknown_d = recommend_tuning(HostSpecs {}, true)
-    assert unknown_d.workers == 8 && unknown_d.atlas && unknown_d.mem_max_mib == 8192
+    assert unknown_d.workers == 1 && unknown_d.atlas && unknown_d.cpu_quota == 70 && unknown_d.mem_max_mib == 8192
+}
+
+test "core tiers: nice and CPU quota follow the core count from 0 to 16" {
+    // Gentle: the bot yields more on small boxes (and unknown 0 uses the <= 2 tier).
+    for cores in [0u64, 1, 2, 3, 4, 5, 8, 9, 16] {
+        let t = recommend_tuning(HostSpecs { cores, ram_mib: 4096, avail_mib: 2048 }, false)
+        let (nice, quota) = gentle_knobs(cores)
+        assert t.nice == nice && t.cpu_quota == quota
+        assert t.workers >= 1 && t.workers <= 6
+    }
+    assert gentle_knobs(0) == (19, 40) && gentle_knobs(1) == (19, 40) && gentle_knobs(3) == (10, 50) && gentle_knobs(9) == (5, 70)
+    // Dedicated: quota 70 on 0-2 cores, 90 on 3-8, 95 on 9+; workers always leave one core free when known.
+    for cores in [0u64, 1, 2, 3, 8, 9, 16] {
+        let t = recommend_tuning(HostSpecs { cores, ram_mib: 32768, avail_mib: 24000 }, true)
+        let want = if cores <= 2 { 70u64 } else if cores <= 8 { 90 } else { 95 }
+        assert t.cpu_quota == want && t.nice == 0
+        if cores > 0 { assert t.workers >= 1 && t.workers <= cores }
+    }
 }
 
 test "parse_cpuinfo_cores and parse_meminfo_mib parse Linux proc text" {

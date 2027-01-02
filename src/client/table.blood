@@ -455,7 +455,9 @@ pub fn Table.state(mut t: Table, m: std.json.Value, hand_id: str) {
     let street = str_of(m, "street")
     let idle = street == "idle" || (street.is_empty() && hand_id.is_empty())
     if idle {
-        // An idle snapshot with no seats means we are not at a table: drop any phantom hand.
+        // An idle snapshot with no seats and no hand id is the explicit "table is gone / we left"
+        // reset signal (table_tests covers it): drop any running hand. The from_start protection
+        // below is scoped to non-empty snapshots, where players are still seated (the 15.0.3 bug).
         if seats.is_empty() {
             t.hand = .None
             return
@@ -617,7 +619,6 @@ pub fn Table.spot(t: Table, offer: Offer) -> Option<svan.api.Spot> {
 /// Closes the hand: updates the roster and returns what everyone could see of it.
 pub fn Table.hand_result(mut t: Table, m: std.json.Value) -> Option<svan.api.Record> {
     let id = str_of(m, "hand_id")
-    t.done = id.clone()
     let roster: Vec<Occupant> = []
     for o in t.roster {
         let stack: i64 = if m.get_view("final_stacks") is .Some(finals) {
@@ -645,6 +646,7 @@ pub fn Table.hand_result(mut t: Table, m: std.json.Value) -> Option<svan.api.Rec
     for w in list_of(m, "winners") {
         if seat_of(w, "seat") is .Some(seat) { winners.push(seat) }
     }
+    t.done = id.clone()
     .Some(svan.api.Record {
         button: h.button,
         big_blind: h.big_blind,

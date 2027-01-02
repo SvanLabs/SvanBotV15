@@ -782,3 +782,121 @@ test "a backward clock jump restarts the 20s pause wait instead of stalling" {
         }
     }
 }
+
+test "a zero-bot outage on both trial and rollback clears bad instead of blaming the update" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("upzeroout")?
+        defer { std.r#test.TempDir.close(move tmp) ?? () }
+        let home = tmp.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            let _ = fetch(Fetch { next: "$home/next", home: home.clone(), id: "bbbb", signer: "" })?
+            let u = Updater.open(places(home))?
+            u.s.phase = "trial"
+            u.s.from = "aaaa"
+            u.s.to = "bbbb"
+            u.s.before = 2
+            u.s.reached = 0
+            u.s.since = 1_000_000
+            u.s.looked = 1_000_000
+            u.s.seen = 111
+            u.s.seen_at = 1_000_000
+            u.save()?
+            point_at(home, "bbbb")?
+            put("$home/pid-svan-bot", "111")?
+            // Neither bbbb nor aaaa gets any bot online (e.g. venue/account outage).
+            put("$home/data/live/a.json", "{\"at\":1305000,\"state\":\"offline\",\"x\":1}")?
+            put("$home/data/live/b.json", "{\"at\":1305000,\"state\":\"offline\",\"x\":1}")?
+            let t: i64 = 1_030_000
+            while t <= 1_290_000 { u.step(t)?; t += 30_000 }
+            u.step(1_305_000)?
+            assert u.s.phase == "back" && running(home) == "aaaa" && u.s.bad == ["bbbb"]
+            // Keep rolling back with 0 bots online until the back trial times out.
+            let t2: i64 = 1_335_000
+            while t2 <= 1_595_000 {
+                put("$home/data/live/a.json", "{\"at\":$t2,\"state\":\"offline\",\"x\":1}")?
+                put("$home/data/live/b.json", "{\"at\":$t2,\"state\":\"offline\",\"x\":1}")?
+                u.step(t2)?
+                t2 += 30_000
+            }
+            put("$home/data/live/a.json", "{\"at\":1610000,\"state\":\"offline\",\"x\":1}")?
+            put("$home/data/live/b.json", "{\"at\":1610000,\"state\":\"offline\",\"x\":1}")?
+            u.step(1_610_000)?
+            assert u.s.phase == "idle" && u.s.bad.is_empty()
+            assert u.s.log[0].text.contains("not the update")
+            assert std.sys.Fs.exists("$home/releases/bbbb")?
+        }
+    }
+}
+
+test "no-trials pause persists refreshed since and seen_at across updater restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("notrialspersist")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer("$home/next", "bbbb Second", "plays")?
+            put("$home/data/no-trials", "")?
+            ask(home, "install", "bbbb")?
+            let u = Updater.open(places(home))?
+            u.step(1_000_000)?
+            assert u.s.phase == "waiting"
+            u.s.since = 1_000_000
+            u.s.seen_at = 1_000_000
+            u.s.looked = 1_060_000
+            u.save()?
+            u.step(1_062_000)?
+            // Re-open from disk as after a restart: refreshed timestamps must survive.
+            let r = Updater.open(places(home))?
+            assert r.s.since == 1_062_000 && r.s.seen_at == 1_062_000
+        }
+    }
+}
+
+test "require_signer refuses missing or empty signer while default bootstrap allows it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reqsigner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let next = "$home/next"
+        let missing_signer = "$home/no-signer"
+        offer(next, "bbbb Unsigned", "plays")?
+        // Default bootstrap mode: missing or empty signer allows unsigned offers.
+        assert distrust("a list\n", next, missing_signer) == ""
+        assert distrust("a list\n", next, "") == ""
+        let ok_dir = fetch(Fetch { next: next.clone(), home: home.clone(), id: "bbbb", signer: missing_signer.clone() })?
+        assert ok_dir == "$home/releases/bbbb"
+        // Strict mode (SVAN_REQUIRE_SIGNER=1): missing or empty signer refuses the offer.
+        assert distrust("a list\n", next, missing_signer, true) == "no trusted signer is installed"
+        assert distrust("a list\n", next, "", true) == "no trusted signer is installed"
+        let refused_why = ""
+        try {
+            let _ = fetch(Fetch { next: next.clone(), home: home.clone(), id: "bbbb", signer: missing_signer.clone(), require_signer: true })?
+        } catch {
+            Refused { why } => { refused_why = why },
+            std.sys.IoError { .. } => { refused_why = "io" },
+        }
+        assert refused_why == "no trusted signer is installed"
+        // With a valid signer and signature, strict mode accepts the offer.
+        let seed: [u8; 32] = [19u8; 32]
+        let signer = "$home/signer"
+        put(signer, "${hex(std.crypto.ed25519_public(seed))}\n")?
+        put("$next/SIGNATURE", marked(seed, "$next/SUMS")?)?
+        let signed_dir = fetch(Fetch { next: next.clone(), home: home.clone(), id: "bbbb", signer: signer.clone(), require_signer: true })?
+        assert signed_dir == "$home/releases/bbbb"
+        // Updater with Places.require_signer=true refuses unsigned offers when signer is missing.
+        provide { Pretend(home.clone()) } {
+            ready(home)?
+            offer(next, "cccc Unsigned", "plays")?
+            std.sys.Fs.remove("$next/SIGNATURE") ?? ()
+            ask(home, "install", "cccc")?
+            let strict_places = Places { signer: missing_signer.clone(), require_signer: true, ..places(home) }
+            let u = Updater.open(strict_places)?
+            u.step(1_000_000)?
+            assert u.s.phase == "idle"
+            assert u.s.log[0].text.contains("no trusted signer is installed")
+        }
+    }
+}

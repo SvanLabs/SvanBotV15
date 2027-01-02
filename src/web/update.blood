@@ -61,7 +61,7 @@ pub fn Updates.look(u: Updates) -> Version needs { std.sys.Fs } {
     for line in s.kept { if line != s.live { kept.push(line.clone()) } }
     Version {
         ready: if next == s.live || kept.contains(next) { "" } else { next.clone() },
-        failed: s.bad.contains(svan.update.id_of(next) ?? ""),
+        failed: match svan.update.id_of(next) { .Some(id) => s.bad.contains(id), .None => false },
         phase: if asked { "asked" } else { s.phase.clone() },
         since: if asked { u.order_time() } else if busy { s.since } else { 0 },
         to: if asked { line_of(known, order.id) } else if busy { line_of(known, s.to) } else { "" },
@@ -94,7 +94,7 @@ pub fn Updates.order(u: Updates, act: str, id: str) -> bool needs { std.sys.Fs }
     if u.next.is_empty() { return false }
     let v = u.look()
     let known = act == "auto" || act == "manual" || act == "check"
-        || act == "install" && !v.ready.is_empty() && (svan.update.id_of(v.ready) ?? "") == id
+        || act == "install" && !id.is_empty() && !v.ready.is_empty() && svan.update.id_of(v.ready) == .Some(id.clone())
     if act == "back" { for line in v.kept { if (svan.update.id_of(line) ?? "") == id { known = true } } }
     if !known || v.phase != "idle" || u.waiting_order().is_some() { return false }
     let text = std.json.encode(svan.update.Order { act: act.clone(), id: id.clone() })

@@ -68,3 +68,15 @@ test "exploit trust stays zero during warm-up and ramps smoothly past MIN_EXPLOI
     let b120 = OpponentBelief.of(s, Lean.new())
     assert b120.exploit_trust > b80.exploit_trust
 }
+
+test "centered_gap shrinks real opponent habit counts via beta_shrink toward field prior" {
+    let s = Stats.new()
+    s.hands = 100.0
+    // FOLD_BIG usual = 0.60; 8 hits in 40 trials -> beta_shrink(0.60, 10, 8, 40) = 14/50 = 0.28 -> gap = -0.32.
+    s.had[FOLD_BIG] = 40.0
+    s.hit[FOLD_BIG] = 8.0
+    let b = OpponentBelief.of(s, Lean.new())
+    assert std.f32.abs(b.fold_big_gap - (-0.32)) < 1.0e-5
+    // Unobserved habit stays at zero gap.
+    assert b.fold_small_gap == 0.0
+}

@@ -4,6 +4,10 @@ namespace svan.sim.watch
 
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.write_out("usage: watch HANDS.jsonl MODELS COUNT\n")?
+        return
+    }
     let hands = svan.sim.train.load_hands_file(args[0])?
     let b = svan.sim.arena.load_brain("${args[1]}/policy.net")?
     let all = svan.sim.arena.setups(hands, svan.sim.train.unseen_from(hands.len()))

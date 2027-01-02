@@ -34,6 +34,11 @@ trap 'log_run $?' EXIT
 
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_JOBS="${SVAN_BLOOD_JOBS:-${BLOOD_JOBS:-4}}"
+export BLOOD_THREADS="${SVAN_BLOOD_THREADS:-${BLOOD_THREADS:-4}}"
+if [ "${SVAN_SERIAL_HELD:-0}" != "1" ] && [ -x tools/serial.sh ]; then
+    exec tools/serial.sh "$0" "$@"
+fi
 usage() { echo "Usage: tools/play_check.sh NAME NEW OLD [PARTS]"; }
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
@@ -55,13 +60,18 @@ if [ "${GAUNTLET:-0}" = 1 ]; then
     [ -x target/play/gauntlet ] || { mkdir -p target/play; blood build --release svan.sim.gauntlet.main -o target/play/gauntlet; }
     rival=$(printf '%s\n' $fields | head -n1)
     scale=${SCALE:-100}
-    live_flag=${GAUNTLET_LIVE:-}
+    live_flags=()
+    [ -z "${GAUNTLET_LIVE:-}" ] || read -r -a live_flags <<<"$GAUNTLET_LIVE"
     base=$((1 + $(printf %s "$name" | cksum | cut -d' ' -f1) % 10000))
     overall=0
     for run in 1 2; do
         seed=$((base + (run - 1) * 7919))
         log="$dir/gauntlet-$run.log"
-        target/play/gauntlet "$hands" "$new,atlas" "$old,atlas" "$rival,atlas" "$seed" "$scale" $live_flag >"$log" 2>&1
+        if ! target/play/gauntlet "$hands" "$new,atlas" "$old,atlas" "$rival,atlas" "$seed" "$scale" "${live_flags[@]}" >"$log" 2>&1; then
+            cat "$log"
+            overall=1
+            break
+        fi
         cat "$log"
         grep -q '^GAUNTLET: PASS$' "$log" || { overall=1; break; }
     done
@@ -79,24 +89,28 @@ said="$new against $old, $parts parts, $tables tables, fields: $fields, experime
 [ -f "$dir/what" ] || echo "$said" >"$dir/what"
 [ "$(cat "$dir/what")" = "$said" ] || { echo "$dir holds another test: $(cat "$dir/what")"; exit 2; }
 from=$((1000000 + $(printf %s "$name" | cksum | cut -d' ' -f1) % 4000 * 1000000))
+read -r -a field_list <<<"$fields"
+field_count=${#field_list[@]}
+field_stride=$(( parts * tables > 100000 ? parts * tables : 100000 ))
+run_stride=$(( field_count * field_stride > 500000 ? field_count * field_stride : 500000 ))
 cores=$(command -v cores || true); [ -n "$cores" ] || [ ! -x ~/bin/cores ] || cores=~/bin/cores
+core_range=${SVAN_CORES:-1-4}
+part_seed() { # RUN FIELDNUMBER PART -> disjoint deal-stream offset per (run, field, part)
+    echo $((from + ($1 - 1) * run_stride + $2 * field_stride + $3 * tables))
+}
 part() { # RUN FIELDNUMBER FIELD PART
     local f="$dir/$1-$2-$4.log"
     grep -q '^A minus B' "$f" 2>/dev/null && return 0
-    ${cores:+$cores 4-8} target/play/compare "$hands" "$new,atlas" "$old,atlas" "$3,atlas" "$tables" live $((from + ($1 - 1) * 500000 + $4 * tables)) >"$f.tmp" 2>&1 && mv "$f.tmp" "$f"
+    local seed
+    seed=$(part_seed "$1" "$2" "$4")
+    ${cores:+$cores "$core_range"} target/play/compare "$hands" "$new,atlas" "$old,atlas" "$3,atlas" "$tables" live "$seed" >"$f.tmp" 2>&1 && mv "$f.tmp" "$f"
 }
 overall=0
 for run in 1 2; do
     k=0
     for field in $fields; do
-        for ((i = 0; i < parts; i += 2)); do
-            p1= p2=
-            part $run $k "$field" $i & p1=$!
-            if [ $((i + 1)) -lt "$parts" ]; then part $run $k "$field" $((i + 1)) & p2=$!; fi
-            bad=0
-            wait "$p1" || bad=1
-            [ -z "$p2" ] || wait "$p2" || bad=1
-            [ "$bad" = 0 ] || { echo "FAIL: a compare part failed"; exit 1; }
+        for ((i = 0; i < parts; i += 1)); do
+            part "$run" "$k" "$field" "$i" || { echo "FAIL: a compare part failed"; exit 1; }
         done
         k=$((k + 1))
     done

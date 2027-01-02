@@ -1,0 +1,563 @@
+/// Compact binary sidecar index for `hands-*.jsonl` and `decisions-*.jsonl` logs, stored under
+/// `<data>/web/idx/`. Each 32-byte record holds `(offset, len, flags, at_ms, id_hash)` so `/api/hands`
+/// and `/api/hand` walk timestamps and IDs without loading 100 MiB logs into memory.
+namespace svan.web
+
+const IDX_MAGIC: [u8; 8] = [83, 86, 65, 78, 73, 68, 88, 49] // "SVANIDX1"
+const IDX_HEADER_LEN: u64 = 64
+const IDX_REC_LEN: u64 = 32
+const IDX_HEAD_SAMPLE: u64 = 4096
+const IDX_TAIL_SAMPLE: u64 = 256
+const IDX_BATCH_RECS: u64 = 2048
+
+const INDEX_KIND_HANDS: u64 = 0
+const INDEX_KIND_DECISIONS: u64 = 1
+
+const FLAG_HAS_ID: u32 = 1
+const FLAG_HAS_ID_PREFIX: u32 = 2
+
+const IDX_HASH_K0: u64 = 0x7376_616e_5f69_6478
+const IDX_HASH_K1: u64 = 0x3135_5f6c_6f67_5f31
+
+/// One indexed JSONL line: byte span `[offset, offset + len)`, compact metadata, timestamp, and exact-ID hash.
+@derive(Copy)
+struct IndexRec {
+    offset: u64 = 0,
+    len: u32 = 0,
+    flags: u32 = 0,
+    at_ms: i64 = 0,
+    id_hash: u64 = 0,
+}
+
+@derive(Copy)
+struct IndexHeader {
+    indexed_size: u64 = 0,
+    src_inode: u64 = 0,
+    src_dev: u64 = 0,
+    head_hash: u64 = 0,
+    tail_hash: u64 = 0,
+    record_count: u64 = 0,
+    kind: u64 = 0,
+}
+
+/// Metadata for an up-to-date sidecar index ready for batched random-access reads.
+struct IndexMeta {
+    idx_path: str,
+    file_size: u64,
+    min_offset: u64,
+    record_count: u64,
+    tail_rec: Option<IndexRec>,
+}
+
+/// Fixed-key 64-bit SipHash for content fingerprints and exact ID lookups.
+fn hash_bytes64(data: [u8]) -> u64 {
+    std.crypto.siphash24(IDX_HASH_K0, IDX_HASH_K1, data)
+}
+
+/// Ensures `<data>/web/idx` exists with owner-only permissions when newly created.
+fn ensure_idx_dir(data: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all("$data/web")? } catch { std.sys.IoError { .. } => return false }
+    let dir = "$data/web/idx"
+    if std.sys.Fs.exists(dir) ?? false {
+        let st = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return false }
+        return st.kind == std.sys.FileKind.Dir
+    }
+    try { std.sys.Fs.create_dir_mode(dir, 448)?; true } catch {
+        std.sys.IoError { .. } => {
+            let st = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return false }
+            st.kind == std.sys.FileKind.Dir
+        },
+    }
+}
+
+/// Computes head (first <= 4 KiB) and tail (last <= 256 B ending at `limit`) hashes of an open file.
+fn file_head_tail_hash(fd: std.os.Fd, limit: u64) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if limit == 0 { return .Some((0, 0)) }
+    let head_len = std.num.min(limit, IDX_HEAD_SAMPLE)
+    let hbuf = std.bytes.Bytes.with_capacity(head_len)
+    let got_h = std.sys.Fs.read_at(fd, 0, head_len, mut hbuf) ?? return .None
+    if got_h < head_len { return .None }
+    let head_h = hash_bytes64(hbuf.view_of()[0..head_len])
+    let tail_len = std.num.min(limit, IDX_TAIL_SAMPLE)
+    let tail_off = limit - tail_len
+    let tbuf = std.bytes.Bytes.with_capacity(tail_len)
+    let got_t = std.sys.Fs.read_at(fd, tail_off, tail_len, mut tbuf) ?? return .None
+    if got_t < tail_len { return .None }
+    let tail_h = hash_bytes64(tbuf.view_of()[0..tail_len])
+    .Some((head_h, tail_h))
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Packs up to 3 ASCII-lowercased prefix bytes of `id` into `flags` bits 8..31.
+priv fn id_prefix_flags(id: [u8]) -> u32 {
+    if id.len == 0 { return 0 }
+    let n = std.num.min(id.len, 3)
+    let bits: u32 = FLAG_HAS_ID | FLAG_HAS_ID_PREFIX
+    for i in 0u64..n {
+        if id[i] >= 128 { return FLAG_HAS_ID }
+        let lo = ascii_lower(id[i]).to_u32()
+        bits = bits | (lo << ((i + 1) * 8).to_u32())
+    }
+    bits
+}
+
+/// Returns false only when `flags` proves the record's ID cannot start with `want` (already lower-cased).
+fn id_prefix_matches(flags: u32, want: str) -> bool {
+    if want.is_empty() { return true }
+    if (flags & FLAG_HAS_ID) == 0 { return false }
+    if (flags & FLAG_HAS_ID_PREFIX) == 0 { return true }
+    let wb = std.bytes.of_str(want)
+    let n = std.num.min(wb.len(), 3)
+    for i in 0u64..n {
+        if wb[i] >= 128 { return true }
+        let got = (flags >> ((i + 1) * 8).to_u32()) & 255
+        if got != wb[i].to_u32() { return false }
+    }
+    true
+}
+
+/// Scans a JSON string starting at the opening quote `raw[start] == '"'`.
+/// Returns `(closing_quote_idx, had_escape)` or `.None` if unterminated.
+priv fn scan_json_string(raw: [u8], start: u64) -> Option<(u64, bool)> {
+    let i = start + 1
+    let had_esc = false
+    while i < raw.len {
+        let ch = raw[i]
+        if ch == 92 {
+            had_esc = true
+            i += 2
+            continue
+        }
+        if ch == 34 { return .Some((i, had_esc)) }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_ws(raw: [u8], start: u64) -> u64 {
+    let i = start
+    while i < raw.len && (raw[i] == 32 || raw[i] == 9 || raw[i] == 13) { i += 1 }
+    i
+}
+
+/// Parses a non-negative integer timestamp in `1..=PAST_MOST_MS`; returns `(val, next_pos)`.
+priv fn parse_pos_time(raw: [u8], start: u64) -> (i64, u64) {
+    let j = start
+    let val: i64 = 0
+    let any = false
+    let ok = true
+    while j < raw.len && raw[j] >= 48 && raw[j] <= 57 {
+        if ok && val > (std.i64.MAX - 9) / 10 { ok = false }
+        if ok {
+            val = val * 10 + (raw[j] - 48).to_i64()
+            if val > PAST_MOST_MS { ok = false }
+        }
+        any = true
+        j += 1
+    }
+    let end_ok = j >= raw.len || raw[j] == 44 || raw[j] == 125 || raw[j] == 32 || raw[j] == 9 || raw[j] == 13
+    if any && ok && end_ok && val > 0 { (val, j) } else { (0, j) }
+}
+
+priv fn decode_json_str(raw: [u8], start: u64, end: u64) -> Option<str> {
+    let text = std.text.from_utf8_slice(raw[start..end + 1]) ?? return .None
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    v.as_str()
+}
+
+priv fn key_is_time(raw: [u8], ks: u64, ke: u64, had_esc: bool, is_decisions: bool) -> bool {
+    if !had_esc {
+        if !is_decisions { return ke - ks == 1 && raw[ks] == 116 }
+        return ke - ks == 2 && raw[ks] == 97 && raw[ks + 1] == 116
+    }
+    let decoded = decode_json_str(raw, ks - 1, ke) ?? return false
+    if is_decisions { decoded == "at" } else { decoded == "t" }
+}
+
+priv fn key_is_id(raw: [u8], ks: u64, ke: u64, had_esc: bool, is_decisions: bool) -> bool {
+    if !had_esc {
+        if !is_decisions { return ke - ks == 2 && raw[ks] == 105 && raw[ks + 1] == 100 }
+        return ke - ks == 4 && raw[ks] == 104 && raw[ks + 1] == 97 && raw[ks + 2] == 110 && raw[ks + 3] == 100
+    }
+    let decoded = decode_json_str(raw, ks - 1, ke) ?? return false
+    if is_decisions { decoded == "hand" } else { decoded == "id" }
+}
+
+priv fn parse_id_value(raw: [u8], vs: u64) -> Option<(u64, u32, u64)> {
+    let (ve, v_esc) = scan_json_string(raw, vs)?
+    if !v_esc {
+        if ve <= vs + 1 { return .Some((0, 0, ve + 1)) }
+        let sl = raw[vs + 1..ve]
+        return .Some((hash_bytes64(sl), id_prefix_flags(sl), ve + 1))
+    }
+    if decode_json_str(raw, vs, ve) is .Some(decoded) && !decoded.is_empty() {
+        let db = std.bytes.of_str(decoded)
+        return .Some((hash_bytes64(db.view_of()), id_prefix_flags(db.view_of()), ve + 1))
+    }
+    .Some((0, 0, ve + 1))
+}
+
+/// Scans a raw JSONL line slice for depth-1 timestamp and ID fields.
+/// Hands index `"t"` + `"id"`; decisions index `"at"` + `"hand"`.
+fn scan_line_meta(raw: [u8], is_decisions: bool) -> (i64, u64, u32) {
+    let at_ms: i64 = 0
+    let id_hash: u64 = 0
+    let flags: u32 = 0
+    let depth: u64 = 0
+    let arr_depth: u64 = 0
+    let expect_key = false
+    let i: u64 = 0
+    while i < raw.len {
+        let ch = raw[i]
+        if ch == 123 { depth += 1; expect_key = depth == 1 && arr_depth == 0; i += 1; continue }
+        if ch == 125 { if depth > 0 { depth -= 1 }; expect_key = false; i += 1; continue }
+        if ch == 91 { arr_depth += 1; i += 1; continue }
+        if ch == 93 { if arr_depth > 0 { arr_depth -= 1 }; i += 1; continue }
+        if ch == 44 { if depth == 1 && arr_depth == 0 { expect_key = true }; i += 1; continue }
+        if ch != 34 { i += 1; continue }
+        let .Some((ke, k_esc)) = scan_json_string(raw, i) else { break }
+        if !(depth == 1 && arr_depth == 0 && expect_key) { i = ke + 1; continue }
+        expect_key = false
+        let colon = skip_ws(raw, ke + 1)
+        if colon >= raw.len || raw[colon] != 58 { i = colon; continue }
+        let vs = skip_ws(raw, colon + 1)
+        if key_is_time(raw, i + 1, ke, k_esc, is_decisions) {
+            let (t, next_i) = parse_pos_time(raw, vs)
+            at_ms = t
+            i = next_i
+            continue
+        }
+        if key_is_id(raw, i + 1, ke, k_esc, is_decisions) {
+            id_hash = 0
+            flags = 0
+            if vs >= raw.len || raw[vs] != 34 { i = vs; continue }
+            let .Some((h, f, next_i)) = parse_id_value(raw, vs) else { break }
+            id_hash = h
+            flags = f
+            i = next_i
+            continue
+        }
+        i = vs
+    }
+    (at_ms, id_hash, flags)
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, h: IndexHeader) {
+    out.push_bytes(IDX_MAGIC)
+    out.push_u64_le(h.indexed_size)
+    out.push_u64_le(h.src_inode)
+    out.push_u64_le(h.src_dev)
+    out.push_u64_le(h.head_hash)
+    out.push_u64_le(h.tail_hash)
+    out.push_u64_le(h.record_count)
+    out.push_u64_le(h.kind)
+}
+
+priv fn put_header(mut out: std.bytes.Bytes, h: IndexHeader) {
+    for i in 0u64..8 { out.set(i, IDX_MAGIC[i]) }
+    out.put_u64_le(8, h.indexed_size)
+    out.put_u64_le(16, h.src_inode)
+    out.put_u64_le(24, h.src_dev)
+    out.put_u64_le(32, h.head_hash)
+    out.put_u64_le(40, h.tail_hash)
+    out.put_u64_le(48, h.record_count)
+    out.put_u64_le(56, h.kind)
+}
+
+priv fn decode_header(raw: [u8]) -> Option<IndexHeader> {
+    if raw.len < IDX_HEADER_LEN { return .None }
+    for i in 0u64..8 { if raw[i] != IDX_MAGIC[i] { return .None } }
+    let r = std.bytes.Reader.new(raw[8..IDX_HEADER_LEN])
+    .Some(IndexHeader {
+        indexed_size: r.u64_le()?,
+        src_inode: r.u64_le()?,
+        src_dev: r.u64_le()?,
+        head_hash: r.u64_le()?,
+        tail_hash: r.u64_le()?,
+        record_count: r.u64_le()?,
+        kind: r.u64_le()?,
+    })
+}
+
+priv fn push_rec(mut out: std.bytes.Bytes, rec: IndexRec) {
+    out.push_u64_le(rec.offset)
+    out.push_u32_le(rec.len)
+    out.push_u32_le(rec.flags)
+    out.push_u64_le(rec.at_ms.to_u64())
+    out.push_u64_le(rec.id_hash)
+}
+
+priv fn decode_rec(raw: [u8]) -> Option<IndexRec> {
+    if raw.len < IDX_REC_LEN { return .None }
+    let r = std.bytes.Reader.new(raw[0..IDX_REC_LEN])
+    .Some(IndexRec {
+        offset: r.u64_le()?,
+        len: r.u32_le()?,
+        flags: r.u32_le()?,
+        at_ms: r.i64_le()?,
+        id_hash: r.u64_le()?,
+    })
+}
+
+priv fn make_rec(offset: u64, raw: [u8], is_decisions: bool) -> Option<IndexRec> {
+    if raw.len == 0 || raw.len > 4_294_967_295 { return .None }
+    let (at_ms, id_hash, flags) = scan_line_meta(raw, is_decisions)
+    .Some(IndexRec { offset, len: raw.len.to_u32(), flags, at_ms, id_hash })
+}
+
+priv fn emit_line_rec(offset: u64, raw: [u8], is_decisions: bool, mut out: std.bytes.Bytes, mut added: u64) {
+    if make_rec(offset, raw, is_decisions) is .Some(rec) {
+        push_rec(mut out, rec)
+        added += 1
+    }
+}
+
+/// Scans complete `\n`-terminated lines in `raw` (starting at `base_off`), pushing 32-byte records
+/// into `out`. Returns `(new_records_count, consumed_bytes, optional_trailing_rec)`.
+priv fn scan_slice_records(raw: [u8], base_off: u64, is_decisions: bool, mut out: std.bytes.Bytes) -> (u64, u64, Option<IndexRec>) {
+    let added: u64 = 0
+    let from: u64 = 0
+    while from < raw.len {
+        let nl = std.bytes.find_byte(raw, from, raw.len, 10)
+        if nl >= raw.len { break }
+        if nl > from { emit_line_rec(base_off + from, raw[from..nl], is_decisions, mut out, mut added) }
+        from = nl + 1
+    }
+    let tail: Option<IndexRec> = if from < raw.len { make_rec(base_off + from, raw[from..raw.len], is_decisions) } else { .None }
+    (added, from, tail)
+}
+
+/// Chunked `read_at` scanner from `start_off` to EOF, handling lines split across `CHUNK` boundaries.
+priv fn scan_fd_chunked(fd: std.os.Fd, start_off: u64, is_decisions: bool, mut out: std.bytes.Bytes) -> (u64, u64, Option<IndexRec>) needs { std.sys.Fs } {
+    let added: u64 = 0
+    let off = start_off
+    let committed = start_off
+    let line_off = start_off
+    let carry: Vec<u8> = []
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let got = std.sys.Fs.read_at(fd, off, CHUNK, mut buf) ?? break
+        if got == 0 { break }
+        let b = buf.view_of()
+        let from: u64 = 0
+        while from < b.len {
+            let nl = std.bytes.find_byte(b, from, b.len, 10)
+            if nl >= b.len { break }
+            if carry.is_empty() {
+                if nl > from { emit_line_rec(off + from, b[from..nl], is_decisions, mut out, mut added) }
+            } else {
+                for j in from..nl { carry.push(b[j]) }
+                emit_line_rec(line_off, carry.view_of(), is_decisions, mut out, mut added)
+                carry.clear()
+            }
+            from = nl + 1
+            committed = off + from
+            line_off = committed
+        }
+        if from < b.len {
+            if carry.is_empty() { line_off = off + from }
+            for j in from..b.len { carry.push(b[j]) }
+        }
+        off += got
+    }
+    let tail: Option<IndexRec> = if !carry.is_empty() { make_rec(line_off, carry.view_of(), is_decisions) } else { .None }
+    (added, committed - start_off, tail)
+}
+
+/// Scans `[start_off, file_size)` using mmap when building large ranges and `read_at` otherwise.
+priv fn scan_fd_range(fd: std.os.Fd, start_off: u64, file_size: u64, is_decisions: bool, mut out: std.bytes.Bytes) -> (u64, u64, Option<IndexRec>) needs { std.sys.Fs } {
+    if start_off >= file_size { return (0, 0, .None) }
+    if file_size - start_off > CHUNK {
+        let mapped = try { std.sys.Fs.mmap_ro_fd(fd)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+        let raw = mapped.view_of()
+        if raw.len >= file_size && start_off <= raw.len {
+            defer { std.ReadMap.close(move mapped) ?? () }
+            return scan_slice_records(raw[start_off..file_size], start_off, is_decisions, mut out)
+        }
+        std.ReadMap.close(move mapped) ?? ()
+    }
+    scan_fd_chunked(fd, start_off, is_decisions, mut out)
+}
+
+/// Validates an existing sidecar index header against the opened source log file.
+priv fn read_valid_header(idx_path: str, src_fd: std.os.Fd, st: std.sys.Stat, kind: u64) -> Option<IndexHeader> needs { std.sys.Fs } {
+    let ifd: std.os.Fd = std.sys.Fs.open(idx_path, std.sys.OpenHow.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move ifd)
+    let ist = try { std.sys.Fs.stat_fd(ifd)? } catch { std.sys.IoError { .. } => return .None }
+    if ist.len < IDX_HEADER_LEN { return .None }
+    let hbuf = std.bytes.Bytes.with_capacity(IDX_HEADER_LEN)
+    let got = std.sys.Fs.read_at(ifd, 0, IDX_HEADER_LEN, mut hbuf) ?? return .None
+    if got < IDX_HEADER_LEN { return .None }
+    let hdr = decode_header(hbuf.view_of())?
+    if hdr.kind != kind || hdr.indexed_size > st.len { return .None }
+    let body_bytes = ist.len - IDX_HEADER_LEN
+    if body_bytes % IDX_REC_LEN != 0 || body_bytes / IDX_REC_LEN != hdr.record_count { return .None }
+    if st.inode != 0 && hdr.src_inode != 0 && (hdr.src_inode != st.inode || hdr.src_dev != st.dev) { return .None }
+    let (hh, th) = file_head_tail_hash(src_fd, hdr.indexed_size)?
+    if hdr.head_hash != hh || hdr.tail_hash != th { return .None }
+    .Some(hdr)
+}
+
+/// Computes the exact byte offset lower bound matching `read_log_lines_indexed(..., cap_bytes)`.
+fn tail_window_min_offset(file_size: u64, cap_bytes: u64) -> u64 {
+    if cap_bytes > 0 && file_size > cap_bytes { file_size - cap_bytes + 1 } else { 0 }
+}
+
+/// Builds or incrementally refreshes the sidecar index for `log_file` under `<data>/web/idx/`.
+/// Returns `.None` when the source file cannot be opened or the index cannot be persisted, letting
+/// callers fall back cleanly to the unindexed reader.
+fn ensure_log_index(data: str, log_file: str, kind: u64, cap_bytes: u64) -> Option<IndexMeta> needs { std.sys.Fs } {
+    if !log_file.ends_with(".jsonl") { return .None }
+    let src_path = "$data/$log_file"
+    let fd: std.os.Fd = std.sys.Fs.open(src_path, std.sys.OpenHow.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    let min_offset = tail_window_min_offset(st.len, cap_bytes)
+    let stem = log_file[0..log_file.len() - ".jsonl".len()].clone()
+    let idx_path = "$data/web/idx/$stem.idx"
+    let is_dec = kind == INDEX_KIND_DECISIONS
+    if read_valid_header(idx_path, fd, st, kind) is .Some(hdr) {
+        if hdr.indexed_size == st.len {
+            return .Some(IndexMeta { idx_path, file_size: st.len, min_offset, record_count: hdr.record_count, tail_rec: .None })
+        }
+        let delta = std.bytes.Bytes.new()
+        let (added, consumed, tail) = scan_fd_range(fd, hdr.indexed_size, st.len, is_dec, mut delta)
+        if added == 0 {
+            return .Some(IndexMeta { idx_path, file_size: st.len, min_offset, record_count: hdr.record_count, tail_rec: tail })
+        }
+        let new_size = hdr.indexed_size + consumed
+        let (hh, th) = file_head_tail_hash(fd, new_size)?
+        let new_hdr = IndexHeader {
+            indexed_size: new_size,
+            src_inode: st.inode,
+            src_dev: st.dev,
+            head_hash: hh,
+            tail_hash: th,
+            record_count: hdr.record_count + added,
+            kind,
+        }
+        let whole = std.bytes.Bytes.with_capacity(IDX_HEADER_LEN + new_hdr.record_count * IDX_REC_LEN)
+        try { std.sys.Fs.read_into(idx_path, mut whole)? } catch { std.sys.IoError { .. } => return .None }
+        if whole.len() != IDX_HEADER_LEN + hdr.record_count * IDX_REC_LEN { return .None }
+        put_header(mut whole, new_hdr)
+        whole.push_bytes(delta.view_of())
+        try { std.sys.Fs.write_atomic(idx_path, whole.view_of())? } catch { std.sys.IoError { .. } => return .None }
+        return .Some(IndexMeta { idx_path, file_size: st.len, min_offset, record_count: new_hdr.record_count, tail_rec: tail })
+    }
+    if !ensure_idx_dir(data) { return .None }
+    let est_recs = st.len / 200
+    let out = std.bytes.Bytes.with_capacity(IDX_HEADER_LEN + est_recs * IDX_REC_LEN)
+    push_header(mut out, IndexHeader { kind })
+    let (added, consumed, tail) = scan_fd_range(fd, 0, st.len, is_dec, mut out)
+    let (hh, th) = file_head_tail_hash(fd, consumed)?
+    put_header(mut out, IndexHeader {
+        indexed_size: consumed,
+        src_inode: st.inode,
+        src_dev: st.dev,
+        head_hash: hh,
+        tail_hash: th,
+        record_count: added,
+        kind,
+    })
+    try { std.sys.Fs.write_atomic(idx_path, out.view_of())? } catch { std.sys.IoError { .. } => return .None }
+    .Some(IndexMeta { idx_path, file_size: st.len, min_offset, record_count: added, tail_rec: tail })
+}
+
+/// Reads `[start_rec, start_rec + count)` records from a persisted sidecar index in one `read_at`.
+fn read_index_batch(idx_path: str, start_rec: u64, count: u64) -> Option<Vec<IndexRec>> needs { std.sys.Fs } {
+    if count == 0 { return .Some([]) }
+    let fd: std.os.Fd = std.sys.Fs.open(idx_path, std.sys.OpenHow.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let want_bytes = count * IDX_REC_LEN
+    let buf = std.bytes.Bytes.with_capacity(want_bytes)
+    let got = std.sys.Fs.read_at(fd, IDX_HEADER_LEN + start_rec * IDX_REC_LEN, want_bytes, mut buf) ?? return .None
+    if got < want_bytes { return .None }
+    let raw = buf.view_of()
+    let out: Vec<IndexRec> = []
+    for i in 0u64..count {
+        let off = i * IDX_REC_LEN
+        out.push(decode_rec(raw[off..off + IDX_REC_LEN])?)
+    }
+    .Some(out)
+}
+
+/// Binary-searches for the first persisted record with `offset >= min_offset`.
+fn first_rec_at_offset(raw_idx: [u8], count: u64, min_offset: u64) -> u64 {
+    if min_offset == 0 || count == 0 { return 0 }
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let pos = IDX_HEADER_LEN + mid * IDX_REC_LEN
+        let off: u64 = if decode_rec(raw_idx[pos..pos + IDX_REC_LEN]) is .Some(rec) { rec.offset } else { 0 }
+        if off < min_offset { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn rec_matches_id(rec: IndexRec, min_offset: u64, want_hash: u64) -> bool {
+    rec.offset >= min_offset && (rec.flags & FLAG_HAS_ID) != 0 && rec.id_hash == want_hash
+}
+
+priv fn rec_id_hash_at(raw: [u8], pos: u64) -> u64 {
+    let r = std.bytes.Reader.new(raw[pos + 24..pos + 32])
+    r.u64_le() ?? 0
+}
+
+priv fn scan_id_matches_slice(raw: [u8], meta: IndexMeta, want_hash: u64, reverse: bool) -> Vec<IndexRec> {
+    let out: Vec<IndexRec> = []
+    let start = first_rec_at_offset(raw, meta.record_count, meta.min_offset)
+    if reverse {
+        if meta.tail_rec is .Some(t) && rec_matches_id(t, meta.min_offset, want_hash) { out.push(t) }
+        let i = meta.record_count
+        while i > start {
+            i -= 1
+            let pos = IDX_HEADER_LEN + i * IDX_REC_LEN
+            if rec_id_hash_at(raw, pos) != want_hash { continue }
+            if decode_rec(raw[pos..pos + IDX_REC_LEN]) is .Some(rec) && rec_matches_id(rec, meta.min_offset, want_hash) {
+                out.push(rec)
+            }
+        }
+        return out
+    }
+    for i in start..meta.record_count {
+        let pos = IDX_HEADER_LEN + i * IDX_REC_LEN
+        if rec_id_hash_at(raw, pos) != want_hash { continue }
+        if decode_rec(raw[pos..pos + IDX_REC_LEN]) is .Some(rec) && rec_matches_id(rec, meta.min_offset, want_hash) {
+            out.push(rec)
+        }
+    }
+    if meta.tail_rec is .Some(t) && rec_matches_id(t, meta.min_offset, want_hash) { out.push(t) }
+    out
+}
+
+/// Returns all index records in the tail window matching `want_hash` (`reverse == true`: newest first).
+fn find_id_records(meta: IndexMeta, want_hash: u64, reverse: bool) -> Option<Vec<IndexRec>> needs { std.sys.Fs } {
+    let need_len = IDX_HEADER_LEN + meta.record_count * IDX_REC_LEN
+    let fd: std.os.Fd = std.sys.Fs.open(meta.idx_path, std.sys.OpenHow.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let mapped = try { std.sys.Fs.mmap_ro_fd(fd)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+    let raw = mapped.view_of()
+    if raw.len >= need_len {
+        defer { std.ReadMap.close(move mapped) ?? () }
+        return .Some(scan_id_matches_slice(raw, meta, want_hash, reverse))
+    }
+    std.ReadMap.close(move mapped) ?? ()
+    let buf = std.bytes.Bytes.with_capacity(need_len)
+    let got = std.sys.Fs.read_at(fd, 0, need_len, mut buf) ?? return .None
+    if got < need_len { return .None }
+    .Some(scan_id_matches_slice(buf.view_of(), meta, want_hash, reverse))
+}
+
+/// Reads the exact line slice `[rec.offset, rec.offset + rec.len)` from an open log file descriptor.
+fn read_line_at(fd: std.os.Fd, rec: IndexRec) -> str needs { std.sys.Fs } {
+    let len = rec.len.to_u64()
+    if len == 0 { return "" }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let got = std.sys.Fs.read_at(fd, rec.offset, len, mut buf) ?? return ""
+    if got < len { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..len]) ?? ""
+}

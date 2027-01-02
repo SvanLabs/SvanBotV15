@@ -388,7 +388,13 @@ pub fn format_ws_closed(closed: http.WsClosed) -> str {
                 let clean = reason.trim().replace("\r", " ").replace("\n", " ")
                 if clean.is_empty() { "closed by the venue ($code)" }
                 else {
-                    let short = if clean.len() > 120 { clean[0..120].clone() } else { clean }
+                    let bytes = std.bytes.of_str(clean)
+                    let view = bytes.view_of()
+                    let short = if view.len <= 120 { clean } else {
+                        let end: u64 = 120
+                        while end > 0 && (view[end] & 192) == 128 { end -= 1 }
+                        std.text.from_utf8_slice(view[0..end]) ?? ""
+                    }
                     "closed by the venue ($code: $short)"
                 }
             },
@@ -467,11 +473,15 @@ priv fn Player.act(mut p: Player, mut ws: http.WsConn, move outs: Vec<Out>, boar
                         let no_refine = std.sys.Fs.exists("${p.cfg.data_dir}/no-refinement") ?? false
                         let bot_names = [p.bot.name.clone(), p.session.called.clone(), p.session.profile.clone()]
                         let opp_canary = !no_reads && canary_active("${p.cfg.data_dir}/canary-oppv2-xctrl", bot_names)
+                        let xctrl2_canary = !no_reads && canary_active("${p.cfg.data_dir}/canary-xctrl2", bot_names)
                         let bdamp_canary = canary_active("${p.cfg.data_dir}/canary-bdamp", bot_names)
+                        let bdamp_arch_canary = !no_reads && canary_active("${p.cfg.data_dir}/canary-bdamp-arch", bot_names)
                         p.engine.set_personal(!no_reads)
-                        p.engine.set_opp_v2(opp_canary)
-                        p.engine.set_exploit_ctrl(opp_canary)
-                        p.engine.set_bluff_damp(if bdamp_canary { svan.engine.BLUFF_DAMP_DEFAULT } else { 0.0 })
+                        p.engine.set_opp_v2(opp_canary || xctrl2_canary)
+                        p.engine.set_exploit_ctrl(opp_canary && !xctrl2_canary)
+                        p.engine.set_exploit_v2(xctrl2_canary)
+                        p.engine.set_bluff_damp(if bdamp_canary || bdamp_arch_canary { svan.engine.BLUFF_DAMP_DEFAULT } else { 0.0 })
+                        p.engine.set_bluff_damp_arch(bdamp_arch_canary)
                         p.engine.refine = !no_refine
                         let began = std.sys.Clock.now()
                         let choice = p.engine.decide_wide_with(spot, p.cfg.workers, boards_idx, boards_raw)
@@ -534,9 +544,6 @@ fn Player.finished(mut p: Player, id: str, move record: svan.api.Record, hole: s
                 p.engine.learn_with(record, boards_idx, boards_raw)
             },
         }
-    } else if !id.is_empty() && !p.saved_ids.contains(id) {
-        p.saved_ids.push(id.clone())
-        p.saved_ids = keep_last(std.mem.take(mut p.saved_ids), FINISHED)
     }
     p.trim_logs()
     p.session.stamp(std.sys.Clock.wall().ns / 1_000_000)
@@ -568,6 +575,13 @@ priv fn replace_private(path: str, text: str, lasting: bool) needs { std.sys.Fs 
         if lasting { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
     }
     std.sys.Fs.rename(next, path)?
+    if lasting {
+        let dir = match try path.rfind("/") {
+            .Ok(i) => if i == 0 { "/" } else { path[0..i] },
+            .Err(_) => ".",
+        }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
 }
 
 priv fn Player.look_up_score(mut p: Player) needs { http.Client, std.sys.Stdio, std.sys.Clock } {

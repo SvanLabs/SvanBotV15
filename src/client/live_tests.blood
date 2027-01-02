@@ -504,4 +504,8 @@ test "format_ws_closed preserves close code and sanitized reason" {
     assert format_ws_closed(http.WsClosed.Clean(http.WsClose.NoStatus)) == "closed by the venue"
     assert format_ws_closed(http.WsClosed.Clean(http.WsClose.Status { code: 1001, reason: "" })) == "closed by the venue (1001)"
     assert format_ws_closed(http.WsClosed.Clean(http.WsClose.Status { code: 1008, reason: "  rate\nlimit  " })) == "closed by the venue (1008: rate limit)"
+    let pad = ""
+    for _ in 0..119 { pad.push("a") }
+    let got = format_ws_closed(http.WsClosed.Clean(http.WsClose.Status { code: 1008, reason: "${pad}—tail" }))
+    assert got == "closed by the venue (1008: $pad)"
 }

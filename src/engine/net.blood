@@ -152,23 +152,23 @@ fn rows32(w: [f32], bias: u64, rows: u64, wide: u64, x: [f32], on: [u8; 64], cou
     std.simd.f32x8.store_slice(s3, mut out, at + 24)
 }
 
-/// out[0..120] += c[0..120] using 15 AVX2 vector adds.
+/// out[0..160] += c[0..160] using 20 AVX2 vector adds (slots 160..192 are unused padding).
 @inline(always)
 fn add192(mut out: [f32], c: [f32]) {
     let k: u64 = 0
-    while k < 192 {
+    while k < 160 {
         let sum = std.simd.f32x8.add(std.simd.f32x8.load_slice(out, k), std.simd.f32x8.load_slice(c, k))
         std.simd.f32x8.store_slice(sum, mut out, k)
         k += 8
     }
 }
 
-/// out[0..120] *= s using 15 AVX2 vector multiplies.
+/// out[0..160] *= s using 20 AVX2 vector multiplies (slots 160..192 are unused padding).
 @inline(always)
 fn scale192(mut out: [f32], s: f32) {
     let v = std.simd.f32x8.splat(s)
     let k: u64 = 0
-    while k < 192 {
+    while k < 160 {
         let prod = std.simd.f32x8.mul(std.simd.f32x8.load_slice(out, k), v)
         std.simd.f32x8.store_slice(prod, mut out, k)
         k += 8

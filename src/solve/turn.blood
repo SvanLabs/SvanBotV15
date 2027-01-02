@@ -21,7 +21,8 @@ fn Brain.solve_turn_work(b: Brain, k: Track, hand: u64, mut t: Thought) -> bool 
     if k.g.t.live_count() != 2 { return false }
     let hero = k.g.t.actor
     let foe: u64 = 0
-    while foe == hero || !k.g.t.live(foe) { foe += 1 }
+    while foe < k.g.t.n && (foe == hero || !k.g.t.live(foe)) { foe += 1 }
+    if foe >= k.g.t.n { return false }
 
     // Candidate river cards: those not in our cards or on the board.
     let mine = b.combos.mask[hand]

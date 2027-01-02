@@ -222,25 +222,125 @@ fn Wanted.fits(w: Wanted, h: Hand) -> bool {
     true
 }
 
-/// A log and how far back it was read: lines from `left` on are done.
+/// Total byte budget across all hand logs for one `/api/hands` scan (and one `/api/hand` log).
+const TOTAL_LOG_BUDGET: u64 = 100 * 1024 * 1024
+
+/// Backward sliding read buffer per indexed reel so walking 50 hands takes one `read_at`.
+const REEL_PAGE_BYTES: u64 = 64 * 1024
+
+/// Per-log byte window cap that always respects `TOTAL_LOG_BUDGET`, including past 25 logs.
+pub fn log_budget_per_file(file_count: u64) -> u64 {
+    std.num.max(1, TOTAL_LOG_BUDGET / std.num.max(file_count, 1))
+}
+
+/// A log and how far back it was read. In indexed mode it streams fixed-size index batches and
+/// seeks only matching lines via a sliding read window; otherwise it walks preloaded `lines`.
 struct Reel {
     log: str,
-    lines: Vec<str>,
-    left: u64,
+    path: str = "",
+    idx_path: str = "",
+    indexed: bool = false,
+    min_offset: u64 = 0,
+    next_rec: u64 = 0,
+    recs: Vec<IndexRec> = [],
+    rec_pos: u64 = 0,
+    cur: IndexRec = IndexRec {},
+    page: std.bytes.Bytes = std.bytes.Bytes.new(),
+    page_start: u64 = 0,
+    page_end: u64 = 0,
+    lines: Vec<str> = [],
+    left: u64 = 0,
     at: i64 = 0,
 }
 
 /// The largest Unix millisecond time that is still a date and within the range used everywhere else.
 const PAST_MOST_MS: i64 = 9_223_372_036_854
 
-/// Goes back to the next line that is old enough, and notes when that hand ended.
-fn Reel.back(mut r: Reel, before: i64) {
-    while r.left > 0 {
-        r.left -= 1
-        r.at = std.json.Cursor.new(r.lines[r.left]).i64_or("t", 0) ?? 0
-        if r.at > 0 && r.at <= PAST_MOST_MS && (before <= 0 || r.at < before) { return }
+priv fn Reel.open(data: str, name: str, min_ms: i64, max_ms: i64, per_file: u64, before: i64, want_id: str, use_index: bool) -> Reel needs { std.sys.Fs } {
+    let log = name["hands-".len()..name.len() - ".jsonl".len()].clone()
+    let path = "$data/$name"
+    if use_index {
+        if ensure_log_index(data, name, INDEX_KIND_HANDS, per_file) is .Some(meta) {
+            let recs: Vec<IndexRec> = []
+            if meta.tail_rec is .Some(t) { recs.push(t) }
+            let r = Reel {
+                log,
+                path,
+                idx_path: meta.idx_path,
+                indexed: true,
+                min_offset: meta.min_offset,
+                next_rec: meta.record_count,
+                rec_pos: recs.len(),
+                recs,
+            }
+            r.back(min_ms, max_ms, before, want_id)
+            return r
+        }
     }
-    r.at = 0
+    let lines = read_log_lines_indexed(path, min_ms, max_ms, per_file).0
+    let r = Reel { log, path, left: lines.len(), lines }
+    r.back(min_ms, max_ms, before, want_id)
+    r
+}
+
+/// Goes back to the next line that fits the time/id bounds, and notes when that hand ended.
+fn Reel.back(mut r: Reel, min_ms: i64, max_ms: i64, before: i64, want_id: str) needs { std.sys.Fs } {
+    if !r.indexed {
+        while r.left > 0 {
+            r.left -= 1
+            r.at = std.json.Cursor.new(r.lines[r.left]).i64_or("t", 0) ?? 0
+            if r.at > 0 && r.at <= PAST_MOST_MS && (before <= 0 || r.at < before) { return }
+        }
+        r.at = 0
+        return
+    }
+    loop {
+        if r.rec_pos == 0 {
+            if r.next_rec == 0 { r.at = 0; return }
+            let want = std.num.min(r.next_rec, IDX_BATCH_RECS)
+            let start = r.next_rec - want
+            let .Some(batch) = read_index_batch(r.idx_path, start, want) else { r.at = 0; return }
+            r.next_rec = start
+            r.recs = batch
+            r.rec_pos = r.recs.len()
+            if r.rec_pos == 0 { r.at = 0; return }
+        }
+        r.rec_pos -= 1
+        let rec = r.recs[r.rec_pos]
+        if rec.offset < r.min_offset { r.next_rec = 0; r.rec_pos = 0; r.at = 0; return }
+        if rec.at_ms <= 0 || rec.at_ms > PAST_MOST_MS { continue }
+        if (min_ms > 0 && rec.at_ms < min_ms) || (max_ms < std.i64.MAX && rec.at_ms > max_ms) { continue }
+        if before > 0 && rec.at_ms >= before { continue }
+        if !want_id.is_empty() && !id_prefix_matches(rec.flags, want_id) { continue }
+        r.cur = rec
+        r.at = rec.at_ms
+        return
+    }
+}
+
+/// Returns the JSONL line currently pointed to by `r`, serving from the 64 KiB backward page buffer.
+priv fn Reel.current_line(mut r: Reel) -> str needs { std.sys.Fs } {
+    if !r.indexed { return r.lines[r.left].clone() }
+    let off = r.cur.offset
+    let len = r.cur.len.to_u64()
+    if len == 0 { return "" }
+    let end = off + len
+    if off >= r.page_start && end <= r.page_end {
+        let rel = off - r.page_start
+        return std.text.from_utf8_slice(r.page.view_of()[rel..rel + len]) ?? ""
+    }
+    let win_start: u64 = if end > REEL_PAGE_BYTES && len <= REEL_PAGE_BYTES { end - REEL_PAGE_BYTES } else { off }
+    let win_len = end - win_start
+    let fd: std.os.Fd = std.sys.Fs.open(r.path, std.sys.OpenHow.Read) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(win_len)
+    let got = std.sys.Fs.read_at(fd, win_start, win_len, mut buf) ?? return ""
+    if win_start + got < end { return "" }
+    r.page = buf
+    r.page_start = win_start
+    r.page_end = win_start + got
+    let rel = off - r.page_start
+    std.text.from_utf8_slice(r.page.view_of()[rel..rel + len]) ?? ""
 }
 
 /// Reads complete (and final trailing) lines from the newest `cap_bytes` of a file in `CHUNK` reads,
@@ -250,11 +350,52 @@ priv fn read_log_lines_indexed(path: str, min_ms: i64, max_ms: i64, cap_bytes: u
     let out: Vec<str> = []
     let skipped: u64 = 0
     let filtered = min_ms > 0 || max_ms < std.i64.MAX
-    let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => return (out, 0) }
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return (out, 0)
     defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = try { std.sys.Fs.stat_fd(fd)?.len } catch { std.sys.IoError { .. } => return (out, 0) }
     let off: u64 = if cap_bytes > 0 && size > cap_bytes { size - cap_bytes } else { 0 }
     let drop_first = off > 0
+    // Zero-copy fast path: mmap the opened fd read-only so the kernel page cache handles paging
+    // and lines never split across chunk buffers. Falls back to `read_at` if mmap fails.
+    if size > 0 {
+        let mapped = try { std.sys.Fs.mmap_ro_fd(fd)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+        let raw_all = mapped.view_of()
+        if raw_all.len > 0 {
+            defer { std.ReadMap.close(move mapped) ?? () }
+            let start = if cap_bytes > 0 && raw_all.len > cap_bytes { raw_all.len - cap_bytes } else { 0 }
+            let end = if cap_bytes > 0 && cap_bytes < raw_all.len - start { start + cap_bytes } else { raw_all.len }
+            let from = start
+            let skipping_first = start > 0
+            for i in start..end {
+                if raw_all[i] != 10 { continue }
+                if skipping_first {
+                    skipping_first = false
+                    from = i + 1
+                    continue
+                }
+                if i > from {
+                    let raw = raw_all[from..i]
+                    if filtered {
+                        let t = line_time_bytes(raw)
+                        if t > 0 && (t < min_ms || t > max_ms) { skipped += 1; from = i + 1; continue }
+                    }
+                    out.push(std.text.from_utf8_slice(raw) ?? "")
+                }
+                from = i + 1
+            }
+            if end == raw_all.len && !skipping_first && from < end {
+                let raw = raw_all[from..end]
+                let keep = true
+                if filtered {
+                    let t = line_time_bytes(raw)
+                    if t > 0 && (t < min_ms || t > max_ms) { skipped += 1; keep = false }
+                }
+                if keep { out.push(std.text.from_utf8_slice(raw) ?? "") }
+            }
+            return (out, skipped)
+        }
+        std.ReadMap.close(move mapped) ?? ()
+    }
     let read_total: u64 = 0
     let hit_eof = false
     let carry: Vec<u8> = []
@@ -311,10 +452,15 @@ priv fn read_log_lines_indexed(path: str, min_ms: i64, max_ms: i64, cap_bytes: u
 }
 
 priv fn read_log_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
-    read_log_lines_indexed(path, 0, std.i64.MAX, 100 * 1024 * 1024).0
+    read_log_lines_indexed(path, 0, std.i64.MAX, TOTAL_LOG_BUDGET).0
 }
 
 pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.Fs } {
+    hands_json_with_mode(data, w, ours, true)
+}
+
+/// Core `/api/hands` implementation; `use_index == false` serves as the unindexed reference baseline.
+priv fn hands_json_with_mode(data: str, w: Wanted, ours: Vec<str>, use_index: bool) -> str needs { std.sys.Fs } {
     let min_ms: i64 = 0
     let max_ms: i64 = std.i64.MAX
     if !w.day.is_empty() {
@@ -330,14 +476,10 @@ pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.F
     for e in std.sys.Fs.list(data) ?? [] {
         if e.name.starts_with("hands-") && e.name.ends_with(".jsonl") { names.push(e.name.clone()) }
     }
-    let file_count = std.num.max(names.len(), 1)
-    let per_file = std.num.max(4 * 1024 * 1024, (100 * 1024 * 1024) / file_count)
+    let per_file = log_budget_per_file(names.len())
     let reels: Vec<Reel> = []
     for name in names {
-        let lines = read_log_lines_indexed("$data/$name", min_ms, max_ms, per_file).0
-        let r = Reel { log: name["hands-".len()..name.len() - ".jsonl".len()].clone(), left: lines.len(), lines }
-        r.back(w.before)
-        reels.push(r)
+        reels.push(Reel.open(data, name, min_ms, max_ms, per_file, w.before, w.id, use_index))
     }
     let out: Vec<Hand> = []
     let more = false
@@ -349,24 +491,22 @@ pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.F
             next = .Some(i)
         }
         let .Some(i) = next else { break }
-        let line = reels[i].lines[reels[i].left].clone()
+        let line = reels[i].current_line()
         // Names are in the line as they are, so most hands without the player need no reading.
         let low_line = if w.player.is_empty() && w.id.is_empty() { "" } else { std.text.lower(line) }
         if (w.player.is_empty() || low_line.contains(w.player)) && (w.id.is_empty() || low_line.contains(w.id)) {
-            if hand_of(reels[i].log, line, ours) is .Some(h) {
-                if w.fits(h) {
-                    // Keep every hand sharing the page-boundary timestamp on this page, so the
-                    // next page's strict `before` never skips a sibling with the same time.
-                    let same_time = out.len() > 0 && h.at == out[out.len() - 1].at
-                    if out.len() >= AT_ONCE && !w.most && !same_time {
-                        more = true
-                        break
-                    }
-                    out.push(h)
+            if hand_of(reels[i].log, line, ours) is .Some(h) && w.fits(h) {
+                // Keep every hand sharing the page-boundary timestamp on this page, so the
+                // next page's strict `before` never skips a sibling with the same time.
+                let same_time = out.len() > 0 && h.at == out[out.len() - 1].at
+                if out.len() >= AT_ONCE && !w.most && !same_time {
+                    more = true
+                    break
                 }
+                out.push(h)
             }
         }
-        reels[i].back(w.before)
+        reels[i].back(min_ms, max_ms, w.before, w.id)
     }
     if w.most {
         out.sort_by { a, b => b.size().cmp(a.size()) }
@@ -377,30 +517,75 @@ pub fn hands_json(data: str, w: Wanted, ours: Vec<str>) -> str needs { std.sys.F
     std.json.encode(Leaf { hands: out, more })
 }
 
+priv fn find_hand_line(data: str, log: str, id: str, want_hash: u64, use_index: bool) -> Option<str> needs { std.sys.Fs } {
+    let file = "hands-$log.jsonl"
+    let path = "$data/$file"
+    if use_index {
+        if ensure_log_index(data, file, INDEX_KIND_HANDS, TOTAL_LOG_BUDGET) is .Some(meta) {
+            if find_id_records(meta, want_hash, true) is .Some(matches) {
+                if matches.is_empty() { return .None }
+                let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
+                defer std.sys.Fs.close_quiet(move fd)
+                for rec in matches {
+                    let l = read_line_at(fd, rec)
+                    if l.contains(id) && is_of(l, "id", id) { return .Some(l) }
+                }
+                return .None
+            }
+        }
+    }
+    let hand_lines = read_log_lines(path)
+    let idx = hand_lines.len()
+    while idx > 0 {
+        idx -= 1
+        let l = hand_lines[idx]
+        if l.contains(id) && is_of(l, "id", id) { return .Some(l.clone()) }
+    }
+    .None
+}
+
+priv fn find_hand_thoughts(data: str, log: str, id: str, want_hash: u64, use_index: bool) -> Vec<str> needs { std.sys.Fs } {
+    let file = "decisions-$log.jsonl"
+    let path = "$data/$file"
+    let thoughts: Vec<str> = []
+    if use_index {
+        if ensure_log_index(data, file, INDEX_KIND_DECISIONS, TOTAL_LOG_BUDGET) is .Some(meta) {
+            if find_id_records(meta, want_hash, false) is .Some(matches) {
+                if matches.is_empty() { return thoughts }
+                let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return thoughts
+                defer std.sys.Fs.close_quiet(move fd)
+                for rec in matches {
+                    let l = read_line_at(fd, rec)
+                    if l.contains(id) && is_of(l, "hand", id) { thoughts.push(l) }
+                }
+                return thoughts
+            }
+        }
+    }
+    for l in read_log_lines(path) {
+        if l.contains(id) && is_of(l, "hand", id) { thoughts.push(l.clone()) }
+    }
+    thoughts
+}
+
 /// The log line of hand `id` as it is, and the lines of all decisions the bot took in it. `log` is
 /// the name in the file names, and must be one of a log that is there.
 pub fn hand_json(data: str, log: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    hand_json_with_mode(data, log, id, true)
+}
+
+priv fn hand_json_with_mode(data: str, log: str, id: str, use_index: bool) -> Option<str> needs { std.sys.Fs } {
     if id.is_empty() || id.len() > 256 || log.is_empty() || log.len() > 128 || log.contains("/") || log.contains("\\") || log.contains("..") {
         return .None
     }
     let there = false
     for e in std.sys.Fs.list(data) ?? [] { if e.name == "hands-$log.jsonl" { there = true } }
     if !there { return .None }
-    let hand_lines = read_log_lines("$data/hands-$log.jsonl")
-    let found: str = ""
-    let idx = hand_lines.len()
-    while idx > 0 {
-        idx -= 1
-        let l = hand_lines[idx]
-        if l.contains(id) && is_of(l, "id", id) { found = l.clone(); break }
-    }
-    if found.is_empty() { return .None }
+    let want_hash = hash_bytes64(std.bytes.of_str(id).view_of())
+    let found = find_hand_line(data, log, id, want_hash, use_index)?
     let at = std.json.Cursor.new(found).i64_or("t", 0) ?? 0
     if at < 0 || at > PAST_MOST_MS { return .None }
-    let thoughts: Vec<str> = []
-    for l in read_log_lines("$data/decisions-$log.jsonl") {
-        if l.contains(id) && is_of(l, "hand", id) { thoughts.push(l.clone()) }
-    }
+    let thoughts = find_hand_thoughts(data, log, id, want_hash, use_index)
     .Some("{\"hand\":$found,\"thoughts\":[${std.text.join(thoughts, ",")}]}")
 }
 

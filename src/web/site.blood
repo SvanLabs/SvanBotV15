@@ -27,7 +27,7 @@ pub struct Picture {
     pub bytes: Vec<u8>,
 }
 
-const PICTURES: [str; 14] = ["saira.woff2", "familjen-grotesk.woff2", "martian-mono.woff2", "icon-192.png", "tokens.css", "look.js", "light.js", "core.js", "views.js", "space.js", "sound.js", "palette.js", "app.webmanifest", "changelog.json"]
+const PICTURES: [str; 21] = ["saira.woff2", "familjen-grotesk.woff2", "martian-mono.woff2", "icon-192.png", "tokens.css", "look.js", "light.js", "core.js", "views.js", "space.js", "sound.js", "page-table.js", "page-players.js", "page-hands.js", "page-ops.js", "page-updates.js", "page-boot.js", "palette.js", "app.webmanifest", "changelog.json", "changelog-bodies.json"]
 /// Route numbers from here on are places in `Assets.pictures`.
 const FIRST_PICTURE: u32 = 100
 
@@ -116,13 +116,25 @@ priv fn browser(req: http.Request) -> str { (req.header("user-agent") ?? "").clo
 priv fn sign_in(req: http.Request, key: str, now: i64, data: str) -> http.Response needs { std.sys.Fs, std.sys.Env } {
     let form = http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? "")
     let given = http.Form.get_cloned(form, "key") ?? ""
-    if !std.crypto.ct_eq(std.bytes.of_str(given.trim()), std.bytes.of_str(key)) {
-        note_door(data, "wrong key", browser(req), now)
-        return answer(403, "text/plain; charset=utf-8", "That is not the owner's key. Go back and try again.\n")
+    // Compare the key before the wrong-key backoff: the owner with the correct key must never be
+    // locked out by an attacker's failed tries (the throttle is global, keyed by the data dir).
+    if std.crypto.ct_eq(std.bytes.of_str(given.trim()), std.bytes.of_str(key)) {
+        clear_login_fail(data)
+        note_door(data, "in", browser(req), now)
+        let signed = http.Cookie.sign(std.bytes.of_str(key), "owner ${now + SIGNED_MS}")
+        return answer(303, "text/plain; charset=utf-8", "").with_header("Location", "/").with_header("Set-Cookie", cookie(signed, YEAR_S))
     }
-    note_door(data, "in", browser(req), now)
-    let signed = http.Cookie.sign(std.bytes.of_str(key), "owner ${now + SIGNED_MS}")
-    answer(303, "text/plain; charset=utf-8", "").with_header("Location", "/").with_header("Set-Cookie", cookie(signed, YEAR_S))
+    // A wrong key pays the backoff. Requests inside the wait return before another fail is written,
+    // so a lockout cannot be used to amplify disk writes.
+    let wait_ms = login_wait_ms(data, now)
+    if wait_ms > 0 {
+        let retry_s = (wait_ms + 999) / 1000
+        return answer(429, "text/plain; charset=utf-8", "Too many wrong keys. Try again in $retry_s seconds.\n")
+            .with_header("Retry-After", "$retry_s")
+    }
+    note_login_fail(data, now)
+    note_door(data, "wrong key", browser(req), now)
+    answer(403, "text/plain; charset=utf-8", "That is not the owner's key. Go back and try again.\n")
 }
 
 /// The owner's update buttons: `act` and `id` as in `svan.update.Order`.
@@ -167,12 +179,42 @@ priv fn pause_or_play(req: http.Request, owner: bool, data: str, v: Version) -> 
     let path = svan.client.pause_file(data)
     if act == "pause" {
         // The updater would take bots that rest for bots that don't come back.
-        if v.phase == "trial" || v.phase == "back" { return answer(409, "text/plain; charset=utf-8", "A new version is on trial. Pause once that is over, in a few minutes.\n") }
+        if v.phase == "waiting" || v.phase == "trial" || v.phase == "back" { return answer(409, "text/plain; charset=utf-8", "A new version is being applied. Pause once that is over, in a few minutes.\n") }
         std.sys.Fs.write_atomic(path, "paused\n") ?? return answer(500, "text/plain; charset=utf-8", "The pause could not be saved: the bots play on.\n")
     } else if act == "play" {
+        // The updater owns its "paused by updater <at>" mark across the switch; an owner Play in
+        // that ~20 s window must not delete it and make the bots reconnect through the cut.
+        let mark = std.sys.Fs.read_text(path) ?? ""
+        if mark.starts_with("paused by updater") {
+            return answer(409, "text/plain; charset=utf-8", "An update is finishing; play resumes automatically in a few seconds.\n")
+        }
         if std.sys.Fs.exists(path) ?? true { std.sys.Fs.remove(path) ?? return answer(500, "text/plain; charset=utf-8", "The pause could not be lifted: the bots rest on.\n") }
     } else { return answer(400, "text/plain; charset=utf-8", "That is no order.\n") }
     answer(202, "text/plain; charset=utf-8", "On its way.\n")
+}
+
+/// Returns a sibling file path in the same directory as `lab` (e.g. `/srv/svan/lab.json` -> `/srv/svan/experiments.json`).
+priv fn lab_sibling(lab: str, name: str) -> str {
+    let slash: i64 = -1
+    for i in 0u64..lab.len() {
+        if lab.byte(i) == 47 { slash = i.to_i64() }
+    }
+    if slash < 0 { return name.clone() }
+    let dir = lab[0..slash.to_u64()].clone()
+    "$dir/$name"
+}
+
+/// Reads the pre-registered experiments JSON array: prefers `$data/web/experiments.json`, and
+/// when that file is absent falls back to `<lab_dir>/experiments.json` (e.g. `/srv/svan/experiments.json`).
+priv fn experiments_json(data: str, lab: str) -> str needs { std.sys.Fs } {
+    let local = "$data/web/experiments.json"
+    let raw = if std.sys.Fs.exists(local) ?? false {
+        std.sys.Fs.read_text(local) ?? "[]"
+    } else {
+        std.sys.Fs.read_text(lab_sibling(lab, "experiments.json")) ?? "[]"
+    }
+    let clean = whole_json(raw)
+    if clean == "null" { "[]" } else { clean }
 }
 
 /// How one player plays: `/api/player?name=...`, for the owner.
@@ -282,11 +324,7 @@ pub layer Site(data: str, key: str, files: Assets, up: Updates, lab: str, keys_p
             17 => answer(200, "application/json", whole_json(std.sys.Fs.read_text(lab) ?? "")),
             20 => answer(200, "text/plain; charset=utf-8", Incidents.open(data).report(wall_ms(), std.sys.Fs.read_text("$data/web/health.json") ?? "null", look_at_machine(), (svan.update.id_of(svan.update.first_line("version")) ?? ""))),
             21 => answer(200, "application/json", fixes_json(std.sys.Fs.read_text("$data/web/health.json") ?? "", std.sys.Fs.read_text("$data/web/incidents.json") ?? "", std.sys.Fs.read_text(lab) ?? "", now)),
-            22 => {
-                let found = std.sys.Fs.read_text("$data/web/experiments.json") ?? "[]"
-                if whole_json(found) == "null" { found = "[]" }
-                answer(200, "application/json", found)
-            },
+            22 => answer(200, "application/json", experiments_json(data, lab)),
             18 => answer(200, "application/json", setup_json(data, keys_path)),
             19 if until == 0 => answer(403, "text/plain; charset=utf-8", "Only the owner can change setup. Sign in with the owner's key.\n"),
             19 => {

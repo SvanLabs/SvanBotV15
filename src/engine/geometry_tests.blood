@@ -1,0 +1,42 @@
+namespace svan.engine
+
+test "spr and geometric_fraction handle edge cases and get stacks all-in across 1, 2, 3 streets" {
+    assert spr(0.0, 100.0) == 0.0
+    assert spr(100.0, 0.0) == 0.0
+    assert std.f32.abs(spr(400.0, 100.0) - 4.0) < 1.0e-6
+    assert geometric_fraction(400.0, 100.0, 0) == 0.0
+    assert std.f32.abs(geometric_fraction(400.0, 100.0, 1) - 4.0) < 1.0e-5
+    // 2 streets: pot=100, eff=400 (SPR=4) -> growth=(1+8)^(1/2)=3 -> g=1.0 (pot, pot)
+    assert std.f32.abs(geometric_fraction(400.0, 100.0, 2) - 1.0) < 1.0e-5
+    // 3 streets: simulate pot growth across 3 geometric bets and verify exact stack commitment.
+    let pot: f64 = 100.0
+    let stack: f64 = 1300.0
+    let g3 = geometric_fraction(1300.0, 100.0, 3).to_f64()
+    for _ in 0..3u64 {
+        let bet = g3 * pot
+        stack -= bet
+        pot += 2.0 * bet
+    }
+    assert std.f64.abs(stack) < 0.01
+}
+
+test "mdf, alpha_bluff, rake_pot_odds, pseudo_harmonic, and beta_shrink satisfy exact identities" {
+    // Pot-sized bet: MDF = 0.5, alpha = 0.5, MDF + alpha = 1.0
+    assert std.f32.abs(mdf(100.0, 100.0) - 0.5) < 1.0e-6
+    assert std.f32.abs(alpha_bluff(100.0, 100.0) - 0.5) < 1.0e-6
+    assert std.f32.abs(mdf(75.0, 100.0) + alpha_bluff(75.0, 100.0) - 1.0) < 1.0e-6
+    // Rake-adjusted pot odds strictly exceed raw pot odds when rake > 0
+    let raw = rake_pot_odds(50.0, 100.0, 0.0, 0.0)
+    let raked = rake_pot_odds(50.0, 100.0, 0.05, 10.0)
+    assert std.f32.abs(raw - (50.0 / 150.0)) < 1.0e-6
+    assert raked > raw && raked < 1.0
+    // Pseudo-harmonic endpoints and interior monotonicity
+    assert pseudo_harmonic(0.5, 0.5, 1.5) == 1.0
+    assert pseudo_harmonic(1.5, 0.5, 1.5) == 0.0
+    let mid = pseudo_harmonic(1.0, 0.5, 1.5)
+    assert std.f32.abs(mid - 0.375) < 1.0e-6
+    // Beta-Binomial shrinkage pulls small samples toward prior and converges on large samples
+    assert std.f32.abs(beta_shrink(0.5, 10.0, 0.0, 0.0) - 0.5) < 1.0e-6
+    assert std.f32.abs(beta_shrink(0.5, 10.0, 10.0, 10.0) - 0.75) < 1.0e-6
+    assert beta_shrink(0.5, 10.0, 990.0, 1000.0) > 0.98
+}

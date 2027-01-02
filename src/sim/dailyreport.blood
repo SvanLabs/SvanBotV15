@@ -121,8 +121,14 @@ priv fn scan(decisions: str, now: f64) -> Scan {
             }
         }
         if at_valid && ms_valid && think_obj && ms > 0.0 {
+            // Match the Python twin: only a real JSON number counts; null/string/bool
+            // samples normalize to zero so one bad line cannot skew the speed ratio.
             let samples = if v.get_view("think") is .Some(t) {
-                if t.get_view("samples") is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 }
+                if t.get_view("samples") is .Some(n) && n.is_number() && !n.is_bool() {
+                    n.as_f64() ?? 0.0
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             }

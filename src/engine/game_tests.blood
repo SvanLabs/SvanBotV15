@@ -302,3 +302,66 @@ test "all-in sizing stays all-in when EV sizing is enabled" {
     assert size_to_ev(t, 7, false) == t.max_to()
     assert size_to_ev(t, 7, true) == t.max_to()
 }
+
+test "pos_fix marks BTN IP vs SB and BB and BB IP vs SB postflop" {
+    let t = svan.poker.Table.deal([1000i32, 1000i32, 1000i32], [10i32, 20i32, 0i32], 0, 20)
+    t.button = 0
+    t.street = 1
+    // BTN (0) vs SB (1): BTN is IP.
+    t.aggressor = 1
+    assert position_flags(t, 0, true) == (1.0, 0.0)
+    // BTN (0) vs BB (2): BTN is IP.
+    t.aggressor = 2
+    assert position_flags(t, 0, true) == (1.0, 0.0)
+    // BB (2) vs SB (1): BB is IP (acts after SB postflop).
+    t.aggressor = 1
+    assert position_flags(t, 2, true) == (1.0, 0.0)
+    // SB (1) vs BB (2): SB is OOP.
+    t.aggressor = 2
+    assert position_flags(t, 1, true) == (0.0, 1.0)
+    // Heads-up: BTN/SB (0) is IP vs BB (1) postflop.
+    let hu = svan.poker.Table.deal([1000i32, 1000i32], [10i32, 20i32], 0, 20)
+    hu.button = 0
+    hu.street = 1
+    hu.aggressor = 1
+    assert position_flags(hu, 0, true) == (1.0, 0.0)
+    hu.aggressor = 0
+    assert position_flags(hu, 1, true) == (0.0, 1.0)
+    assert POSITION_FLAG_FIX == false
+}
+
+test "pf_bb_sizes emits 2bb to 4bb unopened preflop opens instead of 6bb to 16bb" {
+    assert PF_BB_SIZES == false
+    // 3-handed at 10/20, button=0 (BTN acts first unopened preflop).
+    let t = svan.poker.Table.deal([2000i32, 2000i32, 2000i32], [0i32, 10i32, 20i32], 0, 20)
+    assert t.street == 0 && t.raises == 0 && t.high == 20 && t.actor == 0
+    let off = Thought.open(t, 0, 0, false, false)
+    assert off.to[2] == 120 && off.to[off.count - 2] == 320
+    let on = Thought.open(t, 0, 0, false, true)
+    assert on.count == 8
+    assert on.to[2] == 40
+    assert on.to[3] == 50
+    assert on.to[4] == 60
+    assert on.to[5] == 70
+    assert on.to[6] == 80
+    assert on.to[7] == 2000
+    // Facing a limp (BB check/iso option, !facing, raises == 0): also emits 2bb..4bb.
+    let limp = t.clone()
+    limp.call()
+    limp.call()
+    assert limp.actor == 2 && limp.to_call() == 0 && limp.raises == 0 && limp.high == 20
+    let on_limp = Thought.open(limp, 0, 0, false, true)
+    assert on_limp.to[2] == 40 && on_limp.to[6] == 80 && on_limp.to[7] == 2000
+    // Facing a raise (3-bet spot): unchanged from default pot-fraction sizing.
+    let raised = t.clone()
+    raised.raise_to(60)
+    let r_off = Thought.open(raised, 0, 0, false, false)
+    let r_on = Thought.open(raised, 0, 0, false, true)
+    assert r_on.count == r_off.count
+    for m in 0..r_off.count { assert r_on.to[m] == r_off.to[m] }
+    // Short stack clamps cleanly to legal range and deduplicates.
+    let short = svan.poker.Table.deal([55i32, 2000i32, 2000i32], [0i32, 10i32, 20i32], 0, 20)
+    let on_short = Thought.open(short, 0, 0, false, true)
+    assert on_short.count == 5
+    assert on_short.to[2] == 40 && on_short.to[3] == 50 && on_short.to[4] == 55
+}

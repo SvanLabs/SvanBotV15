@@ -25,6 +25,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_JOBS="${SVAN_BLOOD_JOBS:-${BLOOD_JOBS:-4}}"
+export BLOOD_THREADS="${SVAN_BLOOD_THREADS:-${BLOOD_THREADS:-4}}"
+if [ "${SVAN_SERIAL_HELD:-0}" != "1" ] && [ -x tools/serial.sh ]; then
+    exec tools/serial.sh "$0" "$@"
+fi
 
 HANDS="${1:-${HANDS:-data/hands.jsonl}}"
 MODELS="${2:-${MODELS:-models}}"
@@ -105,10 +110,9 @@ blood run --release svan.sim.forecast.main -- "$HANDS" "$MODELS" "$BACKUP_DIR" 2
 # 4. Optional svan.sim.truth evaluation when a decisions log is provided.
 if [ -n "$DECISIONS" ]; then
     [ -f "$DECISIONS" ] || die "decisions log not found: $DECISIONS"
-    # shellcheck disable=SC2086
-    echo "Running: blood run --release svan.sim.truth.main -- $HANDS $DECISIONS $BOT_NAMES"
-    # shellcheck disable=SC2086
-    blood run --release svan.sim.truth.main -- "$HANDS" "$DECISIONS" $BOT_NAMES 2>&1 | tee "$TRUTH_LOG"
+    read -r -a bot_arr <<< "$BOT_NAMES"
+    echo "Running: blood run --release svan.sim.truth.main -- $HANDS $DECISIONS ${bot_arr[*]}"
+    blood run --release svan.sim.truth.main -- "$HANDS" "$DECISIONS" "${bot_arr[@]}" 2>&1 | tee "$TRUTH_LOG"
 fi
 
 # 5. Write timestamped markdown summary report.

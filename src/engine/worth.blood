@@ -27,12 +27,15 @@ fn ending(s: Scene, g: Game, looks: [[f32; 19]; 6], out: u64, pos_fix: bool) -> 
     let first = on.t.actor
     on.t.actor = s.hero
     let x = inputs(on, view, company(on.t, looks, s.hero), pos_fix)
-    // How many act before us from now on.
+    // How many act before us from now on. When everyone is all-in the next street has no actor and
+    // `first` is the n sentinel: never count seat n (its bit is always clear, so can_act would lie).
     let i = first
     let before: f32 = 0.0
-    while i != s.hero {
-        if on.t.can_act(i) { before += 1.0 }
-        i = (i + 1) % on.t.n
+    if first < on.t.n {
+        while i != s.hero {
+            if on.t.can_act(i) { before += 1.0 }
+            i = (i + 1) % on.t.n
+        }
     }
     x[28] = before * 0.25
     x[29] = if on.t.can_act(s.hero) { 1.0 } else { 0.0 }
@@ -198,7 +201,7 @@ pub fn Brain.endings_with(b: Brain, k: Track, hand: u64, effort: Effort, seed: u
     let sums = b.sums(k, mine)
     let scene = Scene { hero, hand, start: k.g.clone(), push: k.push.clone(), outs: [], voice: ALL, ctxs: k.ctxs }
     for _ in 0..effort.boards { scene.outs.push(b.runout(k, mine, true, effort.runs, mut rng, atlas, raw)) }
-    let t = Thought.open(k.g.t, 0, b.reach, b.clamp_min)
+    let t = Thought.open(k.g.t, 0, b.reach, b.clamp_min, b.pf_bb_sizes)
     let tree = Tree.new()
     let roots: [u32; 11] = [NOWHERE; 11]
     for x in 0..effort.samples {
@@ -243,7 +246,7 @@ fn Ends.chips(mut e: Ends, worth: Policy, b: Brain, s: Scene, g: Game, looks: [[
 
 /// `Brain.think` for a flop or turn, stopping where the betting of this street is over: there `worth` says what comes.
 pub fn Brain.think_short_with(b: Brain, worth: Policy, k: Track, hand: u64, samples: u64, seed: u64, atlas: AtlasIndex, raw: [u8]) -> Thought {
-    let t = Thought.open(k.g.t, 0, b.reach, b.clamp_min)
+    let t = Thought.open(k.g.t, 0, b.reach, b.clamp_min, b.pf_bb_sizes)
     let .Some(own) = b.own else { return t }
     let rng = svan.poker.Rng.new(seed)
     let hero = k.g.t.actor

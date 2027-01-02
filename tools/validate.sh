@@ -39,6 +39,11 @@ trap 'exit 143' TERM
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood); export BLOOD_TOOLCHAIN
+export BLOOD_JOBS="${SVAN_BLOOD_JOBS:-${BLOOD_JOBS:-4}}"
+export BLOOD_THREADS="${SVAN_BLOOD_THREADS:-${BLOOD_THREADS:-4}}"
+if [ "${SVAN_SERIAL_HELD:-0}" != "1" ] && [ -x tools/serial.sh ]; then
+    exec tools/serial.sh "$0" "$@"
+fi
 keep=0; [ "${1:-}" = --keep ] && { keep=1; shift; }
 hands=${1:-data/hands.jsonl}
 base=tools/validate.baseline
@@ -79,7 +84,7 @@ for p in "svan.main svan" "svan.web.main svan-web" "svan.update.main svan-update
          "svan.sim.checks.main v-checks" "svan.sim.compare.main v-compare" "svan.sim.pace.main v-pace" "svan.solve.speed.main v-solve" \
          "svan.sim.referee.main v-referee" "svan.sim.fulldisk.main v-full" "svan.sim.equitycheck.main v-equitycheck" \
          "svan.sim.nets.main v-nets" "svan.sim.ops.main v-ops" "svan.sim.dailyreport.main v-dailyreport" \
-         "svan.sim.lab.main v-lab"; do
+         "svan.sim.lab.main v-lab" "svan.sim.potcheck.main v-potcheck"; do
     set -- $p; run "build-$2" blood build --release "$1" -o "target/$2" || exit 1
 done
 ok "all programs build"
@@ -91,6 +96,7 @@ number tests_passed "$(sed -n 's/.* passed=\([0-9]*\).*/\1/p' "$log/tests.log" |
 number tests_not_passed "$(sed -n 's/.* failed=\([0-9]*\) skipped=\([0-9]*\) refused=\([0-9]*\).*/\1 \2 \3/p' "$log/tests.log" | tail -1 | awk '{print $1+$2+$3}')" same
 run bot-check target/svan --check && ok "the bot plays a spot by itself"
 run web-check env SVAN_PAGE=src/web/page target/svan-web --check && ok "the page is whole"
+run web-assets python3 -I tools/web_assets_check.py && ok "every web asset is served and linked"
 if command -v node >/dev/null; then
     run page-check node tools/page_check.mjs && ok "the page lets no stranger's text become HTML"
     said=$(node tools/browser_check.mjs 2>&1) && ok "every page in a browser: $said" || fail "the pages in a browser: $(echo "$said" | head -5)"
@@ -109,6 +115,7 @@ run daily-equiv python3 -I tools/dailyreport_equiv_test.py target/v-dailyreport 
 
 # Cards, betting rules and side pots against a second opinion that shares no code with ours.
 run referee tools/referee.py target/v-referee 100000 && ok "the referee agrees: $(grep -c " 0 wrong" "$log/referee.log") of 2 parts"
+run pot-oracle python3 -I tools/pot_oracle_check.py target/v-potcheck 100000 && ok "the payout oracle agrees on adversarial profiles"
 run equitycheck tools/equity_referee.py target/v-equitycheck && ok "the equity differential verifier agrees"
 # The players of the field tests stand on the same referee.
 run field tools/independent_field.py check && ok "the field tests' own players keep the rules"
@@ -118,14 +125,10 @@ run orders env ORDERS=4 blood test --release --show-output -k "every order of" &
 # A full disk may cost lines, never damage one.
 tools/full_disk.sh target/v-full >"$log/full.log" 2>&1; case $? in 0) ok "a full disk: $(tail -1 "$log/full.log")" ;; 3) warn "a full disk was not tried: $(tail -1 "$log/full.log")" ;; *) fail "a full disk: $(tail -1 "$log/full.log")" ;; esac
 
-# The real program at five tables of a venue of our own: rubbish at one table, and lines cut in the middle of answers.
-tools/pretend_venue.py target/svan cut 75 >"$log/cut.log" 2>&1 & cut=$!
-tools/pretend_venue.py target/svan kill 90 >"$log/kill.log" 2>&1 & kill_pid=$!
+# The real program at five tables of a venue of our own, run strictly one at a time.
 run rubbish tools/pretend_venue.py target/svan rubbish 40 && ok "rubbish at one table, the others play on: $(sed -n 's/.*hands in all: //p' "$log/rubbish.log") hands"
-wait "$cut" && ok "lines cut in the middle of an answer: every turn answered once" || fail "lines cut in the middle of an answer: $(grep FAULT "$log/cut.log" | head -1)"
-cut=
-wait "$kill_pid" && ok "killed in the middle of a hand: every turn answered once, every whole hand logged once" || fail "killed in the middle of a hand: $(grep FAULT "$log/kill.log" | head -1)"
-kill_pid=
+tools/pretend_venue.py target/svan cut 75 >"$log/cut.log" 2>&1 && ok "lines cut in the middle of an answer: every turn answered once" || fail "lines cut in the middle of an answer: $(grep FAULT "$log/cut.log" | head -1)"
+tools/pretend_venue.py target/svan kill 90 >"$log/kill.log" 2>&1 && ok "killed in the middle of a hand: every turn answered once, every whole hand logged once" || fail "killed in the middle of a hand: $(grep FAULT "$log/kill.log" | head -1)"
 
 if [ -s "$hands" ]; then
     echo "== the same answers as before, on $hands"
@@ -172,7 +175,8 @@ perf_json_val() {
     python3 - "$1" "$2" "$3" <<'PY'
 import json, sys
 path, kind, key = sys.argv[1], sys.argv[2], sys.argv[3]
-d = json.load(open(path))
+with open(path, encoding="utf-8") as f:
+    d = json.load(f)
 if not d.get("ok"):
     sys.exit(1)
 if kind == "alloc":
@@ -215,7 +219,7 @@ if run perf-pace-static blood profile --release --static --limit 100 --format=js
 fi
 
 echo "== documents and services"
-missing=$(grep -rhoE 'svan(\.[a-z]+)+\.main\b' README.md docs/*.md | sort -u | while read -r m; do
+missing=$(find docs -name '*.md' -print0 | xargs -0 grep -rhoE 'svan(\.[a-z]+)+\.main\b' README.md | sort -u | while read -r m; do
     f=src/$(echo "${m#svan.}" | sed 's/\.main$//; s,\.,/,g'); [ "$m" = svan.main ] || [ -f "$f.blood" ] || [ -f "$f/main.blood" ] || echo "$m"; done)
 [ -z "$missing" ] && ok "every program the documents name exists" || fail "named in the documents but gone: $missing"
 said=$(tools/api_check.py) && ok "$said" || fail "$said"

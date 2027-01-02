@@ -40,10 +40,15 @@ const full = {
   trend: { points: Array.from({ length: 60 }, (_, i) => ({ at: now - (60 - i) * 6e5, turns: 90, safe: 0, usual: 200 + i, slow: 900 + 9 * i, slowest: 1500, hands: 60, used: 3500, free: 20000 - 9 * i, logs: 9 + i / 20 | 0, busy: 40, bots: 3 })) },
   doors: { since: 0, doors: [{ at: now - H, what: "wrong key", by: "Fox" }, { at: now, what: "in", by: "Fox on a phone" }], incidents: [{ kind: "bot Duck", what: "Duck is not connected", from: now - H, until: 0, seen: false }, { kind: "slow", what: "An answer took 21 seconds", from: now - 9 * H, until: now - 8 * H, seen: true }] },
   lab: { at: now, knowledge: { at: now, decisions: 900, rows: [["turn, more than the pot", 533, 500, 1203, 789, 153, 151, 80, "less than said"], ["limp", 90, 90, 20, 31, 50, 50, 4, ""]], recent: { days: 3, decisions: 0, rows: [] } }, nets: [["policy.net", "ab12", "Opponents", "2026-12-28", "Hands", "28", "1"]], experiments: [{ date: "2026-12-28", name: "Bigger", idea: "More is better", test: "A match", result: "-51 ± 86", verdict: "dropped", note: "No gain" }, { date: "2026-12-28", name: "Six", idea: "More opinions", test: "A match", result: "+626 ± 214", verdict: "kept", note: "" }], gates: [{ name: "5 Strategy", state: "not verified", why: "Games are missing" }, { name: "Data", state: "pass", why: "Checked each night" }] },
+  experiments: [
+    { id: "oppv2-combo-300s", name: "oppv2-combo-300s", date: "2027-01-01", idea: "Opponent Intelligence V2 + exploit controller + bluff dampener", status: "passed", verdict: "kept", delta: 1938.79, ci: [904.27, 2973.32], links: { evidence: "docs/experiments/evidence/tkt0294-combo-300s.json" } },
+    { id: "dyn-size-confirm", name: "dyn-size-confirm", date: "2027-01-01", idea: "Dynamic bet sizing confirmation on 12k fresh tables", status: "failed", verdict: "dropped", delta: -7.3, ci: [-19.7, 5.2], links: { evidence: "docs/experiments/evidence/dyn-size.txt" } },
+    { id: "fresh66k-c64-3k", name: "fresh66k-c64-3k", date: "2027-01-01", idea: "Fresh 68.5k-hand full-EM 6-net pack", status: "unproven", verdict: "unproven", delta: 9.43, ci: [-22.93, 41.79], links: { evidence: "docs/experiments/evidence/tkt0294-fresh66k-c64-3k.txt" } },
+  ],
   fixes: { at: now, prompts: [{ id: "leak:turn more than the pot", kind: "leak", title: "Leak: turn, more than the pot", problem: "Spot 'turn, more than the pot' is marked 'less than said': what the bot said a decision would bring is above what actually came.", evidence: "533 decisions in 500 hands; said 1203 chips, came 789 ± 153; gap -414 ± 151 (95% intervals).", files: ["src/engine/search.blood", "src/engine/track.blood", "src/engine/game.blood", "docs/engineering/EV_SIZING_PROTOCOL.md"], prompt: "Problem: ...", timestamp: now }, { id: "do-not-retry:Bigger", kind: "experiment", title: "Do not retry: Bigger", problem: "Experiment 'Bigger' was dropped: do not retry it as-is.", evidence: "idea: More is better; result: -51 ± 86; verdict: dropped; note: No gain", files: ["src/engine/search.blood", "src/engine/track.blood", "src/engine/game.blood"], prompt: "Problem: ...", timestamp: now }] },
   player: { name: "Ada", ours: false, rank: rank(2, "Ada"), profile: null, field: null },
 };
-const none = { ...full, state: { ...full.state, bots: [], season: null, race: { names: [], points: [] }, rivals: [], ops: {}, version: { ...version, live: "", ready: "", kept: [], log: [] } }, hands: { more: false, hands: [] }, stats: { at: 0, unknown: 0, bad: 0, undated: 0, rows: [] }, health: null, trend: { points: [] }, doors: { since: 0, doors: [], incidents: [] }, lab: null };
+const none = { ...full, state: { ...full.state, bots: [], season: null, race: { names: [], points: [] }, rivals: [], ops: {}, version: { ...version, live: "", ready: "", kept: [], log: [] } }, hands: { more: false, hands: [] }, stats: { at: 0, unknown: 0, bad: 0, undated: 0, rows: [] }, health: null, trend: { points: [] }, doors: { since: 0, doors: [], incidents: [] }, lab: null, experiments: [] };
 const old = { ...full, state: { ...full.state, now, bots: full.state.bots.map(b => ({ ...b, at: now - 9e5, state: "offline", seats: [] })) }, health: { ...full.health, at: now - 3 * H } };
 const guest = { ...full, state: { ...full.state, owner: false, until: 0, rivals: [], ops: {}, bots: full.state.bots.map(b => ({ ...b, hole: "", think: null, read: null })) }, closed: true };
 const kinds = { full, none, old, guest, broken: { ...full, fails: true } };
@@ -70,17 +75,31 @@ async function site(kind) {
 
 // ---- the browser
 const wait = ms => new Promise(done => setTimeout(done, ms)), home = mkdtempSync(join(tmpdir(), "svan-browser-"));
-// Two browsers: one draws as most do without a graphics card, the other has WebGL in software, which is slow, for the core alone.
-const browsers = [];
-async function cleanup() {
-  for (const b of browsers) { b.removeAllListeners("exit"); b.kill(); }
+// Two kinds of browser run one at a time: plain draws as most do without a graphics card, deep has WebGL in software, which is slow, for the core alone.
+const browsers = new Map();
+async function stop(port) {
+  const b = browsers.get(port);
+  if (!b) return;
+  browsers.delete(port);
+  b.removeAllListeners("exit");
+  b.kill();
   await wait(100);
+}
+async function cleanup() {
+  for (const port of [...browsers.keys()]) await stop(port);
   rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 }
 async function launch(name, ...flags) {
-  const browser = spawn(program, ["--remote-debugging-port=0", "--no-sandbox", ...flags, "--hide-scrollbars", "--no-first-run", `--user-data-dir=${join(home, name)}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-  browsers.push(browser);
-  return new Promise((done, fail) => { let said = ""; browser.stderr.on("data", d => { said += d; const m = said.match(/ws:\/\/127\.0\.0\.1:(\d+)/); if (m) done(m[1]); }); browser.on("exit", () => fail(new Error("the browser did not start: " + said.slice(-300)))); });
+  const browser = spawn(program, ["--remote-debugging-port=0", "--no-sandbox", "--renderer-process-limit=2", ...flags, "--hide-scrollbars", "--no-first-run", `--user-data-dir=${join(home, name)}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+  return new Promise((done, fail) => {
+    let said = "";
+    browser.stderr.on("data", d => {
+      said += d;
+      const m = said.match(/ws:\/\/127\.0\.0\.1:(\d+)/);
+      if (m) { browsers.set(m[1], browser); done(m[1]); }
+    });
+    browser.on("exit", () => fail(new Error("the browser did not start: " + said.slice(-300))));
+  });
 }
 const faults = [];
 async function tab(port) {
@@ -137,7 +156,7 @@ let looked = 0, slowest = 0; const worst = { paint: 0, jumped: 0 };
 const lanes = [["full", "desk"], ["full", "tablet"], ["full", "laptop"], ["full", "phone"], ["full", "desk", "day"], ["full", "phone", "contrast"], ["none", "phone"], ["old", "phone"], ["guest", "phone"], ["broken", "phone", "day"]];
 let code = 0;
 try {
-const plain = await launch("plain");
+let plain = await launch("plain");
 async function lane([who, size, theme = "night"]) {
   const t = await tab(plain), base = await site(kinds[who]), [width, height] = sizes[size];
   await t.cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: size === "phone" });
@@ -181,8 +200,6 @@ async function lane([who, size, theme = "night"]) {
     }
   }
 }
-// A computer that draws slowly gets fewer pixels, then a still picture. Software 3D is slow enough to show it.
-const deep = await launch("deep", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist");
 // From a press until the browser has painted the answer, on every page and for the heaviest buttons. Under 200 ms counts as good.
 let answer = 0, slowest_press = "";
 async function presses() {
@@ -214,16 +231,29 @@ async function presses() {
   if (short) faults.push("the header overflows at 900 px: " + short);
 }
 async function slow() {
-  const t = await tab(deep), base = await site(full), grades = [];
-  await t.cdp("Emulation.setDeviceMetricsOverride", { width: 2200, height: 1400, deviceScaleFactor: 2, mobile: false });
-  // Every frame comes late, so the steps down don't depend on how fast the computer that checks is.
-  await t.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `const soon = requestAnimationFrame.bind(window); window.requestAnimationFrame = f => setTimeout(() => soon(f), 60);` });
-  await t.cdp("Page.navigate", { url: `${base}/?slow#home` });
-  for (let i = 0; i < 900 && grades.at(-1) !== "light"; i++) { await wait(60); const g = await t.js(`typeof Core === "undefined" ? "" : Core.facts().grade`).catch(() => ""); if (g && g !== grades.at(-1)) grades.push(g); }
-  if (grades.join() !== "max,balanced,light") faults.push(`a slow computer goes ${grades.join(", ")} instead of max, balanced, light`);
-  else if (await t.js(`Core.facts().drawn`) !== "still") faults.push("the last step is no still picture");
+  // A computer that draws slowly gets fewer pixels, then a still picture. Software 3D is slow enough to show it.
+  const deep = await launch("deep", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist");
+  try {
+    const t = await tab(deep), base = await site(full), grades = [];
+    await t.cdp("Emulation.setDeviceMetricsOverride", { width: 2200, height: 1400, deviceScaleFactor: 2, mobile: false });
+    // Every frame comes late, so the steps down don't depend on how fast the computer that checks is.
+    await t.cdp("Page.addScriptToEvaluateOnNewDocument", { source: `const soon = requestAnimationFrame.bind(window); window.requestAnimationFrame = f => setTimeout(() => soon(f), 60);` });
+    await t.cdp("Page.navigate", { url: `${base}/?slow#home` });
+    for (let i = 0; i < 900 && grades.at(-1) !== "light"; i++) { await wait(60); const g = await t.js(`typeof Core === "undefined" ? "" : Core.facts().grade`).catch(() => ""); if (g && g !== grades.at(-1)) grades.push(g); }
+    if (grades.join() !== "max,balanced,light") faults.push(`a slow computer goes ${grades.join(", ")} instead of max, balanced, light`);
+    else if (await t.js(`Core.facts().drawn`) !== "still") faults.push("the last step is no still picture");
+  } finally {
+    await stop(deep);
+  }
 }
-await Promise.all([...lanes.map(lane), slow()]);
+const maxLanes = Math.max(1, Number(process.env.BROWSER_LANES || 2));
+const queue = [...lanes];
+await Promise.all(Array.from({ length: Math.min(maxLanes, queue.length) }, async () => {
+  while (queue.length) await lane(queue.shift());
+}));
+await stop(plain);
+await slow();
+plain = await launch("plain-2");
 await presses();
 // Each Updates entry opens its changelog in a window; the button and Escape both close it.
 {
@@ -252,6 +282,8 @@ await presses();
 }
 if (process.env.TIMES) console.log("lanes done after", Math.round(performance.now()), "ms");
 
+await stop(plain);
+const deep = await launch("deep-2", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist");
 const t = await tab(deep), base = await site(full);
 await t.cdp("Emulation.setDeviceMetricsOverride", { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
 // The core on Home: drawn in 3D, moving, told of the table, still when nobody looks or when motion is off.

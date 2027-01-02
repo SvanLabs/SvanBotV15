@@ -1,0 +1,83 @@
+/// Pot-geometry and foundational poker-math primitives:
+/// - SPR & k-street geometric all-in sizing (`spr`, `geometric_fraction`)
+/// - Game-theoretic defense & bluff-to-value ratios (`mdf`, `alpha_bluff`)
+/// - Rake-adjusted pot odds (`rake_pot_odds`)
+/// - Ganzfried–Sandholm (IJCAI 2013) pseudo-harmonic action translation (`pseudo_harmonic`)
+/// - Bayesian Beta-Binomial shrinkage (`beta_shrink`)
+/// Pure, zero-allocation, deterministic helpers.
+namespace svan.engine
+
+/// Stack-to-Pot Ratio (`eff_stack / pot`). Returns `0.0` for non-positive or non-finite inputs.
+pub fn spr(eff_stack: f32, pot: f32) -> f32 {
+    if !std.f32.is_finite(eff_stack) || !std.f32.is_finite(pot) || eff_stack <= 0.0 || pot <= 0.0 {
+        return 0.0
+    }
+    eff_stack / pot
+}
+
+/// Exact geometric bet fraction (as a multiple of pot) that gets `eff_stack` all-in evenly
+/// across `streets_left` streets (`1` river, `2` turn, `3` flop):
+/// `g = 0.5 * ((1 + 2 * SPR)^(1 / k) - 1)`.
+pub fn geometric_fraction(eff_stack: f32, pot: f32, streets_left: u64) -> f32 {
+    if streets_left == 0 { return 0.0 }
+    let s = spr(eff_stack, pot)
+    if s <= 0.0 { return 0.0 }
+    if streets_left == 1 { return s }
+    if streets_left == 2 { return 0.5 * (std.f32.sqrt(1.0 + 2.0 * s) - 1.0) }
+    let k = streets_left.to_f64()
+    let growth = std.f64.exp(std.f64.ln(1.0 + 2.0 * s.to_f64()) / k)
+    (0.5 * (growth - 1.0)).to_f32()
+}
+
+/// Minimum Defense Frequency (`pot / (pot + bet)`). Defending below MDF makes zero-equity
+/// bluffs immediately profitable for the bettor.
+pub fn mdf(bet: f32, pot: f32) -> f32 {
+    if !std.f32.is_finite(bet) || !std.f32.is_finite(pot) || pot <= 0.0 { return 0.0 }
+    if bet <= 0.0 { return 1.0 }
+    std.f32.clamp(pot / (pot + bet), 0.0, 1.0)
+}
+
+/// Alpha / optimal bluff-to-value ratio (`bet / (pot + bet)`). Equals `1 - mdf(bet, pot)`
+/// and gives the fold frequency required for a pure bluff of size `bet` to break even.
+pub fn alpha_bluff(bet: f32, pot: f32) -> f32 {
+    if !std.f32.is_finite(bet) || !std.f32.is_finite(pot) || bet <= 0.0 { return 0.0 }
+    if pot <= 0.0 { return 1.0 }
+    std.f32.clamp(bet / (pot + bet), 0.0, 1.0)
+}
+
+/// Rake-adjusted pot odds (`call / (max(pot - min(pot*rake_rate, rake_cap), 0) + call)`).
+/// Set `rake_rate = 0.0` for zero-rake tables to recover standard raw pot odds.
+pub fn rake_pot_odds(call: f32, pot: f32, rake_rate: f32, rake_cap: f32) -> f32 {
+    if !std.f32.is_finite(call) || !std.f32.is_finite(pot) || call <= 0.0 { return 0.0 }
+    let r = if std.f32.is_finite(rake_rate) && rake_rate > 0.0 { std.f32.clamp(rake_rate, 0.0, 0.5) } else { 0.0 }
+    let proj_pot = std.f32.max(pot, 0.0) + call
+    let raw_rake = proj_pot * r
+    let rake = if std.f32.is_finite(rake_cap) && rake_cap > 0.0 { std.f32.min(raw_rake, rake_cap) } else { raw_rake }
+    let eff_pot = std.f32.max(pot - rake, 0.0)
+    let denom = eff_pot + call
+    if denom <= 0.0 { 1.0 } else { std.f32.clamp(call / denom, 0.0, 1.0) }
+}
+
+/// Ganzfried–Sandholm (IJCAI 2013) pseudo-harmonic mapping probability assigned to lower
+/// abstracted bet size `a` when translating an off-tree bet `x` between `a` and `b` (`a <= x <= b`):
+/// `f(x) = ((b - x) * (1 + a)) / ((b - a) * (1 + x))`.
+pub fn pseudo_harmonic(x: f32, a: f32, b: f32) -> f32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(a) || !std.f32.is_finite(b) { return 1.0 }
+    if x <= a { return 1.0 }
+    if x >= b || b <= a { return 0.0 }
+    let num = (b - x) * (1.0 + a)
+    let den = (b - a) * (1.0 + x)
+    if den <= 0.0 { 0.0 } else { std.f32.clamp(num / den, 0.0, 1.0) }
+}
+
+/// Bayesian Beta-Binomial posterior mean shrinkage estimator:
+/// `(alpha0 * prior + hits) / (alpha0 + n)`.
+/// Smoothly anchors low-sample opponent frequencies to `prior` with equivalent sample size `alpha0`.
+pub fn beta_shrink(prior: f32, alpha0: f32, hits: f32, n: f32) -> f32 {
+    let p = if std.f32.is_finite(prior) { std.f32.clamp(prior, 0.0, 1.0) } else { 0.5 }
+    let a = if std.f32.is_finite(alpha0) && alpha0 > 0.0 { alpha0 } else { 0.0 }
+    let nn = if std.f32.is_finite(n) && n > 0.0 { n } else { 0.0 }
+    let h = if std.f32.is_finite(hits) && hits > 0.0 { std.f32.min(hits, nn) } else { 0.0 }
+    let den = a + nn
+    if den <= 0.0 { p } else { std.f32.clamp((a * p + h) / den, 0.0, 1.0) }
+}
