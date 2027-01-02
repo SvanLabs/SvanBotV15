@@ -109,16 +109,56 @@ def detect(hands):
     return clamp(adj, -30.0, 30.0)
 
 
+OURS = {"svanbotv15", "svanbotv14", "sursvan", "suragunnar", "svanar", "svanism"}
+# Same boundary as src/sim/train.blood: a unix-ms timestamp is above 1e11, seconds below.
+MS_CUTOFF = 100_000_000_000
+
+
+def time_ms(t):
+    """Logged `t` is Unix milliseconds today; the older/private transformed corpus used seconds."""
+    t = int(t or 0)
+    return t if t > MS_CUTOFF else t * 1000
+
+
+def pot_of(d):
+    """Final pot = blind posts (deal.seats[3]) + every chip added by the action log.
+    The writer (src/client/history.blood) emits no top-level `pot`."""
+    pot = int(d.get("pot") or 0)
+    if pot > 0:
+        return pot
+    try:
+        pot = sum(int(s[3] or 0) for s in d["deal"]["seats"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        pot = 0
+    for a in d.get("a") or []:
+        try:
+            pot += int(a[2] or 0)
+        except (IndexError, TypeError, ValueError):
+            continue
+    return pot
+
+
+def hero_seat(d, ours):
+    """Seat index of the logging bot: an explicit deal.hero (transformed corpora), else the
+    unique seat whose name is one of ours (the tools/leak_check.py convention)."""
+    hero = d.get("deal", {}).get("hero")
+    if hero is not None:
+        return hero
+    matches = [s[0] for s in d.get("deal", {}).get("seats", [])
+               if len(s) > 1 and str(s[1]).lower() in ours]
+    return matches[0] if len(matches) == 1 else None
+
+
 def hand_record(d):
     acts = d.get("a") or []
     raises = sum(1 for a in acts if len(a) >= 2 and a[1] == "r")
     players = len(d["deal"]["seats"])
     return {
-        "pot": int(d.get("pot") or 0),
+        "pot": pot_of(d),
         "net": int(d.get("net") or 0),
         "raises": raises,
         "players": players,
-        "at_ms": int(d.get("t") or 0) * 1000,
+        "at_ms": time_ms(d.get("t")),
     }
 
 
@@ -132,32 +172,49 @@ def mean_ci(xs):
     return m, se, m - 1.96 * se, m + 1.96 * se
 
 
-def load(path):
+def load(path, ours=OURS):
     rows = []
+    skipped_hero = 0
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
                 d = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(d, dict):
+                continue
             if "deal" not in d or "net" not in d or "t" not in d or "a" not in d:
                 continue
-            hero = d["deal"].get("hero")
-            if hero is None:
+            seat = hero_seat(d, ours)
+            if seat is None:
+                skipped_hero += 1
                 continue
             name = ""
             for s in d["deal"]["seats"]:
-                if s[0] == hero:
+                if s[0] == seat:
                     name = s[1]
-            rows.append((int(d["t"]), name, d))
+            rows.append((time_ms(d["t"]), name, d))
     rows.sort(key=lambda r: (r[0], r[1]))
+    if not rows and skipped_hero:
+        print(f"regime_gate: skipped {skipped_hero} hand(s): no deal.hero and no unique seat "
+              f"named one of {sorted(ours)}; pass --ours=NAME or set REGIME_OURS", file=sys.stderr)
     return rows
 
 
 def main():
+    ours = set(OURS)
+    ours.update(x.strip().lower()
+                for x in os.environ.get("REGIME_OURS", "").split(",") if x.strip())
+    for a in sys.argv[1:]:
+        if a.startswith("--ours="):
+            ours.update(x.strip().lower() for x in a.split("=", 1)[1].split(",") if x.strip())
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     path = args[0] if args else os.environ.get("SVAN_HANDS", "data/hands.jsonl")
-    rows = load(path)
+    rows = load(path, ours)
+    if not rows:
+        print("regime_gate: no usable hands (need deal/a/net/t and an identifiable hero)",
+              file=sys.stderr)
+        return 2
     prior = {}
     pos, neg = [], []
     by_hero = {}

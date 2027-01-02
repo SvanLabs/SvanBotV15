@@ -6,7 +6,9 @@ const Sound = (() => {
   const on = () => look_.now.sound === "on";
   function tone(steps) {
     if (!on() || document.hidden) return;
-    air ??= new AudioContext();
+    if (!air) {
+      try { air = new AudioContext(); } catch { return; }
+    }
     if (air.state === "suspended") air.resume().catch(() => {});
     const loud = air.createGain(); loud.gain.value = look_.volume() * .25; loud.connect(air.destination);
     steps.forEach(([pitch, at, length]) => {

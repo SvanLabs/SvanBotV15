@@ -583,22 +583,25 @@ pub fn play_aivat_with(b: svan.engine.Brain, field: svan.engine.Brain, s: Setup,
     ((k.g.t.stack[s.hero] + k.g.t.payout(value)[s.hero] - start).to_f64() - adj).to_f32()
 }
 
-/// Mean, its standard error, and the mean with results over 3,000 chips cut off.
+/// Mean, its unbiased sample standard error, and the mean with results over 3,000 chips cut off.
 pub fn sum_up(v: [f32]) -> (f32, f32, f32) {
     if v.is_empty() { return (0.0, 0.0, 0.0) }
     let sum: f64 = 0.0
-    let square: f64 = 0.0
     let cut: f64 = 0.0
     for x in v {
         let y = x.to_f64()
         sum += y
-        square += y * y
         cut += std.f64.min(std.f64.max(y, -3000.0), 3000.0)
     }
     let n = v.len().to_f64()
     let mean = sum / n
-    let variance = std.f64.max(square / n - mean * mean, 0.0)
-    (mean.to_f32(), std.f64.sqrt(variance / n).to_f32(), (cut / n).to_f32())
+    if v.len() < 2 { return (mean.to_f32(), 0.0, (cut / n).to_f32()) }
+    let spread: f64 = 0.0
+    for x in v {
+        let d = x.to_f64() - mean
+        spread += d * d
+    }
+    (mean.to_f32(), std.f64.sqrt(spread / (n - 1.0) / n).to_f32(), (cut / n).to_f32())
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {

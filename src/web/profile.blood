@@ -105,6 +105,50 @@ struct Dossier {
     field: Profile,
 }
 
+/// First four fields of `Dossier`, cached per player alongside one shared `field` JSON block.
+@derive(std.Json)
+priv struct DossierHead {
+    name: str,
+    ours: bool,
+    rank: Option<Rank>,
+    profile: Option<Profile>,
+}
+
+const PLR_MAGIC: [u8; 8] = [83, 86, 65, 78, 80, 76, 82, 49] // "SVANPLR1"
+const PLR_HEADER_LEN: u64 = 80
+const PLR_DIR_LEN: u64 = 24
+
+@derive(Copy)
+priv struct PlayersSig {
+    len: u64 = 0,
+    mtime_ns: i64 = 0,
+    ctime_ns: i64 = 0,
+    inode: u64 = 0,
+    dev: u64 = 0,
+    head_hash: u64 = 0,
+    tail_hash: u64 = 0,
+}
+
+priv struct PlrHeader {
+    sig: PlayersSig = PlayersSig {},
+    entry_count: u64 = 0,
+    field_len: u64 = 0,
+}
+
+@derive(Copy)
+priv struct PlrDir {
+    key_hash: u64 = 0,
+    rec_offset: u64 = 0,
+    key_len: u32 = 0,
+    head_len: u32 = 0,
+}
+
+priv struct PlrEntry {
+    key_hash: u64,
+    key: str,
+    head_json: str,
+}
+
 pub fn Profile.add(mut a: Profile, b: Profile) {
     a.hands += b.hands
     a.plays += b.plays
@@ -198,14 +242,190 @@ pub fn usual(people: Map<str, Profile>, ours: Vec<str>) -> Profile {
     all
 }
 
-/// What we know about `name`. `None` when we never met and the leaderboard has no such player.
-fn dossier(data: str, name: str) -> Option<str> needs { std.sys.Fs } {
-    if name.is_empty() || name.len() > 256 { return .None }
-    let people = try { std.json.decode<People>(std.sys.Fs.read_text("$data/web/players.json")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return .None }
-    let key = std.text.lower(name)
+priv fn players_sig(path: str) -> Option<PlayersSig> needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    let (hh, th) = file_head_tail_hash(fd, st.len)?
+    .Some(PlayersSig {
+        len: st.len,
+        mtime_ns: st.modified.ns,
+        ctime_ns: st.changed.ns,
+        inode: st.inode,
+        dev: st.dev,
+        head_hash: hh,
+        tail_hash: th,
+    })
+}
+
+priv fn sig_matches(a: PlayersSig, b: PlayersSig) -> bool {
+    if a.len != b.len || a.mtime_ns != b.mtime_ns || a.ctime_ns != b.ctime_ns { return false }
+    if a.head_hash != b.head_hash || a.tail_hash != b.tail_hash { return false }
+    if a.inode != 0 && b.inode != 0 && (a.inode != b.inode || a.dev != b.dev) { return false }
+    true
+}
+
+priv fn decode_plr_header(raw: [u8]) -> Option<PlrHeader> {
+    if raw.len < PLR_HEADER_LEN { return .None }
+    for i in 0u64..8 { if raw[i] != PLR_MAGIC[i] { return .None } }
+    let r = std.bytes.Reader.new(raw[8..PLR_HEADER_LEN])
+    let sig = PlayersSig {
+        len: r.u64_le()?,
+        mtime_ns: r.i64_le()?,
+        ctime_ns: r.i64_le()?,
+        inode: r.u64_le()?,
+        dev: r.u64_le()?,
+        head_hash: r.u64_le()?,
+        tail_hash: r.u64_le()?,
+    }
+    .Some(PlrHeader { sig, entry_count: r.u64_le()?, field_len: r.u64_le()? })
+}
+
+priv fn decode_plr_dir(raw: [u8], at: u64) -> Option<PlrDir> {
+    if at > raw.len || raw.len - at < PLR_DIR_LEN { return .None }
+    let r = std.bytes.Reader.new(raw[at..at + PLR_DIR_LEN])
+    .Some(PlrDir {
+        key_hash: r.u64_le()?,
+        rec_offset: r.u64_le()?,
+        key_len: r.u32_le()?,
+        head_len: r.u32_le()?,
+    })
+}
+
+priv fn lookup_in_pack(raw: [u8], sig: PlayersSig, key: str) -> Option<Option<str>> {
+    let hdr = decode_plr_header(raw)?
+    if !sig_matches(hdr.sig, sig) { return .None }
+    if hdr.field_len > raw.len - PLR_HEADER_LEN { return .None }
+    let dir_off = PLR_HEADER_LEN + hdr.field_len
+    if hdr.entry_count > (raw.len - dir_off) / PLR_DIR_LEN { return .None }
+    let payload_off = dir_off + hdr.entry_count * PLR_DIR_LEN
+    let kb = std.bytes.of_str(key)
+    let want_hash = hash_bytes64(kb.view_of())
+    let lo: u64 = 0
+    let hi = hdr.entry_count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let d = decode_plr_dir(raw, dir_off + mid * PLR_DIR_LEN)?
+        if d.key_hash < want_hash { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < hdr.entry_count {
+        let d = decode_plr_dir(raw, dir_off + lo * PLR_DIR_LEN)?
+        if d.key_hash != want_hash { break }
+        let klen = d.key_len.to_u64()
+        let hlen = d.head_len.to_u64()
+        if d.rec_offset < payload_off || d.rec_offset > raw.len { return .None }
+        if klen > raw.len - d.rec_offset || hlen > raw.len - d.rec_offset - klen { return .None }
+        if klen == kb.len() && std.bytes.cmp(raw[d.rec_offset..d.rec_offset + klen], kb.view_of()) == std.Ordering.Equal {
+            let hs = d.rec_offset + klen
+            let he = hs + hlen
+            if hlen < 2 || raw[he - 1] != 125 { return .None }
+            let head_prefix = std.text.from_utf8_slice(raw[hs..he - 1]) ?? return .None
+            let field_json = std.text.from_utf8_slice(raw[PLR_HEADER_LEN..PLR_HEADER_LEN + hdr.field_len]) ?? return .None
+            return .Some(.Some("$head_prefix,\"field\":$field_json}"))
+        }
+        lo += 1
+    }
+    .Some(.None)
+}
+
+priv fn dossier_from_index(data: str, sig: PlayersSig, key: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    let idx_path = "$data/web/idx/players.idx"
+    let fd: std.os.Fd = std.sys.Fs.open(idx_path, std.sys.OpenHow.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let mapped = try { std.sys.Fs.mmap_ro_fd(fd)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+    let raw = mapped.view_of()
+    if raw.len >= PLR_HEADER_LEN {
+        defer { std.ReadMap.close(move mapped) ?? () }
+        return lookup_in_pack(raw, sig, key)
+    }
+    std.ReadMap.close(move mapped) ?? ()
+    let buf = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(idx_path, mut buf)? } catch { std.sys.IoError { .. } => return .None }
+    lookup_in_pack(buf.view_of(), sig, key)
+}
+
+priv fn build_plr_entry(people: People, key: str) -> PlrEntry {
+    let rank = people.board.lookup(key)
+    let profile = people.players.lookup(key)
+    let shown: str = if rank is .Some(r) { r.name.clone() } else { key.clone() }
+    let head_json = std.json.encode(DossierHead { name: shown, ours: people.ours.contains(key), rank, profile })
+    PlrEntry { key_hash: hash_bytes64(std.bytes.of_str(key).view_of()), key: key.clone(), head_json }
+}
+
+/// Writes `<data>/web/idx/players.idx` keyed by `players.json`'s stat+content signature. Returns false on I/O error.
+fn write_dossier_index(data: str, people: People, sig: PlayersSig) -> bool needs { std.sys.Fs } {
+    if !ensure_idx_dir(data) { return false }
+    let entries: Vec<PlrEntry> = []
+    for i in 0u64..people.players.len() {
+        entries.push(build_plr_entry(people, people.players.keys_view()[i]))
+    }
+    for i in 0u64..people.board.len() {
+        let key = people.board.keys_view()[i]
+        if !people.players.contains(key) { entries.push(build_plr_entry(people, key)) }
+    }
+    entries.sort_by { a, b => a.key_hash.cmp(b.key_hash) }
+    let field_json = std.json.encode(people.field)
+    let payload_off = PLR_HEADER_LEN + field_json.len() + entries.len() * PLR_DIR_LEN
+    let out = std.bytes.Bytes.with_capacity(payload_off + entries.len() * 128)
+    out.push_bytes(PLR_MAGIC)
+    out.push_u64_le(sig.len)
+    out.push_u64_le(sig.mtime_ns.to_u64())
+    out.push_u64_le(sig.ctime_ns.to_u64())
+    out.push_u64_le(sig.inode)
+    out.push_u64_le(sig.dev)
+    out.push_u64_le(sig.head_hash)
+    out.push_u64_le(sig.tail_hash)
+    out.push_u64_le(entries.len())
+    out.push_u64_le(field_json.len())
+    out.push_str(field_json)
+    let cur = payload_off
+    for e in entries {
+        if e.key.len() > 4_294_967_295 || e.head_json.len() > 4_294_967_295 { return false }
+        out.push_u64_le(e.key_hash)
+        out.push_u64_le(cur)
+        out.push_u32_le(e.key.len().to_u32())
+        out.push_u32_le(e.head_json.len().to_u32())
+        cur += e.key.len() + e.head_json.len()
+    }
+    for e in entries {
+        out.push_str(e.key)
+        out.push_str(e.head_json)
+    }
+    try { std.sys.Fs.write_atomic("$data/web/idx/players.idx", out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Refreshes the player dossier index right after `players.json` is written by the keeper.
+fn refresh_dossier_index(data: str, people: People) -> bool needs { std.sys.Fs } {
+    if players_sig("$data/web/players.json") is .Some(sig) {
+        return write_dossier_index(data, people, sig)
+    }
+    false
+}
+
+priv fn dossier_from_people(people: People, key: str) -> Option<str> {
     let rank = people.board.lookup(key)
     let profile = people.players.lookup(key)
     if rank.is_none() && profile.is_none() { return .None }
     let shown: str = if rank is .Some(r) { r.name.clone() } else { key.clone() }
-    .Some(std.json.encode(Dossier { name: shown, ours: people.ours.contains(key), rank, profile, field: people.field }))
+    .Some(std.json.encode(Dossier { name: shown, ours: people.ours.contains(key), rank, profile, field: people.field.clone() }))
+}
+
+/// Uncached reference reader used by tests to assert byte-identical output with the indexed cache.
+priv fn dossier_uncached(data: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || name.len() > 256 { return .None }
+    let people = try { std.json.decode<People>(std.sys.Fs.read_text("$data/web/players.json")?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return .None }
+    dossier_from_people(people, std.text.lower(name))
+}
+
+/// What we know about `name`. `None` when we never met and the leaderboard has no such player.
+/// Serves from the mtime/fingerprint-validated `<data>/web/idx/players.idx` cache on warm clicks.
+fn dossier(data: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || name.len() > 256 { return .None }
+    let path = "$data/web/players.json"
+    let sig = players_sig(path)?
+    let key = std.text.lower(name)
+    if dossier_from_index(data, sig, key) is .Some(cached) { return cached }
+    let people = try { std.json.decode<People>(std.sys.Fs.read_text(path)?)? } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => return .None }
+    write_dossier_index(data, people, sig)
+    dossier_from_people(people, key)
 }

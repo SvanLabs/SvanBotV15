@@ -51,6 +51,28 @@ class ShadowCheckTest(unittest.TestCase):
 
         t_ok = shadow_check.normalize_snapshot(_state(500), 'exp-1', now_s=1_700_000_000 + 48 * 3600)
         self.assertEqual(shadow_check.evaluate_shadow(t0, t_ok, replay={'chal_illegal': 1})['verdict'], 'fail')
+        r_base = shadow_check.evaluate_shadow(t0, t_ok, replay={'base_illegal': 1, 'chal_illegal': 0})
+        self.assertEqual(r_base['verdict'], 'fail')
+        self.assertTrue(any('base_illegal' in r for r in r_base['reasons']))
+
+    def test_null_and_string_fields_do_not_crash(self):
+        raw = {
+            'version': {'live': None, 'phase': None, 'reached': 'bad', 'before': None, 'running_since': True},
+            'paused': False,
+            'bots': [
+                {'bot': f'Bot{i}', 'bank': None, 'hands': 'oops', 'net': False, 'trouble': '', 'at': 'nope'}
+                for i in range(5)
+            ],
+        }
+        snap = shadow_check.normalize_snapshot(raw, 'exp-null', now_s=1_700_000_000)
+        self.assertEqual(len(snap['bots']), 5)
+        self.assertEqual(snap['bots'][0]['hands'], 0)
+        rep = shadow_check.evaluate_shadow(
+            snap, snap,
+            replay={'base_illegal': None, 'chal_illegal': 'bad', 'chal_safe': True, 'base_safe': None, 'chal_latency_ms': {'p99': 'bad'}},
+            min_hours=0.0, min_hands_per_bot=0,
+        )
+        self.assertEqual(rep['verdict'], 'pass')
 
 
 if __name__ == '__main__':

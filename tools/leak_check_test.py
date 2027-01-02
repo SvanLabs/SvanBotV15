@@ -112,6 +112,13 @@ class LeakCheckTest(unittest.TestCase):
             "options": [["check", 0, 0], ["raise 40", 1, 0]],
         }))))
 
+    def test_empty_think_and_bad_types_report_fault_not_crash(self):
+        self.assertTrue(self.faults(decision(think={})))
+        self.assertTrue(self.faults(decision(think=None)))
+        self.assertTrue(self.faults(decision(at=None)))
+        self.assertTrue(self.faults(decision(at="bad")))
+        self.assertTrue(self.faults(decision(players="two")))
+
 
 if __name__ == "__main__":
     unittest.main()

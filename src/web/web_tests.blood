@@ -286,6 +286,46 @@ test "only the owner pauses the bots, not during a trial, and pressing twice cha
     }
 }
 
+test "play will not remove the updater pause mark, but lifts an owner pause" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        provide { Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys") } {
+            let here = "Host: svanbot\r\nOrigin: http://svanbot\r\n"
+            let mine = "$here${signed_in()}\r\n$FORM"
+            std.sys.Fs.write_atomic("$data/web/paused", "paused by updater 123\n")?
+            assert http.call(.Post, "/play", mine, "act=play").status == 409
+            assert svan.client.paused(data)
+            std.sys.Fs.write_atomic("$data/web/paused", "paused\n")?
+            assert http.call(.Post, "/play", mine, "act=play").status == 202
+            assert !svan.client.paused(data)
+        }
+    }
+}
+
+test "the correct owner key signs in while wrong keys are throttled" {
+    provide { std.sys.Host } {
+        let fs = std.r#test.TempDir.with_prefix("web")?
+        defer { std.r#test.TempDir.close(move fs) ?? () }
+        let data = fs.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        provide { std.sys.Clock.Test, Site(data, KEY, assets(), Updates {}, "$data/lab.json", "$data/keys") } {
+            std.sys.Clock.TestControl.advance(std.time.seconds(900))
+            let here = "Host: svanbot\r\nOrigin: http://svanbot\r\n"
+            for i in 0..7 {
+                let want: u16 = if i < 5 { 403 } else { 429 }
+                assert http.call(.Post, "/login", "$here$FORM", "key=wrong").status == want
+            }
+            // The backoff is armed, but the owner's correct key is never locked out by it.
+            let ok = http.call(.Post, "/login", "$here$FORM", "key=$KEY")
+            assert ok.status == 303
+            assert (ok.header("Set-Cookie") ?? "").contains("svan15=")
+        }
+    }
+}
+
 test "signing out everywhere ends older sign-ins, and the log tells who came without telling a key" {
     provide { std.sys.Host } {
         let fs = std.r#test.TempDir.with_prefix("web")?
@@ -298,8 +338,12 @@ test "signing out everywhere ends older sign-ins, and the log tells who came wit
             let mine = "$here${signed_in()}\r\n$FORM"
             assert http.call(.Get, "/api/doors", here).status == 403 && http.call(.Post, "/signout-everywhere", "$here$FORM", "").status == 403
             assert http.call(.Get, "/api/doors", mine).status == 200 && signed_out_at(data) == 0
-            // Wrong keys leave one line, however many there are, and never keep the owner out.
-            for _ in 0..9 { assert http.call(.Post, "/login", "$here$FORM", "key=wrong").status == 403 }
+            // Wrong keys leave one line, trigger 429 backoff after 5 tries, and let the owner in after cooldown.
+            for i in 0..9 {
+                let want: u16 = if i < 5 { 403 } else { 429 }
+                assert http.call(.Post, "/login", "$here$FORM", "key=wrong").status == want
+            }
+            std.sys.Clock.TestControl.advance(std.time.seconds(30))
             assert http.call(.Post, "/login", "$here$FORM", "key=$KEY").status == 303
             // The first is `signed_in` above.
             assert doors(data).len() == 3 && doors(data)[1].what == "wrong key" && doors(data)[2].what == "in" && doors(data)[2].by.len() == 120
@@ -425,6 +469,10 @@ test "experiments dashboard is owner-only, reads the ledger export and rejects d
             std.sys.Fs.remove("$data/web/experiments.json")?
             let none = http.call(.Get, "/api/experiments", me)
             assert none.status == 200 && body(none).trim() == "[]"
+            // Falls back to sibling experiments.json next to lab.json when data/web/experiments.json is absent.
+            std.sys.Fs.write_atomic("$data/experiments.json", rows)?
+            let fallback = http.call(.Get, "/api/experiments", me)
+            assert fallback.status == 200 && body(fallback).contains("\"id\":\"exp-1\"") && body(fallback).contains("\"delta\":9.45")
         }
     }
 }

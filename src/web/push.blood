@@ -58,6 +58,17 @@ priv fn active_owner_topics(data: str, now: i64) -> Vec<str> needs { std.sys.Fs,
     out
 }
 
+/// Total active (unexpired) owner SSE subscribers across all expiry-day buckets.
+priv fn owner_subscriber_count(data: str, now: i64) -> u64 needs { std.sys.Fs, http.SseHub } {
+    let total: u64 = 0
+    let base = now / OWNER_BUCKET_MS
+    let out_at = signed_out_at(data)
+    for b in 0i64..OWNER_BUCKETS {
+        total += http.SseHub.subscriber_count("owner $out_at ${base + b}")
+    }
+    total
+}
+
 /// The website with the stream beside it.
 pub layer Live(key: str, data: str): http.Exchange needs { http.App, http.SseHub, std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -67,10 +78,12 @@ pub layer Live(key: str, data: str): http.Exchange needs { http.App, http.SseHub
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.route_id() != STREAM { return .Reply(http.App.handle(mut req)) }
-        let until = signed_until(req, key, wall_ms(), data)
+        let now = wall_ms()
+        let until = signed_until(req, key, now, data)
         let topic: str = if until > 0 { owner_topic(data, until / OWNER_BUCKET_MS) } else { "guest" }
+        let count: u64 = if until > 0 { owner_subscriber_count(data, now) } else { http.SseHub.subscriber_count(topic) }
         let limit: u64 = if until > 0 { MAX_OWNER_SSE } else { MAX_GUEST_SSE }
-        if http.SseHub.subscriber_count(topic) >= limit || !http.SseHub.subscribe(meta.conn_id, topic) {
+        if count >= limit || !http.SseHub.subscribe(meta.conn_id, topic) {
             return .Reply(answer(503, "text/plain; charset=utf-8", "Too many live viewers right now. Try again shortly.\n"))
         }
         .Sse { head: sse_head(), config: sse_config() }
@@ -81,6 +94,7 @@ pub layer Live(key: str, data: str): http.Exchange needs { http.App, http.SseHub
 
 /// What each stream has been told last.
 pub struct Told {
+    priv bot_keys: Vec<str> = [],
     priv files: Vec<str> = [],
     priv bots: Vec<Vec<str>> = [[], []],
     priv names: Vec<str> = [],
@@ -89,14 +103,11 @@ pub struct Told {
     priv looked: i64 = 0,
 }
 
-priv fn bot_names(files: [str]) -> Vec<str> {
-    let out: Vec<str> = []
-    for text in files {
-        let b = try { std.json.decode<Bot>(text)? } catch { std.json.Bad { .. } => continue }
-        if !b.bot.is_empty() && !out.contains(b.bot) { out.push(b.bot) }
+priv fn index_of(keys: [str], key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(i) }
     }
-    out.sort()
-    out
+    .None
 }
 
 /// One message: its kind, and what it says.
@@ -126,20 +137,49 @@ pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<
             }
         }
     }
-    for f in 0..files.len() {
-        if !slow && f < t.files.len() && t.files[f] == files[f] { continue }
-        for i in 0..2u64 {
-            let .Some(text) = bot_json(files[f], t.known, now, i == 1) else { continue }
-            while t.bots[i].len() <= f { t.bots[i].push("") }
-            if text == t.bots[i][f] { continue }
-            out.push(News { topic: TOPICS[i].clone(), kind: "bot", text: "{\"now\":$now,\"bot\":$text}" })
-            t.bots[i][f] = text
+    let next_keys: Vec<str> = []
+    let next_files: Vec<str> = []
+    let next_bots: Vec<Vec<str>> = [[], []]
+    for raw in files {
+        let b = try { std.json.decode<Bot>(raw)? } catch { std.json.Bad { .. } => continue }
+        let key = b.bot.clone()
+        if key.is_empty() { continue }
+        // Key cache entries by bot name so removing a file in the middle does not shift
+        // positional indices and re-emit trailing bots.
+        let prev = index_of(t.bot_keys.view_of(), key)
+        let same = !slow && prev is .Some(p) && p < t.files.len() && t.files[p] == raw
+            && p < t.bots[0].len() && p < t.bots[1].len()
+        if same {
+            let .Some(p) = prev else { continue }
+            next_keys.push(key)
+            next_files.push(raw.clone())
+            for i in 0..2u64 { next_bots[i].push(t.bots[i][p].clone()) }
+            continue
         }
+        next_keys.push(key)
+        for i in 0..2u64 {
+            let old = if prev is .Some(p) && p < t.bots[i].len() { t.bots[i][p].clone() } else { "" }
+            let .Some(text) = bot_json(raw, t.known, now, i == 1) else {
+                next_bots[i].push(old)
+                continue
+            }
+            if text != old {
+                out.push(News { topic: TOPICS[i].clone(), kind: "bot", text: "{\"now\":$now,\"bot\":$text}" })
+                next_bots[i].push(text)
+            } else {
+                next_bots[i].push(old)
+            }
+        }
+        next_files.push(raw.clone())
     }
-    for i in 0..2u64 {
-        if t.bots[i].len() > files.len() { t.bots[i].truncate(files.len()) }
+    t.bot_keys = next_keys
+    t.bots = next_bots
+    t.files = next_files
+    let cur_names: Vec<str> = []
+    for key in t.bot_keys {
+        if !cur_names.contains(key) { cur_names.push(key.clone()) }
     }
-    let cur_names = bot_names(files.view_of())
+    cur_names.sort()
     let dropped = for old in t.names {
         if !cur_names.contains(old) { break true }
     } else { false }
@@ -150,7 +190,6 @@ pub fn Told.look(mut t: Told, move files: Vec<str>, now: i64, move more: Option<
         }
     }
     t.names = cur_names
-    t.files = move files
     out
 }
 

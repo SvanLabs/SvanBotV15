@@ -25,16 +25,39 @@ pub struct Tuning {
 /// Computes a safe, polite tuning profile for the host. Gentle is the default so a user's
 /// desktop stays responsive; Dedicated uses more of a server reserved for the bots.
 pub fn recommend_tuning(specs: HostSpecs, dedicated: bool) -> Tuning {
+    // Unknown core count (0) falls back conservatively to 2 cores, matching tools/websetup.sh.
+    let cores = if specs.cores == 0 { 2 } else { specs.cores }
     if dedicated {
-        let workers = if specs.cores == 0 { 8 } else { std.num.clamp(if specs.cores > 1 { specs.cores - 1 } else { 1 }, 1, 16) }
+        let workers = std.num.clamp(if cores > 1 { cores - 1 } else { 1 }, 1, 16)
         let atlas = specs.ram_mib == 0 || specs.ram_mib >= 4096
         let mem_max_mib = if specs.ram_mib == 0 { 8192 } else { std.num.clamp(specs.ram_mib * 3 / 4, 1024, 22528) }
-        return Tuning { profile: "dedicated", workers, atlas, nice: 0, cpu_quota: 90, mem_max_mib, buy_in: 5000 }
+        return Tuning { profile: "dedicated", workers, atlas, nice: 0, cpu_quota: dedicated_quota(specs.cores), mem_max_mib, buy_in: 5000 }
     }
-    let workers = if specs.cores == 0 { 2 } else { std.num.clamp(specs.cores / 2, 1, 6) }
+    let workers = std.num.clamp(cores / 2, 1, 6)
     let atlas = specs.ram_mib >= 8192
-    let mem_max_mib = if atlas { std.num.clamp(specs.ram_mib / 4, 1024, 4096) } else { 512 }
-    Tuning { profile: "gentle", workers, atlas, nice: 10, cpu_quota: 50, mem_max_mib, buy_in: 5000 }
+    let mem_max_mib = if atlas { std.num.clamp(specs.ram_mib / 4, 1024, 4096) } else { 768 }
+    let (nice, quota) = gentle_knobs(specs.cores)
+    Tuning { profile: "gentle", workers, atlas, nice, cpu_quota: quota, mem_max_mib, buy_in: 5000 }
+}
+
+/// Gentle: how far the bot yields to the desktop, by core count. On one or two cores every
+/// core is the desktop's too, so the bot runs at the lowest priority and takes at most 40%.
+/// Unknown core count (0) falls back conservatively to the <= 2 tier, matching `tools/websetup.sh`.
+/// Policy values, not measured on each tier.
+pub fn gentle_knobs(cores: u64) -> (i64, u64) {
+    if cores <= 2 { return (19, 40) }
+    if cores <= 4 { return (10, 50) }
+    if cores <= 8 { return (10, 60) }
+    (5, 70)
+}
+
+/// Dedicated: the CPU quota by core count. A tiny box keeps some headroom for the OS and the
+/// web dashboard; a big one gives the bot nearly all of it. Unknown (0) falls back to the <= 2
+/// tier (70%), matching `tools/websetup.sh`.
+pub fn dedicated_quota(cores: u64) -> u64 {
+    if cores <= 2 { return 70 }
+    if cores <= 8 { return 90 }
+    95
 }
 
 /// Counts logical CPUs from Linux `/proc/cpuinfo`.
@@ -110,6 +133,11 @@ priv fn replace_setup_private(path: str, text: str) needs { std.sys.Fs } fails {
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
     }
     std.sys.Fs.rename(next, path)?
+    let parent = try {
+        let at = path.rfind("/")?
+        if at == 0 { "/" } else { path[0..at].clone() }
+    } catch { std.NotFound { .. } => "." }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
 }
 
 pub fn save_setup_env(data: str, t: Tuning) needs { std.sys.Fs } fails { std.sys.IoError } {

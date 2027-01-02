@@ -320,6 +320,8 @@ priv fn answerable(t: svan.poker.Table) -> bool {
 
 /// Clamp a sizing candidate up to the minimum legal raise. Off until a play gate decides.
 pub const CLAMP_RAISE_MIN: bool = false
+/// Use realistic 2bb..4bb preflop open sizes instead of pot-fraction multiples. Off until a play gate decides.
+pub const PF_BB_SIZES: bool = false
 
 fn raise_candidate(table: svan.poker.Table, multiple: f32, base: f32, clamp_min: bool) -> i32 {
     let to = std.num.min((table.high.to_f32() + multiple * base).to_i64(), table.max_to().to_i64()).to_i32()
@@ -327,7 +329,7 @@ fn raise_candidate(table: svan.poker.Table, multiple: f32, base: f32, clamp_min:
 }
 
 /// All options, not weighed yet. `also` is one more raise to look at, 0 for none.
-fn Thought.open(table: svan.poker.Table, also: i32, reach: i32, clamp_min: bool = CLAMP_RAISE_MIN) -> Thought {
+fn Thought.open(table: svan.poker.Table, also: i32, reach: i32, clamp_min: bool = CLAMP_RAISE_MIN, pf_bb_sizes: bool = PF_BB_SIZES) -> Thought {
     let t = Thought {
         to: [0i32; 11], chips: [0.0f32; 11], spread: [0.0f32; 11], paired: [0.0f32; 11], count: 2, samples: 0, best: 1, win: 0.0,
         facing: table.to_call() > 0,
@@ -341,7 +343,18 @@ fn Thought.open(table: svan.poker.Table, also: i32, reach: i32, clamp_min: bool 
         // Candidate raise-to totals, street- and SPR-aware, deduplicated below.
         let cands: [i32; 11] = [0i32; 11]
         let nc: u64 = 0
-        if table.street == 0 {
+        if pf_bb_sizes && table.street == 0 && table.raises == 0 && table.high <= table.big_blind && table.big_blind > 0 {
+            // Preflop unopened / limped pot: realistic BB-multiple opens, clamped to legal range.
+            let bb = table.big_blind.to_f32()
+            let bb_mults: [f32; 5] = [2.0, 2.5, 3.0, 3.5, 4.0]
+            let min_legal = table.min_to()
+            for mi in 0..5u64 {
+                let raw = (bb_mults[mi] * bb).to_i64()
+                let to = std.num.min(raw, max_to.to_i64()).to_i32()
+                let legal = std.num.min(std.num.max(to, min_legal), max_to)
+                if legal > table.high && nc < 11 { cands[nc] = legal; nc += 1 }
+            }
+        } else if table.street == 0 {
             // Preflop: geometric open/3-bet/4-bet/iso multiples.
             let mults: [f32; 7] = [2.0, 2.5, 3.0, 3.4, 4.0, 4.8, 6.0]
             for mi in 0..7u64 {
@@ -516,10 +529,11 @@ pub fn refine_sizes(table: svan.poker.Table, best_to: i32, existing: [i32; 11], 
         raw.push(clamped)
     }
     if table.street >= 1 && table.street <= 2 {
+        let stack = table.stack[table.actor].to_f32()
         let base = std.f32.max((table.pot + table.to_call()).to_f32(), 1.0)
-        let spr = table.stack[table.actor].to_f32() / base
-        if spr > 1.5 {
-            let frac = 0.5 * (std.f32.sqrt(1.0 + 2.0 * spr) - 1.0)
+        if spr(stack, base) > 1.5 {
+            // Streets left including the current one: flop(street 1) -> 3, turn(2) -> 2.
+            let frac = geometric_fraction(stack, base, 4 - table.street)
             let geo = (table.high.to_f32() + frac * base + 0.5).to_i64()
             let clamped = std.num.min(std.num.max(geo, lo_bound.to_i64()), max_to.to_i64()).to_i32()
             raw.push(clamped)
@@ -563,14 +577,14 @@ fn Thought.open_custom(table: svan.poker.Table, extras: [i32]) -> Thought {
 /// `Brain.think` reusing a caller-owned per-worker `ThinkScratch` and a borrowed `atlas`/`raw`.
 pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, mut scratch: ThinkScratch, atlas: AtlasIndex, raw: [u8]) -> Thought {
     if b.count && k.g.t.street == 2 && k.g.t.live_count() == 2 {
-        let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min)
+        let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min, b.pf_bb_sizes)
         if b.count_turn(k, hand, mut t) { return t }
     }
     if b.count && k.g.t.street == 3 && k.g.t.live_count() == 2 {
-        let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min)
+        let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min, b.pf_bb_sizes)
         if b.count_river(k, hand, mut t) { return t }
     }
-    let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min)
+    let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min, b.pf_bb_sizes)
     b.eval_thought(k, hand, effort, seed, mut t, mut scratch, atlas, raw)
     if b.dynamic_size { b.refine_thought(k, hand, effort, seed, mut t, mut scratch, atlas, raw) }
     t
@@ -578,7 +592,7 @@ pub fn Brain.think_with_atlas(b: Brain, k: Track, hand: u64, effort: Effort, see
 
 /// Solves a heads-up river spot with an explicit CFR iteration count (for `svan.sim.solve_diag`).
 pub fn Brain.think_river_iters(b: Brain, k: Track, hand: u64, effort: Effort, _seed: u64, rounds: u64) -> Thought {
-    let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min)
+    let t = Thought.open(k.g.t, effort.also, b.reach, b.clamp_min, b.pf_bb_sizes)
     let _ = b.solve_river(k, hand, mut t, rounds, .None)
     t
 }
@@ -613,6 +627,8 @@ fn Brain.refine_thought(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64
     if pick >= 3 {
         t.to[t.best] = sub.to[pick]
         t.chips[t.best] = sub.chips[pick]
+        t.spread[t.best] = sub.spread[pick]
+        t.paired[t.best] = sub.paired[pick]
     }
 }
 
@@ -630,23 +646,59 @@ pub fn bluff_damp_penalty(df: f32, win: f32, pot: f32, risk: f32) -> f32 {
     df * bw * extra_loss
 }
 
+/// Log-odds stickiness deficit relative to the field fold baseline (`0.40`).
+/// Returns `0.0` at or above field average; smoothly ramps to `1.0` for extreme under-folders
+/// (e.g. `vex` `8.1%` fold) without over-reacting to mild `-0.05` sample noise.
+priv fn logit_sticky_score(fold_avg: f32) -> f32 {
+    if !std.f32.is_finite(fold_avg) || fold_avg >= 0.0 { return 0.0 }
+    let p0: f32 = 0.40
+    let p = std.f32.clamp(p0 + fold_avg, 0.02, 0.98)
+    let d_logit = std.f32.ln(p0 / (1.0 - p0)) - std.f32.ln(p / (1.0 - p))
+    std.f32.clamp(d_logit / 1.25, 0.0, 1.0)
+}
+
+/// Sticky-caller archetype + empirical log-odds under-folding scaling factor in `[0.0, 1.0]` for
+/// `Brain.bluff_damp_arch`. Dampens weak bluff raises against trusted loose stations, maniacs,
+/// short shovers, AND tight ultra-sticky callers (negative `fold_big_gap` / `fold_small_gap`,
+/// e.g. `vex` 8.1% fold). Leaves folding tight regs, nits, trappers, and thin-sample seats untouched.
+pub fn bluff_damp_arch_scale(k: Track) -> f32 {
+    let hero = k.g.t.actor
+    let best: f32 = 0.0
+    for s in 0..k.g.t.n {
+        if s == hero || !k.g.t.live(s) || s >= 6 { continue }
+        let bel = k.beliefs[s]
+        let arch_sticky = bel.archetype.weights[ARCH_LOOSE_STATION]
+            + bel.archetype.weights[ARCH_MANIAC_LAG]
+            + bel.archetype.weights[ARCH_SHORT_SHOVER]
+        let fold_avg = 0.5 * (bel.fold_big_gap + bel.fold_small_gap)
+        let emp_sticky = logit_sticky_score(fold_avg)
+        let sticky = std.f32.max(arch_sticky, emp_sticky)
+        let scaled = std.f32.clamp(sticky * bel.exploit_trust, 0.0, 1.0)
+        if scaled > best { best = scaled }
+    }
+    best
+}
+
 /// Applies equity-gated fold-equity dampening to raise options (`m >= 2`) after search finishes.
 /// Zero-overhead and 0-ULP bit-identical when `b.bluff_damp <= 0.0` or `t.win >= 0.45`.
 pub fn Brain.apply_bluff_damp(b: Brain, k: Track, mut t: Thought) {
     if b.bluff_damp <= 0.0 || t.samples == 0 || t.count <= 2 || t.win >= 0.45 { return }
     let hero = k.g.t.actor
     if hero >= k.g.t.n { return }
+    let eff_df = if b.bluff_damp_arch { b.bluff_damp * bluff_damp_arch_scale(k) } else { b.bluff_damp }
+    if eff_df <= 0.0 { return }
     let pot = k.g.t.pot.to_f32()
     let sin = k.g.t.street_in[hero]
     for m in 2..t.count {
         let risk = std.num.max(t.to[m] - sin, 0).to_f32()
-        t.chips[m] -= bluff_damp_penalty(b.bluff_damp, t.win, pot, risk)
+        t.chips[m] -= bluff_damp_penalty(eff_df, t.win, pot, risk)
     }
     t.best = if t.facing { 0 } else { 1 }
     for m in 1..t.count { if t.chips[m] > t.chips[t.best] { t.best = m } }
 }
 
-/// The smallest stack at the start of the current street among the players still in the hand, in big blinds.
+/// The deepest opponent's start-of-street stack, capped by our own, in big blinds. The max opponent
+/// stack (not the shortest) is intentional for the deep-stack gate; heads-up max == the only foe.
 /// This is the `deep` value `svan.sim.knowledge` computes for the TKT-0338 spot.
 pub fn deep_bb(g: Game) -> f32 {
     let t = g.t
@@ -674,6 +726,194 @@ pub fn raise_factor(b: Brain, deep: f32, street: u64) -> f32 {
     }
 }
 
+/// Per-option running sums and showdown wins accumulated across rollout samples.
+struct EvalStats {
+    sum: [f64; 11]
+    square: [f64; 11]
+    sum_diff: [f64; 11]
+    square_diff: [f64; 11]
+    won: f64
+}
+
+/// Samples runout boards into `scene.outs`, reusing pooled `scratch.places` buffers.
+fn fill_scene_outs(b: Brain, k: Track, mine: u64, effort: Effort, mut rng: svan.poker.Rng, mut scene: Scene, mut scratch: ThinkScratch, atlas: AtlasIndex, raw: [u8]) {
+    let k_board = k.board.view_of()
+    let missing = 5 - k.seen.popcount()
+    let boards = if missing == 0 { 1 } else if missing == 1 { std.num.min(effort.boards, 46) } else { effort.boards }
+    let max_next = 52 - (k_board.len + 2)
+    let dealt: u64 = 0
+    for _ in 0..boards {
+        if (missing == 1 || missing == 2) && dealt.popcount() >= max_next { dealt = 0 }
+        let place = scratch.places.pop() ?? Vec.filled(COMBOS * 8, 0.0f32)
+        let o = Runout { cards: k.seen, board: [0u8; 5], views: [[0.0f32; 8]; 4], place }
+        for c in 0..k_board.len { o.board[c] = k_board[c] }
+        let have = k_board.len
+        while have < 5 {
+            let c = rng.below(52).to_u8()
+            let m = svan.poker.card_bit(c)
+            let stratify = (missing == 1 || missing == 2) && have == k_board.len
+            // The next card is different on every board while that is possible.
+            if (o.cards | mine) & m != 0 || (stratify && dealt & m != 0) { continue }
+            if stratify { dealt |= m }
+            o.cards |= m
+            o.board[have] = c
+            have += 1
+        }
+        fill_runout_places(b, k, o.board, effort.runs, mut rng, mut o.views, mut o.place, atlas, raw)
+        scene.outs.push(move o)
+    }
+}
+
+/// Resets per-voice search trees, root caches, and split tallies in `scratch`.
+fn reset_eval_scratch(mut scratch: ThinkScratch, voices: u64, street: u64) {
+    while scratch.trees.len() < voices { scratch.trees.push(Tree.sized(street)) }
+    for v in 0..voices { scratch.trees[v].reset(street) }
+    scratch.roots.clear()
+    scratch.split.clear()
+    for _ in 0..voices {
+        scratch.roots.push([NOWHERE; 11])
+        scratch.split.push(Tally { sum: [0.0f64; 11], count: 0.0 })
+    }
+}
+
+/// Deals conflict-free opponent hands (and witnesses when no owned net is loaded) for one sample.
+fn deal_sample_hands(
+    hero: u64,
+    n: u64,
+    is_live: [bool; 6],
+    sums_view: [f32],
+    c_mask: [u64],
+    used_in: u64,
+    has_own: bool,
+    mut rng: svan.poker.Rng,
+    mut hands: [u64; 6],
+    mut seen: [Witness; 6],
+) -> bool {
+    let used = used_in
+    let ok = true
+    for j in 0..n {
+        if j == hero || !is_live[j] { continue }
+        let row = j * COMBOS
+        let sum_row = sums_view[row..row + COMBOS]
+        let all = sum_row[COMBOS - 1]
+        if !(all > 0.0) { return false }
+        let found = for _ in 0..30u64 {
+            let lo = pick_hand_row(sum_row, rng.unit() * all)
+            if c_mask[lo] & used == 0 {
+                hands[j] = lo
+                used |= c_mask[lo]
+                break true
+            }
+        } else { false }
+        if !found { ok = false }
+        if !has_own {
+            for w in 0..WITNESSES {
+                seen[j].hand[w] = pick_hand_row(sum_row, rng.unit() * all).to_u16()
+                seen[j].weight[w] = 1.0
+            }
+        }
+    }
+    ok
+}
+
+/// Evaluates every candidate option for one rollout sample and updates `stats` and `scratch.split`.
+fn eval_sample_options(
+    scene: Scene,
+    b: Brain,
+    k_looks: [[f32; 19]; 6],
+    opt_count: u64,
+    opt_to: [i32; 11],
+    hands: [u64; 6],
+    made: [u32; 6],
+    seen: [Witness; 6],
+    out: u64,
+    v: u64,
+    dice: svan.poker.Rng,
+    push_view: [f32],
+    mut scratch: ThinkScratch,
+    mut stats: EvalStats,
+) {
+    let w_passive: f64 = 0.0
+    for m in 1..opt_count {
+        let w = if b.own is .Some(own) {
+            if scratch.roots[v][m] == NOWHERE {
+                scratch.roots[v][m] = scratch.trees[v].note_with(scene, b, own, k_looks, scene.after(opt_to[m]), out, push_view)
+            }
+            scratch.trees[v].play_with(scene, b, own, k_looks, scratch.roots[v][m], hands, made, out, dice, push_view).to_f64()
+        } else {
+            scene.finish_with(b, k_looks, scene.after(opt_to[m]), dice, hands, seen, out, push_view).to_f64()
+        }
+        stats.sum[m] += w
+        stats.square[m] += w * w
+        scratch.split[v].sum[m] += w
+        if m == 1 {
+            w_passive = w
+        } else {
+            let diff = w - w_passive
+            stats.sum_diff[m] += diff
+            stats.square_diff[m] += diff * diff
+        }
+    }
+}
+
+/// Returns hero's share of the showdown pot for one sample (`0.0` when beaten).
+fn showdown_share(made: [u32; 6], is_live: [bool; 6], hero: u64, n: u64) -> f64 {
+    let ties: f64 = 1.0
+    let hero_made = made[hero]
+    for j in 0..n {
+        if j == hero || !is_live[j] { continue }
+        if made[j] > hero_made { return 0.0 }
+        if made[j] == hero_made { ties += 1.0 }
+    }
+    1.0 / ties
+}
+
+/// Returns pooled `Runout.place` buffers so subsequent rounds reuse them with zero allocations.
+fn recycle_scene_outs(mut scene: Scene, mut scratch: ThinkScratch) {
+    while !scene.outs.is_empty() {
+        let o = scene.outs.pop() ?? break
+        let Runout { place, .. } = move o
+        scratch.places.push(move place)
+    }
+}
+
+/// Standard error of the sample mean from raw `(sum, sum_of_squares, count)`, clamped at `>= 0`.
+@inline
+priv fn sample_se(sum: f64, sq: f64, count: f64) -> f32 {
+    let mean = sum / count
+    std.f64.sqrt(std.f64.max(sq / count - mean * mean, 0.0) / count).to_f32()
+}
+
+/// Finalizes `Thought` means, standard errors, dispute penalty, raise shrink, win rate, and best choice.
+fn Brain.finish_thought(b: Brain, k: Track, stats: EvalStats, split: [Tally], voices: u64, street: u64, mut t: Thought) {
+    if t.samples == 0 {
+        // Nothing to go on: take the free or the safe way out.
+        t.best = if k.g.t.to_call() == 0 { 1 } else { 0 }
+        return
+    }
+    let count = t.samples.to_f64()
+    for m in 1..t.count {
+        t.chips[m] = (stats.sum[m] / count).to_f32()
+        t.spread[m] = sample_se(stats.sum[m], stats.square[m], count)
+        t.paired[m] = if m == 1 { 0.0 } else { sample_se(stats.sum_diff[m], stats.square_diff[m], count) }
+    }
+    if voices > 1 && b.doubt > 0.0 {
+        for m in 1..t.count { t.chips[m] -= b.doubt * dispute(split, m, t.spread[m]) }
+    }
+    let factor = raise_factor(b, deep_bb(k.g), street)
+    if factor != 1.0 {
+        for m in 2..t.count {
+            if t.chips[m] > 0.0 {
+                t.chips[m] *= factor
+                t.spread[m] *= factor
+            }
+        }
+    }
+    t.win = (stats.won / count).to_f32()
+    t.best = if k.g.t.to_call() > 0 { 0 } else { 1 }
+    for m in 1..t.count { if t.chips[m] > t.chips[t.best] { t.best = m } }
+}
+
 priv fn Brain.eval_thought(b: Brain, k: Track, hand: u64, effort: Effort, seed: u64, mut t: Thought, mut scratch: ThinkScratch, atlas: AtlasIndex, raw: [u8]) {
     let rng = svan.poker.Rng.new(seed)
     let hero = k.g.t.actor
@@ -686,45 +926,13 @@ priv fn Brain.eval_thought(b: Brain, k: Track, hand: u64, effort: Effort, seed: 
     fill_sums(k_weight, c_mask, n, mine | k.seen, mut scratch.sums)
     let push_view = k.push.view_of()
     let k_looks = k.looks
-    let k_board = k.board.view_of()
     let scene = Scene { hero, hand, start: k.g.clone(), push: [], outs: [], voice: ALL, ctxs: k.ctxs }
-    let missing = 5 - k.seen.popcount()
-    let boards = if missing == 0 { 1 } else if missing == 1 { std.num.min(effort.boards, 44) } else { effort.boards }
-    let dealt: u64 = 0
-    for _ in 0..boards {
-        let place = scratch.places.pop() ?? Vec.filled(COMBOS * 8, 0.0f32)
-        let o = Runout { cards: k.seen, board: [0u8; 5], views: [[0.0f32; 8]; 4], place }
-        for c in 0..k_board.len { o.board[c] = k_board[c] }
-        let have = k_board.len
-        while have < 5 {
-            let c = rng.below(52).to_u8()
-            let m = svan.poker.card_bit(c)
-            // The next card is different on every board while that is possible.
-            if (o.cards | mine) & m != 0 || (missing == 1 && dealt & m != 0) { continue }
-            if missing == 1 { dealt |= m }
-            o.cards |= m
-            o.board[have] = c
-            have += 1
-        }
-        fill_runout_places(b, k, o.board, effort.runs, mut rng, mut o.views, mut o.place, atlas, raw)
-        scene.outs.push(move o)
-    }
-    let sum: [f64; 11] = [0.0f64; 11]
-    let square: [f64; 11] = [0.0f64; 11]
-    let sum_diff: [f64; 11] = [0.0f64; 11]
-    let square_diff: [f64; 11] = [0.0f64; 11]
-    let won: f64 = 0.0
+    fill_scene_outs(b, k, mine, effort, mut rng, mut scene, mut scratch, atlas, raw)
+    let stats = EvalStats { sum: [0.0f64; 11], square: [0.0f64; 11], sum_diff: [0.0f64; 11], square_diff: [0.0f64; 11], won: 0.0 }
     // One net per deal needs a tree per net.
     let voices = if b.apart { b.voices() } else { 1 }
     let street = k.g.t.street
-    while scratch.trees.len() < voices { scratch.trees.push(Tree.sized(street)) }
-    for v in 0..voices { scratch.trees[v].reset(street) }
-    scratch.roots.clear()
-    scratch.split.clear()
-    for _ in 0..voices {
-        scratch.roots.push([NOWHERE; 11])
-        scratch.split.push(Tally { sum: [0.0f64; 11], count: 0.0 })
-    }
+    reset_eval_scratch(mut scratch, voices, street)
     let sums_view = scratch.sums.view_of()
     let outs_view = scene.outs.view_of()
     let outs_len = outs_view.len
@@ -740,113 +948,22 @@ priv fn Brain.eval_thought(b: Brain, k: Track, hand: u64, effort: Effort, seed: 
         let v = (x / outs_len) % voices
         if voices > 1 { scene.voice = v }
         let out_cards = outs_view[out].cards
-        let used = out_cards | mine
         let hands: [u64; 6] = [hand; 6]
         let seen = NOBODY
-        let ok = true
-        for j in 0..n {
-            if j == hero || !is_live[j] { continue }
-            let row = j * COMBOS
-            let sum_row = sums_view[row..row + COMBOS]
-            let all = sum_row[COMBOS - 1]
-            if !(all > 0.0) { ok = false; break }
-            let found = for _ in 0..30u64 {
-                let lo = pick_hand_row(sum_row, rng.unit() * all)
-                if c_mask[lo] & used == 0 {
-                    hands[j] = lo
-                    used |= c_mask[lo]
-                    break true
-                }
-            } else { false }
-            if !found { ok = false }
-            if !has_own {
-                for w in 0..WITNESSES {
-                    seen[j].hand[w] = pick_hand_row(sum_row, rng.unit() * all).to_u16()
-                    seen[j].weight[w] = 1.0
-                }
-            }
+        if !deal_sample_hands(hero, n, is_live, sums_view, c_mask, out_cards | mine, has_own, mut rng, mut hands, mut seen) {
+            continue
         }
-        if !ok { continue }
         let dice = svan.poker.Rng.new(rng.next())
         let made: [u32; 6] = [0u32; 6]
         for j in 0..n { if is_live[j] { made[j] = svan.poker.evaluate(out_cards | c_mask[hands[j]]) } }
-        if b.own is .Some(own) {
-            let w_passive: f64 = 0.0
-            for m in 1..opt_count {
-                if scratch.roots[v][m] == NOWHERE { scratch.roots[v][m] = scratch.trees[v].note_with(scene, b, own, k_looks, scene.after(opt_to[m]), out, push_view) }
-                let w = scratch.trees[v].play_with(scene, b, own, k_looks, scratch.roots[v][m], hands, made, out, dice, push_view).to_f64()
-                sum[m] += w
-                square[m] += w * w
-                scratch.split[v].sum[m] += w
-                if m == 1 { w_passive = w }
-                else {
-                    let diff = w - w_passive
-                    sum_diff[m] += diff
-                    square_diff[m] += diff * diff
-                }
-            }
-        } else {
-            let w_passive: f64 = 0.0
-            for m in 1..opt_count {
-                let w = scene.finish_with(b, k_looks, scene.after(opt_to[m]), dice, hands, seen, out, push_view).to_f64()
-                sum[m] += w
-                square[m] += w * w
-                scratch.split[v].sum[m] += w
-                if m == 1 { w_passive = w }
-                else {
-                    let diff = w - w_passive
-                    sum_diff[m] += diff
-                    square_diff[m] += diff * diff
-                }
-            }
-        }
+        eval_sample_options(scene, b, k_looks, opt_count, opt_to, hands, made, seen, out, v, dice, push_view, mut scratch, mut stats)
         scratch.split[v].count += 1.0
-        let top = true
-        let ties: f64 = 1.0
-        let hero_made = made[hero]
-        for j in 0..n {
-            if j == hero || !is_live[j] { continue }
-            if made[j] > hero_made { top = false }
-            if made[j] == hero_made { ties += 1.0 }
-        }
-        if top { won += 1.0 / ties }
+        let share = showdown_share(made, is_live, hero, n)
+        if share > 0.0 { stats.won += share }
         t.samples += 1
     }
-    // Return pooled Runout.place buffers so subsequent rounds reuse them with zero allocations.
-    while !scene.outs.is_empty() {
-        let o = scene.outs.pop() ?? break
-        let Runout { place, .. } = move o
-        scratch.places.push(move place)
-    }
-    if t.samples == 0 {
-        // Nothing to go on: take the free or the safe way out.
-        t.best = if k.g.t.to_call() == 0 { 1 } else { 0 }
-        return
-    }
-    let count = t.samples.to_f64()
-    for m in 1..t.count {
-        t.chips[m] = (sum[m] / count).to_f32()
-        t.spread[m] = std.f64.sqrt(std.f64.max(square[m] / count - (sum[m] / count) * (sum[m] / count), 0.0) / count).to_f32()
-        if m == 1 {
-            t.paired[m] = 0.0
-        } else {
-            let diff_mean = sum_diff[m] / count
-            let diff_var = std.f64.max(square_diff[m] / count - diff_mean * diff_mean, 0.0)
-            t.paired[m] = std.f64.sqrt(diff_var / count).to_f32()
-        }
-    }
-    if voices > 1 && b.doubt > 0.0 {
-        for m in 1..t.count { t.chips[m] -= b.doubt * dispute(scratch.split[0..voices], m, t.spread[m]) }
-    }
-    let factor = raise_factor(b, deep_bb(k.g), street)
-    if factor != 1.0 {
-        for m in 2..t.count {
-            if t.chips[m] > 0.0 { t.chips[m] *= factor }
-        }
-    }
-    t.win = (won / count).to_f32()
-    t.best = if k.g.t.to_call() > 0 { 0 } else { 1 }
-    for m in 1..t.count { if t.chips[m] > t.chips[t.best] { t.best = m } }
+    recycle_scene_outs(mut scene, mut scratch)
+    b.finish_thought(k, stats, scratch.split[0..voices], voices, street, mut t)
 }
 
 /// What one net's deals brought.

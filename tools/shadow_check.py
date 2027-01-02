@@ -24,21 +24,35 @@ def fetch_state(url):
         return json.loads(resp.read().decode('utf-8'))
 
 
+def _int(val, default=0):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(val)
+    return default
+
+
+def _float(val, default=0.0):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return default
+
+
 def normalize_snapshot(state, experiment, now_s=None):
     now_s = int(time.time() if now_s is None else now_s)
-    ver = state.get('version') or {}
+    ver = state.get('version') if isinstance(state.get('version'), dict) else {}
     live_ver = str(ver.get('live') or '')
     live_sha = live_ver.split()[0] if live_ver else ''
     bots = []
     for b in state.get('bots') or []:
+        if not isinstance(b, dict):
+            continue
         bots.append({
             'bot': str(b.get('bot') or ''),
-            'bank': int(b.get('bank') or 0),
-            'hands': int(b.get('hands') or 0),
-            'net': int(b.get('net') or 0),
+            'bank': _int(b.get('bank')),
+            'hands': _int(b.get('hands')),
+            'net': _int(b.get('net')),
             'trouble': str(b.get('trouble') or ''),
             'state': str(b.get('state') or ''),
-            'at': int(b.get('at') or 0),
+            'at': _int(b.get('at')),
         })
     bots.sort(key=lambda x: x['bot'])
     healthy = [b for b in bots if not b['trouble']]
@@ -53,9 +67,9 @@ def normalize_snapshot(state, experiment, now_s=None):
         'version_live': live_ver,
         'version_sha': live_sha,
         'updater_phase': str(ver.get('phase') or ''),
-        'reached': int(ver.get('reached') or 0),
-        'before': int(ver.get('before') or 0),
-        'running_since_ms': int(ver.get('running_since') or 0),
+        'reached': _int(ver.get('reached')),
+        'before': _int(ver.get('before')),
+        'running_since_ms': _int(ver.get('running_since')),
         'paused': bool(state.get('paused') or False),
         'bots': bots,
         'recommended_canary_bot': canary_pick,
@@ -97,19 +111,23 @@ def evaluate_shadow(baseline, current, replay=None, min_hours=48.0, min_hands_pe
         })
 
     if replay is not None:
-        if int(replay.get('chal_illegal') or 0) > 0:
+        if _int(replay.get('base_illegal')) > 0:
+            reasons.append(f'shadow replay base_illegal={replay.get("base_illegal")}')
+        if _int(replay.get('chal_illegal')) > 0:
             reasons.append(f'shadow replay chal_illegal={replay.get("chal_illegal")}')
-        if int(replay.get('chal_safe') or 0) > int(replay.get('base_safe') or 0):
+        if _int(replay.get('chal_safe')) > _int(replay.get('base_safe')):
             reasons.append(f'shadow replay chal_safe={replay.get("chal_safe")} > base_safe={replay.get("base_safe")}')
-        chal_p99 = float((replay.get('chal_latency_ms') or {}).get('p99') or 0.0)
+        lat = replay.get('chal_latency_ms') if isinstance(replay.get('chal_latency_ms'), dict) else {}
+        chal_p99 = _float(lat.get('p99'))
         if chal_p99 > max_p99_ms:
             reasons.append(f'shadow replay chal_p99_ms={chal_p99:.1f} > budget {max_p99_ms:.1f}ms')
 
     verdict = 'pass' if not reasons else ('pending' if elapsed_h < min_hours and len(reasons) == 1 and reasons[0].startswith('elapsed_hours=') else 'fail')
     exp_id = baseline.get('experiment') or 'EXPERIMENT_ID'
+    trouble_n = sum(1 for x in per_bot if x['trouble'])
     summary = (f'48h shadow ({elapsed_h:.1f}h, ver={current.get("version_sha")}, '
                f'bots={len(per_bot)}, min_dhands={min((x["hands_delta"] for x in per_bot), default=0)}, '
-               f'trouble=0)')
+               f'trouble={trouble_n})')
     return {
         'kind': 'shadow_evaluation',
         'experiment': exp_id,
@@ -126,7 +144,7 @@ def evaluate_shadow(baseline, current, replay=None, min_hours=48.0, min_hands_pe
         'warnings': warnings,
         'record_command': (
             f'python3 -I tools/experiment.py record {exp_id} --stage shadow '
-            f'--verdict {verdict if verdict in ("pass", "fail") else "pass"} '
+            f'--verdict {verdict if verdict in ("pass", "fail") else "not-proven"} '
             f'--result "{summary}" --evidence <REPORT.json>'
         ),
     }

@@ -50,6 +50,32 @@ list_files() {
     printf '%s\n' "${found[@]}"
 }
 
+decrypt_archive() {
+    local src="$1" key="$2" dst="$3"
+    chmod 600 "$dst"
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$key" -in "$src" -out "$dst"
+}
+
+# Reject archives containing absolute paths, '..' traversal, or non-regular/non-dir entries
+# (symlinks, hardlinks, devices, fifos) before any extraction occurs.
+validate_archive() {
+    local archive="$1"
+    local list_out verb_out count
+    list_out="$(tar -tzf "$archive")"
+    count="$(printf '%s\n' "$list_out" | sed '/^$/d' | wc -l)"
+    [ "$count" -gt 0 ] || { echo "Backup archive is empty." >&2; return 1; }
+    if printf '%s\n' "$list_out" | grep -Eq '(^|/)\.\.(/|$)|^/'; then
+        echo "Refusing unsafe archive member path (absolute or '..' traversal)." >&2
+        return 1
+    fi
+    verb_out="$(tar -tvzf "$archive")"
+    if printf '%s\n' "$verb_out" | sed '/^$/d' | grep -Eq '^[^-d]'; then
+        echo "Refusing unsafe archive member type (only regular files and directories are allowed)." >&2
+        return 1
+    fi
+    printf '%s\n' "$count"
+}
+
 case "$cmd" in
     backup)
         [ -n "$data" ] && [ -d "$data" ] || { echo "Existing --data DIR is required." >&2; exit 2; }
@@ -67,7 +93,7 @@ case "$cmd" in
         tar -C "$data" -czf - -- "${files[@]}" \
             | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$key_file" -out "$tmp"
         mv "$tmp" "$out"
-        sha256sum "$out" > "${out}.sha256"
+        (cd "$(dirname "$out")" && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
         echo "Backed up ${#files[@]} file(s) to $out (sha256 saved in ${out}.sha256)."
         if [ -n "$dest" ]; then
             scp -q -- "$out" "${out}.sha256" "$dest"
@@ -77,20 +103,26 @@ case "$cmd" in
     verify)
         [ -n "$inp" ] && [ -r "$inp" ] || { echo "Readable --in FILE.enc is required." >&2; exit 2; }
         if [ -r "${inp}.sha256" ]; then
-            sha256sum -c --quiet "${inp}.sha256"
+            (cd "$(dirname "$inp")" && sha256sum -c --quiet "$(basename "$inp").sha256")
         fi
-        count="$(openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$key_file" -in "$inp" | tar -tzf - | wc -l)"
-        [ "$count" -gt 0 ] || { echo "Backup archive is empty." >&2; exit 1; }
+        dec="$(mktemp)"
+        trap 'rm -f "$dec"' EXIT
+        decrypt_archive "$inp" "$key_file" "$dec"
+        count="$(validate_archive "$dec")"
         echo "Verified encrypted backup: $inp ($count entries)."
         ;;
     restore)
         [ -n "$inp" ] && [ -r "$inp" ] || { echo "Readable --in FILE.enc is required." >&2; exit 2; }
         [ -n "$to" ] || { echo "--to DIR is required." >&2; exit 2; }
         if [ -r "${inp}.sha256" ]; then
-            sha256sum -c --quiet "${inp}.sha256"
+            (cd "$(dirname "$inp")" && sha256sum -c --quiet "$(basename "$inp").sha256")
         fi
+        dec="$(mktemp)"
+        trap 'rm -f "$dec"' EXIT
+        decrypt_archive "$inp" "$key_file" "$dec"
+        validate_archive "$dec" >/dev/null
         mkdir -p "$to"
-        openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass "file:$key_file" -in "$inp" | tar -C "$to" -xzf -
+        tar -C "$to" --no-same-owner --no-same-permissions -xzf "$dec"
         echo "Restored backup to $to."
         ;;
     *)

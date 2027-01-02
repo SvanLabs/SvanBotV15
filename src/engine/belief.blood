@@ -100,16 +100,24 @@ priv fn Combos.preflop(c: Combos) -> Order {
     Order.from(mut sorted, 0)
 }
 
+/// Fills `keys` with `(score << 11) | combo` (dead combos first with score 0) and returns `dead`.
+priv fn Combos.fill_keys(c: Combos, board: u64, mut keys: Vec<u64>) -> u64 {
+    keys.clear()
+    let c_mask = c.mask.view_of()
+    let dead: u64 = 0
+    for i in 0..COMBOS {
+        if c_mask[i] & board != 0 {
+            keys.push(i)
+            dead += 1
+        } else { keys.push(svan.poker.evaluate(board | c_mask[i]).to_u64() << 11 | i) }
+    }
+    dead
+}
+
 /// Orders hands by what they make with the board as it is (five cards or more with the hand).
 pub fn Combos.made(c: Combos, board: u64) -> Order {
     let keys: Vec<u64> = Vec.with_capacity<u64>(COMBOS)
-    let dead: u64 = 0
-    for i in 0..COMBOS {
-        if c.mask[i] & board != 0 {
-            keys.push(i)
-            dead += 1
-        } else { keys.push(svan.poker.evaluate(board | c.mask[i]).to_u64() << 11 | i) }
-    }
+    let dead = c.fill_keys(board, mut keys)
     Order.from(mut keys, dead)
 }
 
@@ -120,29 +128,34 @@ pub fn Combos.promise(c: Combos, board: u64, runs: u64, mut r: svan.poker.Rng) -
     if missing == 0 { return c.made(board) }
     let sum: Vec<f32> = Vec.filled(COMBOS, 0.0f32)
     let times: Vec<f32> = Vec.filled(COMBOS, 0.001f32)
+    let keys: Vec<u64> = Vec.with_capacity<u64>(COMBOS)
     for _ in 0..runs {
         let full = board
         while full.popcount() < 5 { full |= svan.poker.card_bit(r.below(52).to_u8()) }
-        let o = c.made(full)
-        let i = o.dead
-        let all = (COMBOS - o.dead).to_f32()
+        let dead = c.fill_keys(full, mut keys)
+        keys.sort_u64()
+        let i = dead
+        let all = (COMBOS - dead).to_f32()
         if all <= 0.0 { continue }
+        let kv = keys.view_of()
         while i < COMBOS {
+            let si = kv[i] >> 11
             let j = i
-            while j < COMBOS && o.score[j] == o.score[i] { j += 1 }
-            let share = ((i + j).to_f32() * 0.5 - o.dead.to_f32()) / all
+            while j < COMBOS && (kv[j] >> 11) == si { j += 1 }
+            let share = ((i + j).to_f32() * 0.5 - dead.to_f32()) / all
             for k in i..j {
-                let h = o.at[k].to_u64()
+                let h = kv[k] & 2047
                 sum[h] += share * share
                 times[h] += 1.0
             }
             i = j
         }
     }
-    let keys: Vec<u64> = Vec.with_capacity<u64>(COMBOS)
+    keys.clear()
+    let c_mask = c.mask.view_of()
     let dead: u64 = 0
     for i in 0..COMBOS {
-        if c.mask[i] & board != 0 {
+        if c_mask[i] & board != 0 {
             keys.push(i)
             dead += 1
         } else { keys.push(((sum[i] / times[i] * 1.0e6).to_u64() + 1) << 11 | i) }

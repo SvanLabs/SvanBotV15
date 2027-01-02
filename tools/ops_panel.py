@@ -23,14 +23,23 @@ from collections import Counter
 DEFAULT_WINDOW_MIN = 60
 
 
+def _num(val, default=0):
+    """Coerce JSON number (excluding bool) or return default."""
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return val
+    return default
+
+
 def read_lines(path):
-    """Yield decoded JSON lines; a line cut short by a crash is skipped, not fatal."""
+    """Yield decoded JSON object lines; truncated or non-object lines are skipped."""
     with open(path) as f:
         for line in f:
             try:
-                yield json.loads(line)
+                rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if isinstance(rec, dict):
+                yield rec
 
 
 def percentile(sorted_vals, pct):
@@ -49,7 +58,7 @@ def newest_at(paths):
     newest = 0
     for path in paths:
         for rec in read_lines(path):
-            newest = max(newest, rec.get("at", 0))
+            newest = max(newest, _num(rec.get("at"), 0))
     return newest
 
 
@@ -61,20 +70,25 @@ def bot_panel(path, since_ms, now_ms):
     last_at = 0
     last_version = None
     for rec in read_lines(path):
-        at = rec.get("at", 0)
+        at = _num(rec.get("at"), 0)
         if at > last_at:
             last_at = at
-            last_version = rec.get("v", last_version)
+            if "v" in rec:
+                v = rec["v"]
+                last_version = v if isinstance(v, str) else ""
         if not (since_ms < at <= now_ms):
             continue
         if "safe" in rec:
-            safe_reasons[rec["safe"]] += 1
+            reason = rec["safe"]
+            safe_reasons[reason if isinstance(reason, str) else ""] += 1
         elif "ms" in rec:
             # A thought decision: the client writes thought ms on every such line, and the
             # website keeper counts the same lines in Blood. Counting "think" instead would
             # miss a decision whose think object happens to be empty.
-            decisions += 1
-            latencies.append(rec.get("ms", 0))
+            ms = _num(rec.get("ms"), 0)
+            if ms >= 0:
+                decisions += 1
+                latencies.append(ms)
     latencies.sort()
     return {
         "decisions": decisions,

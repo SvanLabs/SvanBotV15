@@ -29,6 +29,27 @@ test "rate handles a single sample without dividing by zero" {
     assert r.len() > 0
 }
 
+test "holm_adjust and bh_adjust match known-vector oracle" {
+    let ps: [f64; 4] = [0.01, 0.04, 0.03, 0.005]
+    let holm = holm_adjust(ps[0..4])
+    // Sorted: p3=0.005(*4=0.02), p0=0.01(*3=0.03), p2=0.03(*2=0.06), p1=0.04(*1=0.04->max 0.06)
+    assert std.f64.abs(holm[3] - 0.02) < 1e-9
+    assert std.f64.abs(holm[0] - 0.03) < 1e-9
+    assert std.f64.abs(holm[2] - 0.06) < 1e-9
+    assert std.f64.abs(holm[1] - 0.06) < 1e-9
+    let bh = bh_adjust(ps[0..4])
+    // Sorted: rank4 p1=0.04(*4/4=0.04), rank3 p2=0.03(*4/3=0.04), rank2 p0=0.01(*4/2=0.02), rank1 p3=0.005(*4/1=0.02)
+    assert std.f64.abs(bh[1] - 0.04) < 1e-9
+    assert std.f64.abs(bh[2] - 0.04) < 1e-9
+    assert std.f64.abs(bh[0] - 0.02) < 1e-9
+    assert std.f64.abs(bh[3] - 0.02) < 1e-9
+    // two_sided_p decreases with larger |t| and lies in [0, 1]
+    let p_lo = two_sided_p(1.0, 1.0, 30)
+    let p_hi = two_sided_p(3.0, 1.0, 30)
+    assert p_lo > 0.2 && p_lo < 0.4
+    assert p_hi > 0.0 && p_hi < 0.01 && p_hi < p_lo
+}
+
 test "hand hole reads two cards per seat" {
     let stacks: [i32; 6] = [STACK; 6]
     let posts: [i32; 6] = [0i32; 6]

@@ -181,9 +181,11 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
     let rslow: i64 = 0
     let recent_from = now - RECENT_MS
     for (file, broken) in h.broken.entries() {
-        if !file.starts_with("decisions-") { continue }
+        if !file.starts_with("decisions-") || !file.ends_with(".jsonl") { continue }
         let raw = file["decisions-".len()..file.len()].clone()
-        let bot = std.text.lower(raw[0..raw.len() - ".jsonl".len()].clone())
+        let log: str = raw[0..raw.len() - ".jsonl".len()].clone()
+        let bot = std.text.lower(log.clone())
+        let name = h.names.lookup(bot) ?? bot
         let turns: u64 = 0
         let safe: u64 = 0
         let last: i64 = 0
@@ -197,8 +199,6 @@ pub fn Health.json(h: Health, now: i64, saved: str, m: Machine, fit: str = "") -
             if t.bot != bot { continue }
             turns += 1
             last = std.num.max(last, t.at)
-            let name = h.names.lookup(bot) ?? bot
-            let log: str = raw[0..raw.len() - ".jsonl".len()].clone()
             let missing_now = !t.hand.is_empty() && t.at >= since && t.at < now - HAND_MS && !h.done.contains("$bot ${t.hand}")
             if t.at >= recent_from {
                 r_turns += 1

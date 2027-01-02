@@ -26,4 +26,15 @@ systemctl daemon-reload
 systemctl enable svan-bot svan-web svan-update
 systemctl restart svan-bot svan-web svan-update
 sleep 5
-systemctl --no-pager --lines=0 status svan-bot svan-web svan-update | grep -E '^●|Active:'
+rc=0
+status_out=$(systemctl --no-pager --lines=0 status svan-bot svan-web svan-update) || rc=$?
+printf '%s\n' "$status_out" | grep -E '^●|Active:' || true
+if [ ! -s /etc/svan/signer ]; then
+    cat >&2 <<'EOF'
+WARNING: /etc/svan/signer is not installed; svan-update will accept unsigned offers.
+Once a signed offer is in /srv/svan/next/SIGNATURE, lock updates to your trusted signer:
+  tools/make_signer.sh trust
+After locking, you can also set SVAN_REQUIRE_SIGNER=1 so a missing signer is refused.
+EOF
+fi
+exit "$rc"

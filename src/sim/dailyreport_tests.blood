@@ -55,3 +55,11 @@ test "blind turns and the slowest decision are counted in the last day" {
     assert out.contains("ALARM: a decision took 12345 ms\n")
     assert !out.contains("no decision for")
 }
+
+test "malformed think.samples normalize to zero in the speed buckets" {
+    let now = 1800000000000.0
+    let dec = "{\"at\":1799999999000,\"ms\":10,\"think\":{\"samples\":null}}\n{\"at\":1799999998000,\"ms\":10,\"think\":{\"samples\":\"100\"}}\n{\"at\":1799999997000,\"ms\":10,\"think\":{\"samples\":true}}\n{\"at\":1799999996000,\"ms\":10,\"think\":{\"samples\":42}}\n"
+    let s = scan(dec, now)
+    assert s.recent_samples == 42.0
+    assert s.recent_ms.len() == 4
+}

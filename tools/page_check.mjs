@@ -33,7 +33,7 @@ const page = vm.createContext({
   look_: { now: { theme: "night", scene: "auto", motion: "auto", table: "space", sound: "off" }, set() {}, reset() {}, volume: () => .5 },
   Space: { begin: () => true, show() {} }, Sound: { hear() {}, sample() {} },
 });
-for (const file of ["views.js", "page.js", "palette.js"]) vm.runInContext(readFileSync(new URL(`../src/web/page/${file}`, import.meta.url), "utf8"), page);
+for (const file of ["views.js", "page.js", "page-table.js", "page-players.js", "page-hands.js", "page-ops.js", "page-updates.js", "page-boot.js", "palette.js"]) vm.runInContext(readFileSync(new URL(`../src/web/page/${file}`, import.meta.url), "utf8"), page);
 
 const now = Date.now(), read = { hands: 50, plays: 20, raises: 9, faced: 30, folds: 9 };
 const bot = (name, more) => ({

@@ -9,7 +9,7 @@ const EVERY_S: i64 = 2
 const TEST_NS: u64 = 60_000_000_000
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let text = "svan-update 15.0.10 - SvanBot V15 updater\n\nUsage: svan-update [--check | --first | --version | --help]\n\nFlags:\n  --check     Self-check and exit 0\n  --first     Install the first version when nothing runs yet\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_HOME    Install root (default: .)\n  SVAN_DATA    Personal data folder (default: data)\n  SVAN_NEXT    Folder with offered update (default: /srv/svan/next)\n  SVAN_DESK    Updater state folder (default: /var/lib/svan-update)\n  SVAN_SIGNER  Optional Ed25519 signer key path (default: /etc/svan/signer)\n  SVAN_SITE    Dashboard URL (default: http://127.0.0.1:8015/)\n  SVAN_UNITS   systemd scope flag (default: --system)\n"
+    let text = "svan-update 15.0.10 - SvanBot V15 updater\n\nUsage: svan-update [--check | --first | --version | --help]\n\nFlags:\n  --check     Self-check and exit 0\n  --first     Install the first version when nothing runs yet\n  --version   Print version and release ID\n  --help, -h  Show this help\n\nEnvironment:\n  SVAN_HOME            Install root (default: .)\n  SVAN_DATA            Personal data folder (default: data)\n  SVAN_NEXT            Folder with offered update (default: /srv/svan/next)\n  SVAN_DESK            Updater state folder (default: /var/lib/svan-update)\n  SVAN_SIGNER          Optional Ed25519 signer key path (default: /etc/svan/signer)\n  SVAN_REQUIRE_SIGNER  Set to 1 to refuse unsigned offers when signer is missing\n  SVAN_SITE            Dashboard URL (default: http://127.0.0.1:8015/)\n  SVAN_UNITS           systemd scope flag (default: --system)\n"
     std.sys.Stdio.write_out(text) ?? ()
 }
 
@@ -30,6 +30,7 @@ pub fn main() -> u8 {
             next: setting("SVAN_NEXT", "/srv/svan/next"),
             desk: setting("SVAN_DESK", "/var/lib/svan-update"),
             signer: setting("SVAN_SIGNER", "/etc/svan/signer"),
+            require_signer: setting("SVAN_REQUIRE_SIGNER", "") == "1",
         }
         let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
         provide { http.LiteralLookup, tls.Unaudited, http.Client.Reactor(rest) } {
@@ -49,7 +50,7 @@ priv fn first(at: Places) -> u8 needs { std.sys.Fs, std.sys.Stdio, Machine } {
     if !running(at.home).is_empty() { return 0 }
     let id = id_of(first_line("${at.next}/version")) ?? ""
     let why = try {
-        let dir = fetch(Fetch { next: at.next.clone(), home: at.home.clone(), id: id.clone(), signer: at.signer.clone() })?
+        let dir = fetch(Fetch { next: at.next.clone(), home: at.home.clone(), id: id.clone(), signer: at.signer.clone(), require_signer: at.require_signer })?
         let bad = Machine.self_test(dir)
         if bad.is_empty() { point_at(at.home, id)? }
         bad

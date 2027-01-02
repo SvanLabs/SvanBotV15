@@ -164,7 +164,7 @@
 
 <article id="lab" hidden>
   <h1 class="gone">Lab</h1>
-  <section class="box"><header><h2>What we tried</h2><p id="labsub"></p></header><p class="dim" id="labnote"></p>
+  <section class="box"><header><h2>What we tried</h2><p id="labsub"></p></header><div id="labpulse" class="lab-pulse" hidden></div><p class="dim" id="labnote"></p>
     <div class="tools sieve" id="labtools" hidden><label>Show<select id="labkind"><option value="">All</option><option value="kept">Kept</option><option value="dropped">Dropped</option><option value="other">No change needed</option></select></label><label>Find<input type="search" id="labfind" autocomplete="off" placeholder="nets, river, balanced"></label></div>
     <ul class="lines tried" id="tried"></ul></section>
   <div id="labmore" hidden>
@@ -183,7 +183,7 @@
 
 <article id="fixes" hidden>
   <h1 class="gone">Fixes</h1>
-  <section class="box"><header><h2>What to fix next</h2><p id="fixsub"></p></header><p class="dim" id="fixnote"></p><ul class="fixes" id="fixlist"></ul></section>
+  <section class="box"><header><h2>What to fix next</h2><p id="fixsub"></p></header><div id="fixpulse" class="lab-pulse" hidden></div><div class="tools sieve" id="fixtools" hidden><label>Priority<select id="fixprio"><option value="">All</option><option value="high">High</option><option value="med">Medium</option><option value="low">Low</option></select></label><button type="button" id="fixcopyall">Copy all prompts</button></div><p class="dim" id="fixnote"></p><ul class="fixes" id="fixlist"></ul></section>
   <p class="dim">Copy a prompt into a coding agent. This page only shows and copies; it never changes the bots, weights or gates.</p>
 </article>
 
@@ -350,4 +350,10 @@
 <script src="/space.js"></script>
 <script src="/sound.js"></script>
 <script src="/page.js"></script>
+<script src="/page-table.js"></script>
+<script src="/page-players.js"></script>
+<script src="/page-hands.js"></script>
+<script src="/page-ops.js"></script>
+<script src="/page-updates.js"></script>
+<script src="/page-boot.js"></script>
 <script src="/palette.js"></script>

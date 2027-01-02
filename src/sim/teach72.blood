@@ -53,7 +53,7 @@ priv fn read_jobs(c: svan.engine.Combos, places: svan.sim.places.Places, hands: 
                 row = places.row(j.record, g.t.street)
             }
             let i = g.t.actor
-            if i >= g.t.n || a.seat > 15 || (h.board.len() + 1 < g.t.street + 2 && g.t.street > 0) || r.at[a.seat.to_u64()].to_u64() != i { break }
+            if i >= g.t.n || a.seat > 15 || (h.board.len() < g.t.street + 2 && g.t.street > 0) || r.at[a.seat.to_u64()].to_u64() != i { break }
             let to = std.num.min(g.t.street_in[i].to_i64() + a.added, g.t.max_to().to_i64()).to_i32()
             let raising = to > g.t.high && g.t.can_raise() && !(a.kind is .Fold)
             if !a.forced && !svan.sim.train.ours(h.players[i].name) {

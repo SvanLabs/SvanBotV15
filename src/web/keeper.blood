@@ -151,7 +151,10 @@ pub fn keep(cfg: Setup) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.C
         people.ours = ours.clone()
         // Flushed, so a power cut leaves the old one or the new one.
         try { std.sys.Fs.write_atomic("${cfg.data}/web/known.json", std.json.encode(known))? } catch { e => std.sys.Stdio.eprintln("known.json: $e") }
-        try { std.sys.Fs.write_atomic("${cfg.data}/web/players.json", std.json.encode(people))? } catch { e => std.sys.Stdio.eprintln("players.json: $e") }
+        try {
+            std.sys.Fs.write_atomic("${cfg.data}/web/players.json", std.json.encode(people))?
+            let _ = refresh_dossier_index(cfg.data, people)
+        } catch { e => std.sys.Stdio.eprintln("players.json: $e") }
         for _ in 0..(if cfg.step_s > 0 { std.num.min(cfg.step_s, STANDINGS_S) } else { STANDINGS_S }) {
             if !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.seconds(1)) }
         }

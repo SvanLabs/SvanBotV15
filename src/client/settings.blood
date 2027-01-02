@@ -119,7 +119,7 @@ priv fn atlas_enabled(typed: str, mut notes: Vec<str>) -> bool {
 
 /// Whether `url` is `scheme://host...` for one of the schemes.
 priv fn address(url: str, secure: str, plain: str, local: bool) -> bool {
-    if url.contains(" ") || url.contains("\t") { return false }
+    for i in 0..url.len() { let b = url.byte(i); if b <= 32 || b == 127 { return false } }
     let start: u64 = if url.starts_with(secure) { secure.len() } else if local && url.starts_with(plain) { plain.len() } else { return false }
     url.len() > start && !url[start..url.len()].starts_with("/")
 }

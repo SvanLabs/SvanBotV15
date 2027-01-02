@@ -1,0 +1,65 @@
+namespace svan.engine
+
+test "gto_seat_of maps 6-max and heads-up positions accurately" {
+    // 6-max with button at seat 0: SB=1, BB=2, UTG=3, HJ=4, CO=5
+    assert gto_seat_of(6, 0, 0) == .Some(GTO_SEAT_BTN)
+    assert gto_seat_of(6, 0, 1) == .Some(GTO_SEAT_SB)
+    assert gto_seat_of(6, 0, 2) == .Some(GTO_SEAT_BB)
+    assert gto_seat_of(6, 0, 3) == .Some(GTO_SEAT_UTG)
+    assert gto_seat_of(6, 0, 4) == .Some(GTO_SEAT_HJ)
+    assert gto_seat_of(6, 0, 5) == .Some(GTO_SEAT_CO)
+    // Heads-up with button at seat 1: BTN is SB, other seat is BB
+    assert gto_seat_of(2, 1, 1) == .Some(GTO_SEAT_SB)
+    assert gto_seat_of(2, 1, 0) == .Some(GTO_SEAT_BB)
+    // Out-of-bounds rejected
+    assert gto_seat_of(1, 0, 0) == .None
+    assert gto_seat_of(7, 0, 0) == .None
+    assert gto_seat_of(6, 0, 6) == .None
+}
+
+test "gto_hand_class covers all 1326 combos without overlap" {
+    let total: u64 = 0
+    let seen: [u64; 169] = [0u64; 169]
+    for a in 0..52u8 {
+        for b in (a + 1)..52u8 {
+            let idx = gto_hand_class(a, b)
+            assert idx < 169
+            seen[idx] += 1
+            total += 1
+        }
+    }
+    assert total == 1326
+    for idx in 0..169u64 {
+        assert seen[idx] == gto_class_combos(idx)
+    }
+}
+
+test "gto_rfi_pct matches researched 6-max 100bb opening frequencies" {
+    let utg = gto_rfi_pct(GTO_SEAT_UTG)
+    let hj = gto_rfi_pct(GTO_SEAT_HJ)
+    let co = gto_rfi_pct(GTO_SEAT_CO)
+    let btn = gto_rfi_pct(GTO_SEAT_BTN)
+    let sb = gto_rfi_pct(GTO_SEAT_SB)
+    assert utg >= 0.16 && utg <= 0.18
+    assert hj >= 0.21 && hj <= 0.23
+    assert co >= 0.265 && co <= 0.285
+    assert btn >= 0.405 && btn <= 0.43
+    assert sb >= 0.33 && sb <= 0.50
+    // Monotonic widening from UTG -> HJ -> CO -> BTN
+    assert utg < hj && hj < co && co < btn
+    // Default flag remains off
+    assert !GTO_RFI_PRIOR
+}
+
+test "gto_rfi_freq distinguishes premiums, suited vs offsuit, and seats" {
+    let aa = svan.poker.parse_cards("AsAh") ?? []
+    let t7o = svan.poker.parse_cards("Tc7d") ?? []
+    let q9s = svan.poker.parse_cards("Qs9s") ?? []
+    let a5o = svan.poker.parse_cards("As5d") ?? []
+    assert gto_rfi_freq(GTO_SEAT_UTG, aa[0], aa[1]) == 1.0
+    assert gto_rfi_freq(GTO_SEAT_UTG, t7o[0], t7o[1]) == 0.0
+    assert gto_rfi_freq(GTO_SEAT_UTG, q9s[0], q9s[1]) == 1.0
+    assert gto_rfi_freq(GTO_SEAT_UTG, a5o[0], a5o[1]) == 0.0
+    assert gto_rfi_freq(GTO_SEAT_BTN, a5o[0], a5o[1]) == 1.0
+    assert gto_rfi_prior_weight(GTO_SEAT_UTG, t7o[0], t7o[1]) == GTO_RFI_FLOOR
+}

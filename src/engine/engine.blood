@@ -142,12 +142,12 @@ fn Engine.follow_with(e: Engine, spot: svan.api.Spot, atlas: AtlasIndex, raw: [u
         looks[i] = st.look()
         if e.brain.p72.is_some() { ctxs[i] = st.look_context() }
         if e.brain.deviation || e.brain.safe_exploit { reads[i] = Read.of(st) }
-        if e.brain.opp_v2 || e.brain.exploit_ctrl { beliefs[i] = OpponentBelief.of(st, e.book.lean(spot.players[i].name)) }
+        if e.brain.opp_v2 || e.brain.exploit_ctrl || e.brain.exploit_v2 || e.brain.bluff_damp_arch { beliefs[i] = OpponentBelief.of(st, e.book.lean(spot.players[i].name)) }
     }
     let k = Track.new(e.brain, r.t, looks, 1)
     if e.brain.p72.is_some() { k.know_ctxs(ctxs) }
     k.know_reads(reads)
-    if e.brain.opp_v2 || e.brain.exploit_ctrl { k.know_beliefs(move beliefs) }
+    if e.brain.opp_v2 || e.brain.exploit_ctrl || e.brain.exploit_v2 || e.brain.bluff_damp_arch { k.know_beliefs(move beliefs) }
     if e.brain.personal {
         let leans: Vec<Lean> = []
         for i in 0..spot.players.len() {
@@ -176,6 +176,7 @@ fn Engine.follow_with(e: Engine, spot: svan.api.Spot, atlas: AtlasIndex, raw: [u
     }
     if spot.hero > 15 { return .None }
     let us = r.at[spot.hero.to_u64()].to_u64()
+    if us >= k.g.t.n { return .None }
     // The venue can ask us before it has told of the action just before ours. Those still to act in
     // between are taken to have checked or called: our price then matches, unless one of them raised.
     let unheard = false
@@ -183,7 +184,7 @@ fn Engine.follow_with(e: Engine, spot: svan.api.Spot, atlas: AtlasIndex, raw: [u
         k.act(e.brain, 1, k.g.t.high)
         unheard = true
     }
-    if k.g.t.actor != us || us >= k.g.t.n || (unheard && k.g.t.to_call().to_i64() != spot.call) { return .None }
+    if k.g.t.actor != us || (unheard && k.g.t.to_call().to_i64() != spot.call) { return .None }
     .Some(k)
 }
 
@@ -220,8 +221,23 @@ pub fn Engine.set_opp_v2(mut e: Engine, on: bool) { e.brain.opp_v2 = on }
 /// Toggle M3 uncertainty-aware exploitative strategy controller (`exploit.blood`).
 pub fn Engine.set_exploit_ctrl(mut e: Engine, on: bool) { e.brain.exploit_ctrl = on }
 
+/// Toggle Counter-Exploit V2 (`exploit.blood:apply_exploit_v2`, `xctrl2=1`).
+pub fn Engine.set_exploit_v2(mut e: Engine, on: bool) { e.brain.exploit_v2 = on }
+
 /// Set equity-gated fold-equity bluff-raise dampener (`0.0` = off; `BLUFF_DAMP_DEFAULT` = `0.08`).
 pub fn Engine.set_bluff_damp(mut e: Engine, df: f32) { e.brain.bluff_damp = std.f32.clamp(df, 0.0, 0.30) }
+
+/// Toggle archetype-aware gating on `bluff_damp` (`bdamp_arch=1`).
+pub fn Engine.set_bluff_damp_arch(mut e: Engine, on: bool) { e.brain.bluff_damp_arch = on }
+
+/// Toggle 6-max 100bb GTO RFI seat-based preflop open prior (`gtorfi=1`).
+pub fn Engine.set_gto_rfi(mut e: Engine, on: bool) { e.brain.gto_rfi = on }
+
+/// Configure optional lean 72-input `Policy72` opponent ensemble (`p72` + `more72`).
+pub fn Engine.set_p72(mut e: Engine, p72: Option<Policy72>, more72: Vec<Policy72>) {
+    e.brain.p72 = p72.clone()
+    e.brain.more72 = more72.clone()
+}
 
 /// Inspect unified Opponent Intelligence V2 belief for a named opponent.
 pub fn Engine.belief_of(e: Engine, name: str) -> OpponentBelief {
@@ -248,6 +264,7 @@ pub fn Engine.decide_with(mut e: Engine, spot: svan.api.Spot, atlas: AtlasIndex,
     e.brain.deviate(k, mut t)
     e.brain.apply_bluff_damp(k, mut t)
     e.brain.apply_exploit_ctrl(k, mut t)
+    e.brain.apply_exploit_v2(k, mut t)
     e.settle(spot, t)
 }
 
@@ -274,11 +291,14 @@ pub fn Engine.decide_wide_with(mut e: Engine, spot: svan.api.Spot, workers: u64,
     e.brain.deviate(k, mut t)
     e.brain.apply_bluff_damp(k, mut t)
     e.brain.apply_exploit_ctrl(k, mut t)
+    e.brain.apply_exploit_v2(k, mut t)
     e.settle(spot, t)
 }
 
 /// `count` rounds at the same time, in the order of their seeds.
+/// Runs inline without task-pool wake/join overhead when `count <= 1`.
 fn Brain.think_wide(b: Brain, k: Track, hand: u64, seed: u64, count: u64, atlas: AtlasIndex, raw: [u8]) -> Vec<Thought> needs { std.tasks.Tasks } {
+    if count <= 1 { return [b.think_atlas(k, hand, ROUND, seed, atlas, raw)] }
     std.tasks.for_n_bounded(count, count, { i => b.think_atlas(k, hand, ROUND, seed + i, atlas, raw) })
 }
 

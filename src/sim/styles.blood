@@ -8,6 +8,10 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
 
 fn work() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() < 4 {
+        std.sys.Stdio.write_out("usage: styles HANDS.jsonl NET COUNT MIN_HANDS\n")?
+        return
+    }
     let hands = svan.sim.train.load_hands_file(args[0])?
     let b = svan.sim.arena.load_brain(args[1])?
     let count = std.num.parse_u64(args[2]) ?? 1000

@@ -9,7 +9,10 @@ export PATH=$HOME/.blood/bin:$PATH
 bin=target/daily-$(git rev-parse --short HEAD); mkdir -p "$bin" "$(dirname "$out")"
 for m in results truth times knowledge dailyreport; do [ -x "$bin/$m" ] || blood build --release "svan.sim.$m.main" -o "$bin/$m" >/dev/null; done
 tmp=$(mktemp -d); trap 'rm -r "$tmp"' EXIT
-cat "$from"/hands-*.jsonl >"$tmp/hands"
+: >"$tmp/hands"
+for f in "$from"/hands-*.jsonl; do
+    [ -e "$f" ] && cat "$f" >>"$tmp/hands"
+done
 : >"$tmp/decisions"
 for f in "$from"/decisions-*.jsonl; do
     [ -e "$f" ] && cat "$f" >>"$tmp/decisions"
@@ -24,7 +27,7 @@ open=$([ -f "$from/web/incidents.json" ] && echo "$from/web/incidents.json" || t
 mv "$out.new" "$out"
 # Latest pre-registered experiments for the website's Experiments table (atomic replace inside the tool).
 mkdir -p "$from/web"
-python3 -I tools/experiment.py lab --out "$from/web/experiments.json" >/dev/null || true
+python3 -I tools/experiment.py lab --out "$from/web/experiments.json" >/dev/null || echo "ALARM: experiment.py lab failed to refresh web/experiments.json" >>"$out"
 grep -E '^ALARM|^No alarm' "$out" || true
 work=${SVAN_WORK:-$HOME/work}
 if [ -x "$work/queue/review.py" ]; then

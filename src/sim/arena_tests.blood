@@ -34,6 +34,15 @@ test "sum_up error is zero for identical values" {
     assert m == 3.0 && e == 0.0 && c == 3.0
 }
 
+test "sum_up uses unbiased sample standard error" {
+    // [-1, 1]: mean=0, sample var=2, SE=sqrt(2/2)=1.0 (population formula would give 0.7071).
+    let (m1, e1, _) = sum_up([-1.0f32, 1.0f32])
+    assert std.f32.abs(m1) < 1e-6 && std.f32.abs(e1 - 1.0) < 1e-5
+    // [2, 4, 6, 8]: mean=5, sum_sq_dev=20, sample var=20/3, SE=sqrt(5/3)=1.2909944.
+    let (m2, e2, _) = sum_up([2.0f32, 4.0f32, 6.0f32, 8.0f32])
+    assert std.f32.abs(m2 - 5.0) < 1e-6 && std.f32.abs(e2 - 1.2909944) < 1e-5
+}
+
 priv fn test_masks(c0: str, c1: str, c2: str) -> ([u64; 6], u64) {
     let m0 = svan.poker.set_of(svan.poker.parse_cards(c0) ?? [])
     let m1 = svan.poker.set_of(svan.poker.parse_cards(c1) ?? [])

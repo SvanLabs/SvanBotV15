@@ -407,7 +407,7 @@ pub fn main() -> u8 {
         if args.contains("--check") { return if svan.engine.self_test() { 0 } else { 1 } }
     }
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
-        if std.sys.Env.var("SVAN_LOCAL") is .Some(_) {
+        if env_bool("SVAN_LOCAL") {
             // A stand-in venue on this computer: the usual client refuses its address.
             let rest = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, ..http.ClientReactorConfig.default() }
             provide { http.Client.Reactor(rest) } { return run() }

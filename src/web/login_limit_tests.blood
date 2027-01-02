@@ -1,0 +1,29 @@
+namespace svan.web
+
+test "login rate limit allows free tries, backs off exponentially, resets on success" {
+    provide { std.sys.Host } {
+        let base = "/tmp/svan-login-limit-test-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$base/web") ?? assert false
+        let t0: i64 = 1_700_000_000_000
+        for _ in 0..4u64 {
+            note_login_fail(base, t0)
+            assert login_wait_ms(base, t0) == 0
+        }
+        // 5th wrong attempt triggers 2s backoff
+        note_login_fail(base, t0)
+        assert login_wait_ms(base, t0) == 2_000
+        assert login_wait_ms(base, t0 + 1_500) == 500
+        assert login_wait_ms(base, t0 + 2_000) == 0
+        // 6th wrong attempt doubles backoff to 4s
+        note_login_fail(base, t0 + 2_500)
+        assert login_wait_ms(base, t0 + 2_500) == 4_000
+        // Idle > 15 min clears throttle
+        assert login_wait_ms(base, t0 + 2_500 + 15 * 60_000) == 0
+        // Successful login removes throttle state
+        clear_login_fail(base)
+        assert login_wait_ms(base, t0 + 2_500) == 0
+        let _ = try std.sys.Fs.remove("$base/web/login-limit")
+        let _ = try std.sys.Fs.remove("$base/web")
+        let _ = try std.sys.Fs.remove(base)
+    }
+}

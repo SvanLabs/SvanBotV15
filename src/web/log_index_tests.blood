@@ -1,0 +1,276 @@
+/// Differential parity, incremental refresh, corruption/fallback, invalidation, and bounded-latency
+/// tests for the sidecar JSONL log index (`log_index.blood`) and player dossier cache (`profile.blood`).
+namespace svan.web
+
+priv fn idx_line(id: str, t: i64, hole: str, bot_name: str, net_part: str) -> str {
+    let base = ANN.replace("ID", id).replace("TIME", "$t").replace("\"me\"", "\"$bot_name\"")
+    let extra = if hole.is_empty() { net_part } else if net_part.is_empty() { ",\"h\":\"$hole\"" } else { ",\"h\":\"$hole\"$net_part" }
+    "${base[0..base.len() - 1]}$extra}\n"
+}
+
+priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+}
+
+test "log_budget_per_file respects 100 MiB total budget past 25 logs" {
+    assert log_budget_per_file(0) == TOTAL_LOG_BUDGET
+    assert log_budget_per_file(1) == TOTAL_LOG_BUDGET
+    assert log_budget_per_file(25) == 4 * 1024 * 1024
+    assert log_budget_per_file(30) * 30 <= TOTAL_LOG_BUDGET
+    assert log_budget_per_file(100) * 100 <= TOTAL_LOG_BUDGET
+    assert log_budget_per_file(1000) * 1000 <= TOTAL_LOG_BUDGET
+    assert log_budget_per_file(1000) > 0
+}
+
+test "indexed hands_json and hand_json are byte-identical to unindexed across filters and edge cases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("idx-parity")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let one = std.bytes.Bytes.new()
+        let two = std.bytes.Bytes.new()
+        let dec = std.bytes.Bytes.new()
+        for i in 1i64..=70 {
+            let hole: str = if i % 5 == 0 { "AhKs" } else if i % 7 == 0 { "7c7d" } else { "" }
+            let net: str = if i % 3 == 0 { ",\"net\":-45" } else { "" }
+            one.push_str(idx_line("a$i", 1_798_502_400_000 + i * 10, hole, "me", net))
+            two.push_str(idx_line("b$i", 1_798_502_400_000 + i * 10 + 5, hole, "us", ""))
+            if i % 10 == 0 {
+                dec.push_str("{\"hand\":\"a$i\",\"at\":${1_798_502_400_000 + i * 10 - 1},\"ms\":3}\n")
+                dec.push_str("{\"hand\":\"a$i\",\"at\":${1_798_502_400_000 + i * 10},\"ms\":5}\n")
+            }
+        }
+        // Tie-timestamp siblings, duplicate id (newest wins), undated/overflow/negative lines, blank line, torn tail.
+        one.push_str("\n")
+        one.push_str(idx_line("tie1", 1_798_502_500_000, "AhKh", "me", ",\"net\":120"))
+        one.push_str(idx_line("tie2", 1_798_502_500_000, "AcKc", "me", ",\"net\":80"))
+        one.push_str(idx_line("dup", 1_798_502_410_000, "", "me", ",\"net\":10"))
+        one.push_str(idx_line("dup", 1_798_502_420_000, "AsAd", "me", ",\"net\":99"))
+        one.push_str(idx_line("zero", 0, "", "me", ""))
+        one.push_str(idx_line("neg", -5, "", "me", ""))
+        one.push_str(idx_line("huge", 9_223_372_036_855, "", "me", ""))
+        one.push_str(idx_line("e\\u0073c1", 1_798_502_430_000, "", "me", ""))
+        one.push_str("{\"cut off")
+        // Valid trailing line without newline in Two, plus torn decision tail.
+        let tail_no_nl = idx_line("b_tail", 1_798_502_500_000, "QhJh", "us", "")
+        two.push_str(tail_no_nl[0..tail_no_nl.len() - 1])
+        dec.push_str("{\"hand\":\"dup\",\"at\":1798502420000,\"ms\":7}\n{\"hand\":\"dup\",\"ms")
+        std.sys.Fs.write_atomic("${dir.path()}/hands-One.jsonl", one.view_of())?
+        std.sys.Fs.write_atomic("${dir.path()}/hands-Two.jsonl", two.view_of())?
+        std.sys.Fs.write_atomic("${dir.path()}/decisions-One.jsonl", dec.view_of())?
+        let ours: Vec<str> = ["me", "us"]
+        let queries: Vec<str> = [
+            "",
+            "before=1798502500000",
+            "before=1798502400205",
+            "day=2026-12-29",
+            "day=1970-01-01",
+            "day=not-a-day",
+            "player=bo",
+            "player=nobody",
+            "id=b70",
+            "id=B7",
+            "id=tie",
+            "id=esc",
+            "id=missing",
+            "cards=AK",
+            "cards=AKs",
+            "cards=77",
+            "order=most",
+            "bot=ME&went=lost&least=40",
+            "least=60&player=bo&end=won&place=SB",
+            "v=ab&day=2026-12-29",
+        ]
+        // Run twice: first builds the index, second hits the warm index.
+        for _ in 0..2 {
+            for q in queries {
+                let got = hands_json_with_mode(dir.path(), Wanted.from(q), ours, true)
+                let want = hands_json_with_mode(dir.path(), Wanted.from(q), ours, false)
+                assert got == want
+            }
+            for (log, id) in [("One", "a70"), ("One", "dup"), ("One", "zero"), ("One", "neg"), ("One", "huge"), ("One", "missing"), ("Two", "b_tail"), ("Two", "b10")] {
+                let got = hand_json_with_mode(dir.path(), log, id, true)
+                let want = hand_json_with_mode(dir.path(), log, id, false)
+                assert got == want
+            }
+        }
+        assert std.sys.Fs.exists("${dir.path()}/web/idx/hands-One.idx")?
+        assert std.sys.Fs.exists("${dir.path()}/web/idx/hands-Two.idx")?
+        assert std.sys.Fs.exists("${dir.path()}/web/idx/decisions-One.idx")?
+    }
+}
+
+test "sidecar index refreshes incrementally on append, handles torn tails, and rebuilds on truncate or replace" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("idx-inc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log_path = "${dir.path()}/hands-One.jsonl"
+        let idx_path = "${dir.path()}/web/idx/hands-One.idx"
+        let ours: Vec<str> = ["me"]
+        let part1 = ""
+        for i in 1i64..=10 { part1.push(idx_line("h$i", 1000 + i * 10, "", "me", "")) }
+        std.sys.write_text(log_path, part1)?
+        assert hands_json(dir.path(), Wanted {}, ours) == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        let st1 = std.sys.Fs.stat(idx_path)?
+        assert st1.len == IDX_HEADER_LEN + 10 * IDX_REC_LEN
+        // Append 5 complete lines plus a torn trailing line: only the 5 complete lines persist in `.idx`.
+        let part2 = ""
+        for i in 11i64..=15 { part2.push(idx_line("h$i", 1000 + i * 10, "", "me", "")) }
+        let full16 = idx_line("h16", 1160, "", "me", "")
+        append_text(log_path, "$part2${full16[0..25]}")?
+        assert hands_json(dir.path(), Wanted {}, ours) == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        assert hand_json(dir.path(), "One", "h15") == hand_json_with_mode(dir.path(), "One", "h15", false)
+        assert hand_json(dir.path(), "One", "h16").is_none()
+        assert std.sys.Fs.stat(idx_path)?.len == IDX_HEADER_LEN + 15 * IDX_REC_LEN
+        // Finish writing the previously torn 16th line: incremental refresh picks it up cleanly.
+        append_text(log_path, full16[25..full16.len()].clone())?
+        assert hands_json(dir.path(), Wanted {}, ours) == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        assert hand_json(dir.path(), "One", "h16") == hand_json_with_mode(dir.path(), "One", "h16", false)
+        assert std.sys.Fs.stat(idx_path)?.len == IDX_HEADER_LEN + 16 * IDX_REC_LEN
+        // Truncate/rotate to a shorter log: index rebuilds from scratch.
+        let rotated = "${idx_line("r1", 2000, "", "me", "")}${idx_line("r2", 2010, "", "me", "")}"
+        std.sys.write_text(log_path, rotated)?
+        assert hands_json(dir.path(), Wanted {}, ours) == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        assert hand_json(dir.path(), "One", "h1").is_none()
+        assert hand_json(dir.path(), "One", "r2") == hand_json_with_mode(dir.path(), "One", "r2", false)
+        assert std.sys.Fs.stat(idx_path)?.len == IDX_HEADER_LEN + 2 * IDX_REC_LEN
+        // Same-length in-place replacement: content fingerprint catches it and rebuilds.
+        let same_len = "${idx_line("x1", 3000, "", "me", "")}${idx_line("x2", 3010, "", "me", "")}"
+        assert same_len.len() == rotated.len()
+        std.sys.write_text(log_path, same_len)?
+        assert hands_json(dir.path(), Wanted {}, ours) == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        assert hand_json(dir.path(), "One", "x2") == hand_json_with_mode(dir.path(), "One", "x2", false)
+        // Atomic rename replacement (new inode): rebuilds cleanly.
+        let replaced = "${idx_line("y1", 4000, "", "me", "")}${idx_line("y2", 4010, "", "me", "")}"
+        std.sys.Fs.write_atomic(log_path, replaced)?
+        assert hands_json(dir.path(), Wanted {}, ours) == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        assert hand_json(dir.path(), "One", "y2") == hand_json_with_mode(dir.path(), "One", "y2", false)
+    }
+}
+
+test "tail-window index boundaries match read_log_lines_indexed byte for byte" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("idx-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let l1 = idx_line("h1", 100, "", "me", "")
+        let l2 = idx_line("h2", 200, "", "me", "")
+        let l3 = idx_line("h3", 300, "", "me", "")
+        let all = "$l1$l2$l3"
+        let path = "${dir.path()}/hands-One.jsonl"
+        std.sys.Fs.write_atomic(path, all)?
+        // Test caps right below, equal to, and above the newline boundary before `l3`.
+        for cap in [l3.len() - 1, l3.len(), l3.len() + 1, l2.len() + l3.len(), l2.len() + l3.len() + 1, all.len()] {
+            let expected = read_log_lines_indexed(path, 0, std.i64.MAX, cap).0
+            let meta = ensure_log_index(dir.path(), "hands-One.jsonl", INDEX_KIND_HANDS, cap) ?? fail std.NotFound {}
+            let recs = read_index_batch(meta.idx_path, 0, meta.record_count) ?? fail std.NotFound {}
+            let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let got: Vec<str> = []
+            for r in recs { if r.offset >= meta.min_offset { got.push(read_line_at(fd, r)) } }
+            assert got == expected
+        }
+    }
+}
+
+test "corrupt sidecar index and unwritable idx dir fall back cleanly without failing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("idx-err")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ours: Vec<str> = ["me"]
+        std.sys.write_text("${dir.path()}/hands-One.jsonl", "${idx_line("h1", 100, "", "me", "")}${idx_line("h2", 200, "", "me", "")}")?
+        std.sys.write_text("${dir.path()}/decisions-One.jsonl", "{\"hand\":\"h2\",\"at\":199,\"ms\":4}\n")?
+        // Plant corrupt sidecars before querying.
+        std.sys.Fs.make_dir_all("${dir.path()}/web/idx")?
+        std.sys.write_text("${dir.path()}/web/idx/hands-One.idx", "BADMAGIC_TRUNCATED")?
+        std.sys.write_text("${dir.path()}/web/idx/decisions-One.idx", "SVANIDX1\x00\x00\x00")?
+        assert hands_json(dir.path(), Wanted {}, ours) == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        assert hand_json(dir.path(), "One", "h2") == hand_json_with_mode(dir.path(), "One", "h2", false)
+        // Now block `<data>/web/idx` with a regular file so sidecar writes fail: fallback must still succeed.
+        let dir2 = std.r#test.TempDir.with_prefix("idx-ro")?
+        defer std.r#test.TempDir.close_quiet(move dir2)
+        std.sys.Fs.make_dir_all("${dir2.path()}/web")?
+        std.sys.write_text("${dir2.path()}/web/idx", "not-a-directory")?
+        std.sys.write_text("${dir2.path()}/hands-One.jsonl", idx_line("h1", 100, "", "me", ""))?
+        std.sys.write_text("${dir2.path()}/decisions-One.jsonl", "{\"hand\":\"h1\",\"at\":99,\"ms\":2}\n")?
+        let people = People {}
+        people.players.insert("eve", Profile { hands: 5 })
+        std.sys.Fs.write_atomic("${dir2.path()}/web/players.json", std.json.encode(people))?
+        assert hands_json(dir2.path(), Wanted {}, ours) == hands_json_with_mode(dir2.path(), Wanted {}, ours, false)
+        assert hand_json(dir2.path(), "One", "h1") == hand_json_with_mode(dir2.path(), "One", "h1", false)
+        assert dossier(dir2.path(), "Eve") == dossier_uncached(dir2.path(), "Eve")
+    }
+}
+
+test "dossier cache matches uncached JSON byte-for-byte and invalidates immediately on update" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("plr-idx")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let data = dir.path()
+        std.sys.Fs.make_dir_all("$data/web")?
+        let people = People { ours: ["svanar"], field: Profile { hands: 500, plays: 120, raises: 80 } }
+        people.players.insert("svanar", Profile { hands: 40, plays: 15, net: 200, priced: 40 })
+        people.players.insert("<b>eve</b> & co", Profile { hands: 7, shown: [Shown { at: 1000, hole: "AhKs", board: "Td2s6d", net: -40 }] })
+        people.board.insert("svanar", Rank { rank: 3, name: "Svanar", score: 7000, hands: 40 })
+        people.board.insert("far", Rank { rank: 9, name: "Far", score: 5100, hands: 12 })
+        std.sys.Fs.write_atomic("$data/web/players.json", std.json.encode(people))?
+        // Cold call builds `players.idx`; warm call serves from `players.idx`.
+        for _ in 0..2 {
+            for who in ["Svanar", "<b>Eve</b> & co", "FAR", "nobody"] {
+                assert dossier(data, who) == dossier_uncached(data, who)
+            }
+        }
+        assert std.sys.Fs.exists("$data/web/idx/players.idx")?
+        // Atomic update: immediate invalidation.
+        people.players.insert("svanar", Profile { hands: 99, plays: 33, net: 450, priced: 99 })
+        people.board.insert("newbie", Rank { rank: 1, name: "Newbie", score: 9999, hands: 50 })
+        std.sys.Fs.write_atomic("$data/web/players.json", std.json.encode(people))?
+        assert dossier(data, "svanar") == dossier_uncached(data, "svanar")
+        assert (dossier(data, "svanar") ?? "").contains("\"hands\":99")
+        assert dossier(data, "Newbie") == dossier_uncached(data, "Newbie")
+        // In-place overwrite (same inode): fingerprint catches it immediately.
+        people.players.insert("svanar", Profile { hands: 123, plays: 44, net: 500, priced: 123 })
+        std.sys.write_text("$data/web/players.json", std.json.encode(people))?
+        assert dossier(data, "svanar") == dossier_uncached(data, "svanar")
+        assert (dossier(data, "svanar") ?? "").contains("\"hands\":123")
+        // Corrupt cache rebuilds cleanly.
+        std.sys.write_text("$data/web/idx/players.idx", "SVANPLR1_CORRUPT")?
+        assert dossier(data, "svanar") == dossier_uncached(data, "svanar")
+        // Removing players.json immediately returns None instead of serving stale cache.
+        std.sys.Fs.remove("$data/web/players.json")?
+        assert dossier(data, "svanar").is_none()
+    }
+}
+
+test "warm indexed hands_json and hand_json stay fast and bounded on multi-MB logs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("idx-perf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hands_buf = std.bytes.Bytes.with_capacity(6 * 1024 * 1024)
+        let dec_buf = std.bytes.Bytes.with_capacity(2 * 1024 * 1024)
+        let count: i64 = 20_000
+        for i in 1i64..=count {
+            hands_buf.push_str(idx_line("h$i", 1_798_502_400_000 + i * 10, "", "me", ""))
+            if i % 2 == 0 {
+                dec_buf.push_str("{\"hand\":\"h$i\",\"at\":${1_798_502_400_000 + i * 10},\"ms\":5,\"think\":{\"move\":\"call\"}}\n")
+            }
+        }
+        std.sys.Fs.write_atomic("${dir.path()}/hands-Big.jsonl", hands_buf.view_of())?
+        std.sys.Fs.write_atomic("${dir.path()}/decisions-Big.jsonl", dec_buf.view_of())?
+        let ours: Vec<str> = ["me"]
+        // Warm up sidecar indexes.
+        let warm_hands = hands_json(dir.path(), Wanted {}, ours)
+        let warm_hand = hand_json(dir.path(), "Big", "h19998")
+        assert warm_hands == hands_json_with_mode(dir.path(), Wanted {}, ours, false)
+        assert warm_hand == hand_json_with_mode(dir.path(), "Big", "h19998", false)
+        // Measure warm latency across 5 calls and confirm p95 is tightly bounded.
+        let t0 = std.sys.Clock.now()
+        for _ in 0..5 {
+            assert hands_json(dir.path(), Wanted {}, ours) == warm_hands
+            assert hand_json(dir.path(), "Big", "h19998") == warm_hand
+        }
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        // 5 pairs of warm calls on a ~5 MB log should finish in a few milliseconds (generous 500 ms CI ceiling).
+        assert elapsed_ms < 500
+    }
+}

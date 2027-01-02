@@ -46,6 +46,25 @@ test "too few tables give no verdict" {
     assert judge(same(MIN_TABLES, 50.0)).outcome == Outcome.Better
 }
 
+test "t_critical_95 matches Student-t oracle and avoids anti-conservative z=1.96 at n=30" {
+    assert std.f64.abs(t_critical_95(2) - 12.706204736) < 1e-6
+    assert std.f64.abs(t_critical_95(10) - 2.262157163) < 1e-6
+    assert std.f64.abs(t_critical_95(30) - 2.045229642) < 1e-6
+    assert std.f64.abs(t_critical_95(31) - 2.042272456) < 1e-6
+    assert std.f64.abs(t_critical_95(100) - 1.9842) < 1e-3
+    assert std.f64.abs(t_critical_95(3000) - 1.9608) < 1e-3
+    // Construct n=30 sample with mean/SE = 2.00 (passes z=1.96, must stay Unclear under t_29=2.0452).
+    // Half values = 2.0 + s, half = 2.0 - s -> sample SE = s * sqrt(30/29) / sqrt(30) = s / sqrt(29).
+    // For SE = 1.0, s = sqrt(29) ~= 5.3851648.
+    let s: f32 = 5.3851648
+    let d: Vec<f32> = []
+    for i in 0..30u64 { d.push(if i % 2 == 0 { 2.0 + s } else { 2.0 - s }) }
+    let v = judge(d)
+    assert std.f64.abs(v.mean - 2.0) < 1e-4
+    assert std.f64.abs(v.error - 1.0) < 1e-4
+    assert v.low < 0.0 && v.outcome == Outcome.Unclear && !passed(v)
+}
+
 test "a true gain as large as the gate says it sees passes four times out of five" {
     let v = judge(same(100, 0.0))
     assert sees(v) == 0.0
@@ -90,6 +109,14 @@ test "switch_on parses per-side build switches including dev and gate fixes" {
     assert switch_on(mut b, "sure=1") && b.sure_fold
     assert switch_on(mut b, "pos=1") && b.pos_fix
     assert switch_on(mut b, "clamp=1") && b.clamp_min
+    assert !b.pf_bb_sizes
+    assert switch_on(mut b, "pfbb=1") && b.pf_bb_sizes
+    assert switch_on(mut b, "pfbb=0") && !b.pf_bb_sizes
+    assert switch_on(mut b, "xctrl2=1") && b.exploit_v2
+    assert switch_on(mut b, "xctrl2=0") && !b.exploit_v2
+    assert !b.gto_rfi
+    assert switch_on(mut b, "gtorfi=1") && b.gto_rfi
+    assert switch_on(mut b, "gtorfi=0") && !b.gto_rfi
     assert switch_on(mut b, "dev=1") && b.deviation
     assert switch_on(mut b, "dev=0") && !b.deviation
     assert !b.safe_exploit
@@ -109,6 +136,8 @@ test "switch_on parses per-side build switches including dev and gate fixes" {
     assert switch_on(mut b, "bdamp=1") && std.f32.abs(b.bluff_damp - svan.engine.BLUFF_DAMP_DEFAULT) < 1.0e-6
     assert switch_on(mut b, "bdamp=0.10") && std.f32.abs(b.bluff_damp - 0.10) < 1.0e-6
     assert !switch_on(mut b, "bdamp=0.90")
+    assert switch_on(mut b, "bdamp_arch=1") && b.bluff_damp_arch
+    assert switch_on(mut b, "bdamp_arch=0") && !b.bluff_damp_arch
     assert !switch_on(mut b, "bogus")
 }
 

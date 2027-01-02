@@ -22,6 +22,12 @@ import sys
 import time
 
 
+def _num(val, default=0):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return val
+    return default
+
+
 def python_queries(paths):
     """Return (Q1 counts, Q2 table) computed by reading each file line by line."""
     per_bot = {}
@@ -30,16 +36,24 @@ def python_queries(paths):
         bot = os.path.basename(path)[len("decisions-"):-len(".jsonl")]
         with open(path) as f:
             for line in f:
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
                 think = rec.get("think")
-                if not think:
+                if not isinstance(think, dict) or not think:
                     continue
                 per_bot[bot] = per_bot.get(bot, 0) + 1
-                key = (rec.get("street", -1), think.get("move", "").split()[0])
+                raw_move = think.get("move")
+                move_tok = raw_move.split()[0] if isinstance(raw_move, str) and raw_move.split() else ""
+                street = _num(rec.get("street"), -1)
+                key = (street, move_tok)
                 cell = agg.setdefault(key, [0, 0.0, 0.0])
                 cell[0] += 1
-                cell[1] += rec.get("ms", 0)
-                cell[2] += think.get("win", 0.0) or 0.0
+                cell[1] += _num(rec.get("ms"), 0)
+                cell[2] += _num(think.get("win"), 0.0)
     q2 = {k: (v[0], round(v[1] / v[0], 3), round(v[2] / v[0], 6)) for k, v in agg.items()}
     return sorted(per_bot.items()), sorted(q2.items())
 
@@ -88,7 +102,17 @@ def main(argv):
         print(__doc__)
         return 2
     data_dir = argv[1]
-    repeat = int(argv[argv.index("--repeat") + 1]) if "--repeat" in argv else 3
+    repeat = 3
+    if "--repeat" in argv:
+        idx = argv.index("--repeat")
+        if idx + 1 >= len(argv):
+            print("bench_logs.py: --repeat needs an integer", file=sys.stderr)
+            return 2
+        try:
+            repeat = max(1, int(argv[idx + 1]))
+        except ValueError:
+            print(f"bench_logs.py: --repeat needs an integer, got {argv[idx + 1]!r}", file=sys.stderr)
+            return 2
     paths = sorted(glob.glob(os.path.join(data_dir, "decisions-*.jsonl")))
     size_mb = sum(os.path.getsize(p) for p in paths) / 1e6
     print(f"files: {len(paths)}  total {size_mb:.1f} MB  repeat: {repeat}")

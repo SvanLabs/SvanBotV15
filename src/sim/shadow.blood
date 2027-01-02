@@ -177,6 +177,118 @@ priv fn visible_board(board: [u8], street: u64) -> Vec<u8> {
     out
 }
 
+/// Evaluates one hero decision turn against both baseline and challenger engines.
+fn eval_shadow_turn(
+    spot: svan.api.Spot,
+    rec: svan.api.Record,
+    t: svan.poker.Table,
+    hero_pos: u64,
+    mut base: svan.engine.Engine,
+    mut chal: svan.engine.Engine,
+    idx: svan.engine.AtlasIndex,
+    raw: [u8],
+    mut rep: ShadowReport,
+    mut base_ms: Vec<f64>,
+    mut chal_ms: Vec<f64>,
+) {
+    let t0 = std.perf.now_ns()
+    let mb = base.decide_with(spot, idx, raw)
+    let dt_b = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let t1 = std.perf.now_ns()
+    let mc = chal.decide_with(spot, idx, raw)
+    let dt_c = (std.perf.now_ns() - t1).to_f64() / 1_000_000.0
+
+    rep.turns += 1
+    base_ms.push(dt_b)
+    chal_ms.push(dt_c)
+    if dt_b > rep.base_max_ms { rep.base_max_ms = dt_b }
+    if dt_c > rep.chal_max_ms { rep.chal_max_ms = dt_c }
+    if base.samples() == 0 { rep.base_safe += 1 }
+    if chal.samples() == 0 { rep.chal_safe += 1 }
+    if !is_legal_move(spot, mb) { rep.base_illegal += 1 }
+    if !is_legal_move(spot, mc) { rep.chal_illegal += 1 }
+
+    let kb = move_kind(mb)
+    let kc = move_kind(mc)
+    if mb == mc { rep.exact_same += 1 }
+    if kb == kc {
+        rep.kind_same += 1
+        if kb == 2 && mb != mc { rep.size_changed += 1 }
+    } else if kb == 0 && kc > 0 { rep.fold_to_continue += 1 }
+    else if kb > 0 && kc == 0 { rep.continue_to_fold += 1 }
+    else if kb == 1 && kc == 2 { rep.passive_to_raise += 1 }
+    else if kb == 2 && kc == 1 { rep.raise_to_passive += 1 }
+
+    let has_trapper = false
+    for p in 0..rec.players.len() {
+        if p == hero_pos || p >= t.n || !t.live(p) { continue }
+        let bel = chal.belief_of(rec.players[p].name)
+        rep.opp_checks += 1
+        let dom = bel.archetype.dominant
+        if dom < 6 { rep.arch_counts[dom] += 1 }
+        if dom == svan.engine.ARCH_TRAPPER && bel.archetype.confidence > 0.25 { has_trapper = true }
+        if bel.shift_detected { rep.shift_checks += 1 }
+        rep.trust_sum += bel.exploit_trust.to_f64()
+        if bel.exploit_trust > rep.trust_max { rep.trust_max = bel.exploit_trust }
+        rep.shift_sum += bel.shift_score.to_f64()
+        if bel.shift_score > rep.shift_max { rep.shift_max = bel.shift_score }
+    }
+    if has_trapper {
+        rep.trapper_turns += 1
+        if mb != mc { rep.trapper_diff += 1 }
+    }
+}
+
+/// Replays one evaluation hand, returning after all hero turns are scored.
+fn replay_shadow_hand(
+    h: ShadowHand,
+    bot_filter: str,
+    mut base: svan.engine.Engine,
+    mut chal: svan.engine.Engine,
+    idx: svan.engine.AtlasIndex,
+    raw: [u8],
+    mut rep: ShadowReport,
+    mut base_ms: Vec<f64>,
+    mut chal_ms: Vec<f64>,
+) {
+    let .Some((hero_pos, hero_seat)) = find_hero(h.rec, bot_filter) else { return }
+    let hole = if h.hole.len() == 2 { h.hole.clone() } else { shown_for(h.rec, hero_seat) }
+    if hole.len() != 2 { return }
+    let .Some(r) = svan.engine.Replay.start(h.rec.players, h.rec.button, h.rec.big_blind) else { return }
+    let t = r.t
+    let past: Vec<svan.api.Act> = []
+    for a in h.rec.acts {
+        let st = a.street.to_u64()
+        if st > 3 || (st > 0 && h.rec.board.len() < st + 2) { return }
+        while t.street < st {
+            if t.actor != t.n || t.won_early() { return }
+            t.next_street()
+        }
+        if t.won_early() { return }
+        if a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != t.actor { return }
+        if t.actor == hero_pos && !a.forced {
+            let spot = svan.api.Spot {
+                hero: hero_seat,
+                button: h.rec.button,
+                big_blind: h.rec.big_blind,
+                players: h.rec.players.clone(),
+                hole: hole.clone(),
+                board: visible_board(h.rec.board.view_of(), t.street),
+                acts: past.clone(),
+                call: t.to_call().to_i64(),
+                min_raise_to: if t.can_raise() { t.min_to().to_i64() } else { 0 },
+                max_raise_to: if t.can_raise() { t.max_to().to_i64() } else { 0 },
+            }
+            eval_shadow_turn(spot, h.rec, t, hero_pos, mut base, mut chal, idx, raw, mut rep, mut base_ms, mut chal_ms)
+        }
+        let to = std.num.min(t.street_in[t.actor].to_i64() + a.added, t.max_to().to_i64()).to_i32()
+        if a.kind is .Fold { t.fold() }
+        else if to > t.high && t.can_raise() { t.raise_to(to) }
+        else { t.call() }
+        past.push(a)
+    }
+}
+
 /// Replays real hero turns across `hands[warmup..]` through incumbent vs `opp_v2 + exploit_ctrl`.
 pub fn replay_shadow(hands: [ShadowHand], eval_hands: u64, bot_filter: str, idx: svan.engine.AtlasIndex, raw: [u8]) -> ShadowReport {
     let rep = ShadowReport { hands_total: hands.len }
@@ -203,93 +315,7 @@ pub fn replay_shadow(hands: [ShadowHand], eval_hands: u64, bot_filter: str, idx:
     for h_idx in 0..hands.len {
         let h = hands[h_idx]
         if h_idx >= warm {
-            if find_hero(h.rec, bot_filter) is .Some((hero_pos, hero_seat)) {
-                let hole = if h.hole.len() == 2 { h.hole.clone() } else { shown_for(h.rec, hero_seat) }
-                if hole.len() == 2 {
-                    if svan.engine.Replay.start(h.rec.players, h.rec.button, h.rec.big_blind) is .Some(r) {
-                        let t = r.t
-                        let past: Vec<svan.api.Act> = []
-                        let ok = true
-                        for a in h.rec.acts {
-                            let st = a.street.to_u64()
-                            if st > 3 || (st > 0 && h.rec.board.len() < st + 2) { ok = false; break }
-                            while t.street < st {
-                                if t.actor != t.n || t.won_early() { ok = false; break }
-                                t.next_street()
-                            }
-                            if !ok || t.won_early() { break }
-                            if a.seat > 15 || r.at[a.seat.to_u64()].to_u64() != t.actor { ok = false; break }
-                            if t.actor == hero_pos && !a.forced {
-                                let spot = svan.api.Spot {
-                                    hero: hero_seat,
-                                    button: h.rec.button,
-                                    big_blind: h.rec.big_blind,
-                                    players: h.rec.players.clone(),
-                                    hole: hole.clone(),
-                                    board: visible_board(h.rec.board.view_of(), t.street),
-                                    acts: past.clone(),
-                                    call: t.to_call().to_i64(),
-                                    min_raise_to: if t.can_raise() { t.min_to().to_i64() } else { 0 },
-                                    max_raise_to: if t.can_raise() { t.max_to().to_i64() } else { 0 },
-                                }
-                                let t0 = std.perf.now_ns()
-                                let mb = base.decide_with(spot, idx, raw)
-                                let dt_b = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-                                let t1 = std.perf.now_ns()
-                                let mc = chal.decide_with(spot, idx, raw)
-                                let dt_c = (std.perf.now_ns() - t1).to_f64() / 1_000_000.0
-
-                                rep.turns += 1
-                                base_ms.push(dt_b)
-                                chal_ms.push(dt_c)
-                                if dt_b > rep.base_max_ms { rep.base_max_ms = dt_b }
-                                if dt_c > rep.chal_max_ms { rep.chal_max_ms = dt_c }
-                                if base.samples() == 0 { rep.base_safe += 1 }
-                                if chal.samples() == 0 { rep.chal_safe += 1 }
-                                if !is_legal_move(spot, mb) { rep.base_illegal += 1 }
-                                if !is_legal_move(spot, mc) { rep.chal_illegal += 1 }
-
-                                let kb = move_kind(mb)
-                                let kc = move_kind(mc)
-                                if mb == mc { rep.exact_same += 1 }
-                                if kb == kc {
-                                    rep.kind_same += 1
-                                    if kb == 2 && mb != mc { rep.size_changed += 1 }
-                                } else {
-                                    if kb == 0 && kc > 0 { rep.fold_to_continue += 1 }
-                                    else if kb > 0 && kc == 0 { rep.continue_to_fold += 1 }
-                                    else if kb == 1 && kc == 2 { rep.passive_to_raise += 1 }
-                                    else if kb == 2 && kc == 1 { rep.raise_to_passive += 1 }
-                                }
-
-                                let has_trapper = false
-                                for p in 0..h.rec.players.len() {
-                                    if p == hero_pos || p >= t.n || !t.live(p) { continue }
-                                    let bel = chal.belief_of(h.rec.players[p].name)
-                                    rep.opp_checks += 1
-                                    let dom = bel.archetype.dominant
-                                    if dom < 6 { rep.arch_counts[dom] += 1 }
-                                    if dom == svan.engine.ARCH_TRAPPER && bel.archetype.confidence > 0.25 { has_trapper = true }
-                                    if bel.shift_detected { rep.shift_checks += 1 }
-                                    rep.trust_sum += bel.exploit_trust.to_f64()
-                                    if bel.exploit_trust > rep.trust_max { rep.trust_max = bel.exploit_trust }
-                                    rep.shift_sum += bel.shift_score.to_f64()
-                                    if bel.shift_score > rep.shift_max { rep.shift_max = bel.shift_score }
-                                }
-                                if has_trapper {
-                                    rep.trapper_turns += 1
-                                    if mb != mc { rep.trapper_diff += 1 }
-                                }
-                            }
-                            let to = std.num.min(t.street_in[t.actor].to_i64() + a.added, t.max_to().to_i64()).to_i32()
-                            if a.kind is .Fold { t.fold() }
-                            else if to > t.high && t.can_raise() { t.raise_to(to) }
-                            else { t.call() }
-                            past.push(a)
-                        }
-                    }
-                }
-            }
+            replay_shadow_hand(h, bot_filter, mut base, mut chal, idx, raw, mut rep, mut base_ms, mut chal_ms)
         }
         base.learn_with(h.rec, idx, raw)
         chal.learn_with(h.rec, idx, raw)

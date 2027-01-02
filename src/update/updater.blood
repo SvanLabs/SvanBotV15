@@ -64,6 +64,8 @@ pub struct Places {
     pub desk: str
     /// The file with the key that versions must be signed with. See `distrust`.
     pub signer: str
+    /// When true (`SVAN_REQUIRE_SIGNER=1`), refuse unsigned offers when `signer` is missing or empty.
+    pub require_signer: bool = false
 }
 
 /// What the owner asked for on the website: `<desk>/order.json`.
@@ -285,7 +287,7 @@ fn Updater.order(u: Updater) -> Option<Order> needs { std.sys.Fs, std.sys.Stdio 
         try { std.sys.Fs.remove(taken)? } catch { re => if re.kind != std.sys.IoKind.NotFound { std.sys.Stdio.eprintln("removing taken order: $re") } }
         return .None
     } }
-    try { std.sys.Fs.remove(taken)? } catch { std.sys.IoError { .. } => return .None }
+    try { std.sys.Fs.remove(taken)? } catch { re => if re.kind != std.sys.IoKind.NotFound { std.sys.Stdio.eprintln("removing taken order: $re") } }
     try { .Some(std.json.decode<Order>(text)?) } catch { std.json.Bad { .. } => .None }
 }
 
@@ -379,7 +381,7 @@ priv fn Updater.prepare(mut u: Updater, id: str, back: bool, now: i64) needs { s
         else if intact(u.at.home, id) { "" }
         else if back { "it is not kept any more" }
         else {
-            try { let _ = fetch(Fetch { next: u.at.next.clone(), home: u.at.home.clone(), id: id.clone(), signer: u.at.signer.clone() })?; "" } catch {
+            try { let _ = fetch(Fetch { next: u.at.next.clone(), home: u.at.home.clone(), id: id.clone(), signer: u.at.signer.clone(), require_signer: u.at.require_signer })?; "" } catch {
                 Refused { why } => { if why == "another version was offered meanwhile" { transient = true }; why },
                 std.sys.IoError { kind, path } => { transient = true; "$kind $path" },
             }
@@ -434,7 +436,13 @@ priv fn Updater.pause_bots(mut u: Updater, now: i64) needs { std.sys.Fs, Machine
     // on a power cut) and exclusive (an owner pause in the race window is never overwritten).
     let mark = "paused by updater ${u.s.paused_at}\n"
     let tmp = "${u.at.data}/web/.paused.updater"
-    std.sys.Fs.write(tmp, std.bytes.of_str(mark))?
+    {
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.Truncate, 420)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.of_str(mark)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
     let linked = try {
         std.sys.Fs.link_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(path))?
         true
@@ -513,13 +521,15 @@ priv fn Updater.wait(mut u: Updater, now: i64) needs { std.sys.Fs, std.sys.Stdio
     let no_updates = std.sys.Fs.exists("${u.at.data}/no-updates") ?? false
     if !u.s.rollback && (no_trials || no_updates) {
         if u.s.resume_bots { u.release_pause()? }
-        if u.pause_logged == 0 || now < u.pause_logged || now - u.pause_logged >= NOTED {
+        let log_now = u.pause_logged == 0 || now < u.pause_logged || now - u.pause_logged >= NOTED
+        if log_now {
             let reason = if no_updates { "no-updates" } else { "no-trials" }
             std.sys.Stdio.eprintln("trial paused: ${u.at.data}/$reason present")
             u.pause_logged = now
         }
         u.s.since = now
         u.s.seen_at = now
+        if log_now { u.save()? }
         return
     }
     u.pause_logged = 0
@@ -646,10 +656,14 @@ priv fn Updater.verdict(mut u: Updater, good: bool, why: str, now: i64) needs { 
         } else {
             u.note(now, "note", "$to has trouble, $why, and there is no version to go back to.")
         }
-    } else if !good && u.s.reached > 0 && u.table(now).0 <= u.s.reached {
-        // The version before does no better, so the new one was not to blame.
-        u.s.bad.retain { id => id != u.s.to }
-        u.note(now, "note", "The version before has the same trouble, so it is not the update. Look at the venue or the account.")
+    } else if !good {
+        let spared = u.spares_bots()
+        let back_on = if spared || u.s.seen == 0 || now - u.s.seen_at < FRESH { 0u64 } else { u.table(now).0 }
+        if back_on <= u.s.reached {
+            // The version before does no better, so the new one was not to blame.
+            u.s.bad.retain { id => id != u.s.to }
+            u.note(now, "note", "The version before has the same trouble, so it is not the update. Look at the venue or the account.")
+        }
     }
     u.s.live = first_line("${u.at.home}/current/version")
     // What did not play is nothing to go back to. Cleanup failures are noted, never a reason

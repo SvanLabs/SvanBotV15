@@ -8,6 +8,7 @@ param(
     [string]$ConfigDir = (Join-Path $env:APPDATA "SvanBot"),
     [string]$DataDir = (Join-Path $env:USERPROFILE "SvanBotData"),
     [switch]$NoBuild,
+    [switch]$InstallTask,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -152,6 +153,18 @@ exit `$LASTEXITCODE
 
 $entries += "dir:$Prefix"
 $entries | Set-Content -Encoding UTF8 $manifest
+
+if ($InstallTask) {
+    foreach ($t in @(
+        @{ Name = "SvanBot"; Script = (Join-Path $BinDir "svan.ps1") },
+        @{ Name = "SvanWeb"; Script = (Join-Path $BinDir "svan-web.ps1") }
+    )) {
+        $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$($t.Script)`"" -WorkingDirectory $DataDir
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        Register-ScheduledTask -TaskName $t.Name -Action $action -Trigger $trigger -Description "SvanBot V15 ($($t.Name))" -Force | Out-Null
+        Write-Host "  Registered Scheduled Task: $($t.Name) (at logon)"
+    }
+}
 
 @"
 # SvanBot V15 file locations (profile: $Profile)

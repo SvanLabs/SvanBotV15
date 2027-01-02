@@ -1,0 +1,24 @@
+/// Regression tests for `Session.player_left` (triaged from TKT-0341 survivor #2 at session.blood:820).
+namespace svan.client
+
+test "player_left removes an opponent without unseating hero, and unseats when hero leaves" {
+    let s = Session.new(5000, "t")
+    let _ = s.connected(0)
+    let _ = s.handle(r#"{"type":"lobby_joined","position":1}"#, 1_000)
+    let _ = s.handle(r#"{"type":"table_joined","table_id":"t1","seat":2,"players":[{"seat":0,"name":"alice","stack":2000},{"seat":2,"name":"me","stack":2000},{"seat":4,"name":"carol","stack":3000}]}"#, 1_000)
+    assert s.seat.state == SeatState.Seated && s.table.hero == .Some(2u8) && s.table.roster.len() == 3
+
+    // Opponent leaves: hero stays seated and only seat 0 leaves the roster.
+    let opp = s.handle(r#"{"type":"player_left","table_id":"t1","seat":0}"#, 2_000)
+    assert opp.is_empty()
+    assert s.seat.state == SeatState.Seated && s.table.hero == .Some(2u8) && s.table.roster.len() == 2
+
+    // Hero leaves: session unseats and emits the note.
+    let mine = s.handle(r#"{"type":"player_left","table_id":"t1","seat":2}"#, 3_000)
+    assert s.seat.state == SeatState.Out && s.table.hero.is_none()
+    let noted = false
+    for o in mine {
+        if o is .Note(msg) { if msg == "left the table" { noted = true } }
+    }
+    assert noted
+}

@@ -32,8 +32,10 @@ pub struct Session {
     pub turn: Option<Turn> = .None,
     /// Hand and token of the last turns on this line, to answer each only once, also when an old one comes again.
     answered: Vec<str> = [],
-    /// The last hands that ended: the venue may send their news again, late.
+    /// The last hands that ended with a record: the venue may send their news again, late.
     finished: Vec<str> = [],
+    /// The last hands whose end the venue sent, with or without a record: news of them is late, not new.
+    ended: Vec<str> = [],
     /// Those of the line before, until the venue has said which turn still waits.
     before: Vec<str> = [],
     /// The turn, as in `answered`, that waits for the venue to show us our cards again.
@@ -102,6 +104,12 @@ pub struct Session {
     pub regime_recent: Vec<svan.engine.RegimeHand> = [],
     /// Our cards in the running hand, kept past its close for `recent`.
     hole: Vec<u8> = [],
+    /// Monotonic table generation, bumped whenever we enter or adopt a table.
+    table_epoch: u64 = 0,
+    /// Last seen `(table_id, epoch)` pairs (bounded); older epochs cannot clobber a newer live table.
+    table_epochs: Vec<(str, u64)> = [],
+    /// Table id of the most recent turn we answered, to scope table-less `action_rejected`.
+    last_turn_table: str = "",
 }
 
 const AUTO_REBUY: str = r#"{"type":"set_auto_rebuy","enabled":true}"#
@@ -186,6 +194,22 @@ priv fn keep_last(move list: Vec<str>, limit: u64) -> Vec<str> {
     keep
 }
 
+/// Drops duplicate turn keys, keeping the last (newest) occurrence and the original order.
+/// Restart/reconnect merge the running file, live view and in-memory answers, which overlap;
+/// without this the 32-key window can hold only ~16 distinct tokens.
+priv fn dedup_keep_last(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        let key = xs[i].clone()
+        let repeated = false
+        for j in (i + 1)..xs.len() {
+            if xs[j] == key { repeated = true; break }
+        }
+        if !repeated { out.push(key) }
+    }
+    out
+}
+
 /// Goes on from the last `view` before a restart: what the website counts and lists, and our cards in the
 /// running hand. The venue shows a player their cards again only when it is their turn, and asking for them
 /// on our turn did not bring them.
@@ -210,7 +234,7 @@ pub fn Session.recall(mut s: Session, view: str) {
         let key = item.as_str() ?? ""
         if key.contains("|") { s.before.push(key.clone()) }
     }
-    s.before = keep_last(std.mem.take(mut s.before), TURNS)
+    s.before = keep_last(dedup_keep_last(std.mem.take(mut s.before)), TURNS)
     let hole = svan.poker.parse_cards(str_of(v, "hole")) ?? []
     if hole.len() != 2 || hole[0] == hole[1] { return }
     s.past_hand = str_of(v, "hand")
@@ -264,13 +288,48 @@ pub fn Session.running(s: Session, now: i64) -> str {
     std.json.encode(Running { at: now, id: s.seat.table.clone(), seq: s.seat.seq, table: s.table.clone(), profile: s.profile.clone(), answered, finished: s.finished.clone() })
 }
 
+/// Bumps `s.table_epoch` and records `(table_id, epoch)` when switching to a different table,
+/// without touching `s.seat` timers.
+priv fn Session.record_epoch(mut s: Session, table_id: str) {
+    if table_id.is_empty() { return }
+    s.table_epoch += 1
+    let kept: Vec<(str, u64)> = []
+    for (id, ep) in s.table_epochs {
+        if id != table_id { kept.push((id.clone(), ep)) }
+    }
+    kept.push((table_id.clone(), s.table_epoch))
+    if kept.len() > 16 {
+        let trimmed: Vec<(str, u64)> = []
+        for i in (kept.len() - 16)..kept.len() { trimmed.push((kept[i].0.clone(), kept[i].1)) }
+        s.table_epochs = trimmed
+    } else {
+        s.table_epochs = kept
+    }
+}
+
+/// Keeps `s.table_epoch` monotonic and records `(table_id, epoch)` for foreign-frame scoping.
+priv fn Session.enter_table(mut s: Session, table_id: str, now: u64) {
+    if table_id.is_empty() { return }
+    if s.seat.table != table_id { s.record_epoch(table_id) }
+    s.seat.joined(table_id, now)
+}
+
+/// Whether `table_id` belongs to an older table epoch than our current seated table.
+priv fn Session.is_old_epoch(s: Session, table_id: str) -> bool {
+    if table_id.is_empty() || s.seat.table.is_empty() || table_id == s.seat.table { return false }
+    for (id, ep) in s.table_epochs {
+        if id == table_id { return ep < s.table_epoch }
+    }
+    false
+}
+
 /// Goes on in the hand we were restarted in, as after a lost connection: the venue is asked only for what
 /// we missed, and the hand counts as known only if it accounts for the pot. `now` is Unix time, `clock` the
 /// one that the session's other calls use: the seat was last heard of as long ago as the file is old.
 pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
     let r = std.json.decode<Running>(text) ?? return
     if r.at <= 0 || now < r.at || now - r.at > HELD_MS || r.id.is_empty() { return }
-    s.seat.joined(r.id, clock)
+    s.enter_table(r.id, clock)
     s.seat.seq = r.seq
     s.seat.told = r.seq
     let age = (now - r.at).to_u64()
@@ -284,7 +343,7 @@ pub fn Session.resume(mut s: Session, text: str, now: i64, clock: u64) {
     // running-hand entries go before what `recall` took from the newer live view).
     let merged = r.answered.clone()
     merged.append_move(std.mem.take(mut s.before))
-    s.before = merged
+    s.before = keep_last(dedup_keep_last(merged), TURNS)
 }
 
 pub fn Session.wake(mut s: Session, now: u64) -> Vec<Out> {
@@ -349,6 +408,7 @@ priv fn Session.lost_table(mut s: Session) {
     s.catching_up = false
     s.held = []
     s.turn = .None
+    s.last_turn_table = ""
     s.table.clear()
     s.buy_in = s.want
 }
@@ -440,15 +500,24 @@ priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out>
     if s.catching_up && of_a_hand(kind) {
         s.seat.seen(table_id, 0, now)
         if s.held.len() >= 512 {
-            let drop_at: u64 = 0
+            // Prefer dropping an ordinary event, then a superseded old turn, and only as a last
+            // resort the oldest entry (which may be a hole card) to keep the hard cap. The old
+            // code left drop_at=0 when every entry was protected and then dropped index 0 anyway.
+            let drop_at: i64 = -1
             for i in 0..s.held.len() {
                 let hk = str_of(s.held[i], "type")
-                if hk != "your_turn" && hk != "hole_cards" { drop_at = i; break }
+                if hk != "your_turn" && hk != "hole_cards" { drop_at = i.to_i64(); break }
             }
+            if drop_at < 0 {
+                for i in 0..s.held.len() {
+                    if str_of(s.held[i], "type") == "your_turn" { drop_at = i.to_i64(); break }
+                }
+            }
+            if drop_at < 0 { drop_at = 0 }
             let keep: Vec<std.json.Value> = []
             let idx: u64 = 0
             for item in move std.mem.take(mut s.held) {
-                if idx != drop_at { keep.push(move item) }
+                if idx.to_i64() != drop_at { keep.push(move item) }
                 idx += 1
             }
             s.held = keep
@@ -471,20 +540,37 @@ priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out>
     let foreign = !table_id.is_empty() && !s.seat.table.is_empty() && table_id != s.seat.table
     let table_admin = kind == "table_closed" || kind == "player_joined" || kind == "player_left" || kind == "action_rejected" || kind == "error"
     if foreign && table_admin { return [] }
+    let table_hand = kind == "hand_start" || kind == "player_action" || kind == "community_cards" || kind == "hand_result" || kind == "table_state"
+    if foreign && table_hand {
+        // Older-epoch frames or any foreign frame while a live hand is in progress must never clobber our table.
+        if s.is_old_epoch(table_id) || s.table.hand.is_some() { return [] }
+        // Stale idle seat reconciling onto a newer table via its table_state or hand_start.
+        if kind == "table_state" || kind == "hand_start" {
+            s.lost_table()
+            s.enter_table(table_id, now)
+            foreign = false
+        } else {
+            return []
+        }
+    }
+    if foreign && kind == "your_turn" {
+        let crossing_hand = gone && (if s.table.hand is .Some(h) { h.id == str_of(m, "hand_id") } else { false })
+        if !crossing_hand { return s.foreign_turn(m, table_id) }
+    }
     let known = s.seat.seq
     if kind == "resync_response" {
         s.seat.seen(table_id, int_of(m, "table_seq") ?? 0, now)
         return s.resynced(m, known, now)
     }
-    if s.stale(kind, str_of(m, "hand_id")) { return [] }
+    if s.stale(kind, str_of(m, "hand_id"), true) { return [] }
     if (kind == "hand_start" || kind == "player_action" || kind == "your_turn" || kind == "community_cards") && !table_id.is_empty() && !gone && s.seat.table.is_empty() {
         // Seated without a table_joined, as after a cold start: record the table before seen/news so the first event's seq is kept.
-        s.seat.joined(table_id, now)
+        s.enter_table(table_id, now)
     }
     let seq = int_of(m, "table_seq") ?? 0
     s.seat.seen(table_id, seq, now)
     if replayable(kind) && !s.seat.news(table_id, seq) { return [] }
-    if (kind == "hand_start" || kind == "player_action" || kind == "your_turn" || kind == "community_cards") && !table_id.is_empty() && !gone {
+    if (kind == "hand_start" || kind == "player_action" || kind == "your_turn" || kind == "community_cards") && !table_id.is_empty() && !gone && !foreign {
         s.seat.played(now)
     }
     if kind == "hand_start" || kind == "player_action" || kind == "hole_cards" || kind == "community_cards" || kind == "hand_result" {
@@ -500,11 +586,7 @@ priv fn Session.take_in(mut s: Session, m: std.json.Value, now: u64) -> Vec<Out>
         }
         s.sync_profile()
     }
-    if kind == "hand_result" {
-        let hid = str_of(m, "hand_id")
-        if !hid.is_empty() && !s.finished.contains(hid) { s.finished.push(hid) }
-        s.finished = keep_last(std.mem.take(mut s.finished), FINISHED)
-    }
+    if kind == "hand_result" { s.note_end(str_of(m, "hand_id")) }
     let out = if kind == "hand_result" { s.hand_result(m, now) } else { s.lobby_event(kind, m, now) }
     if kind == "hand_result" || kind == "table_joined" || kind == "player_joined" { out.append_move(s.make_room(now)) }
     if kind == "hand_result" { out.append_move(s.reload(now)) }
@@ -555,23 +637,22 @@ pub fn Session.others(s: Session) -> Vec<svan.api.Player> {
 /// Told after each hand what this table is worth to us in chips a hand: leaves one that is much
 /// poorer than those we usually get.
 pub fn Session.weigh(mut s: Session, worth: f32, now: u64) -> Vec<Out> {
-    if s.table.hand.is_some() || s.seat.state != SeatState.Seated || s.here_hands == 0 { return [] }
-    if s.here_hands == 1 { s.usual = std.f32.min(std.f32.max(s.usual * 0.95 + worth * 0.05, 60.0), 180.0) }
-    if s.here_hands >= STAYED { s.moves = 0 }
-    if worth >= s.usual - POOR_BY || s.moves >= MOST_MOVES { return [] }
-    s.moves += 1
-    s.sit_elsewhere("poor table: ${worth.to_i32()} chips a hand, usually ${s.usual.to_i32()}", now)
+    s.weigh_with(worth, "", now)
 }
 
 /// Like `weigh`, but using the risk- and pace-adjusted `worth` from `Engine.regime_worth`, with the
 /// regime label in the leave reason. Cold start adds zero, identical to `weigh`.
 pub fn Session.weigh_regime(mut s: Session, worth: f32, r: svan.engine.Regime, now: u64) -> Vec<Out> {
+    s.weigh_with(worth, ", regime ${r.label()}", now)
+}
+
+priv fn Session.weigh_with(mut s: Session, worth: f32, extra: str, now: u64) -> Vec<Out> {
     if s.table.hand.is_some() || s.seat.state != SeatState.Seated || s.here_hands == 0 { return [] }
     if s.here_hands == 1 { s.usual = std.f32.min(std.f32.max(s.usual * 0.95 + worth * 0.05, 60.0), 180.0) }
     if s.here_hands >= STAYED { s.moves = 0 }
     if worth >= s.usual - POOR_BY || s.moves >= MOST_MOVES { return [] }
     s.moves += 1
-    s.sit_elsewhere("poor table: ${worth.to_i32()} chips a hand, usually ${s.usual.to_i32()}, regime ${r.label()}", now)
+    s.sit_elsewhere("poor table: ${worth.to_i32()} chips a hand, usually ${s.usual.to_i32()}$extra", now)
 }
 
 /// Leaves between hands and queues again. Without a reason we stay.
@@ -607,22 +688,35 @@ fn Session.senior(s: Session) -> str {
     ""
 }
 
+/// Remembers that the venue sent the end of a hand, recorded or not.
+priv fn Session.note_end(mut s: Session, hand_id: str) {
+    if !hand_id.is_empty() && !s.ended.contains(hand_id) { s.ended.push(hand_id.clone()) }
+    s.ended = keep_last(std.mem.take(mut s.ended), FINISHED)
+}
+
+/// Whether the end of a hand has been seen on this line, recorded or not.
+priv fn Session.ended_hand(s: Session, hand_id: str) -> bool {
+    s.ended.contains(hand_id) || s.finished.contains(hand_id)
+}
+
 /// Whether a hand ended before the one that is being played.
 priv fn Session.long_over(s: Session, hand_id: str) -> bool {
     let .Some(h) = s.table.hand else { return false }
-    h.id != hand_id && s.finished.contains(hand_id)
+    h.id != hand_id && s.ended_hand(hand_id)
 }
 
 /// Whether a message is about an older hand than the one we follow.
-priv fn Session.stale(s: Session, kind: str, hand_id: str) -> bool {
+/// `live` is false for events replayed by a resync: a replayed hand that ended unrecorded must still be recorded once.
+priv fn Session.stale(s: Session, kind: str, hand_id: str, live: bool) -> bool {
     let current: str = if s.table.hand is .Some(h) { h.id.clone() } else { "" }
+    let ended = if live { s.ended_hand(hand_id) } else { s.finished.contains(hand_id) }
     if kind == "hand_start" {
         // A hand we only adopted from a table_state has no start yet: the start is still news.
         let started = if s.table.hand is .Some(h) { h.from_start } else { false }
-        return hand_id.is_empty() || hand_id == s.table.done || s.finished.contains(hand_id) || (hand_id == current && started)
+        return hand_id.is_empty() || hand_id == s.table.done || ended || (hand_id == current && started)
     }
     if kind == "player_action" || kind == "hole_cards" || kind == "community_cards" || kind == "hand_result" {
-        let done_hit = hand_id == s.table.done || s.finished.contains(hand_id)
+        let done_hit = hand_id == s.table.done || ended
         return hand_id.is_empty() || (!current.is_empty() && hand_id != current) || done_hit
     }
     // A late picture of a finished hand must not take the running one's place.
@@ -653,6 +747,8 @@ priv fn Session.hand_result(mut s: Session, m: std.json.Value, now: u64) -> Vec<
     s.turn = .None
     let .Some(record) = s.table.hand_result(m) else { return [] }
     let id = s.table.done.clone()
+    if !id.is_empty() && !s.finished.contains(id) { s.finished.push(id.clone()) }
+    s.finished = keep_last(std.mem.take(mut s.finished), FINISHED)
     s.last_net = s.won(m, record)
     let net = s.last_net ?? 0
     s.hands += 1
@@ -750,7 +846,7 @@ priv fn Session.lobby_event(mut s: Session, kind: str, m: std.json.Value, now: u
         s.table.joined(m)
         s.sync_profile()
         s.stake()
-        s.seat.joined(str_of(m, "table_id"), now)
+        s.enter_table(str_of(m, "table_id"), now)
         return [Out.Note("seated at ${str_of(m, "table_id")}")]
     } else if kind == "player_joined" {
         s.table.player_joined(m)
@@ -840,7 +936,7 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
         let kind = str_of(e, "type")
         let seq = int_of(e, "table_seq") ?? 0
         if seq > last_seq { last_seq = seq }
-        if !replayable(kind) || s.stale(kind, str_of(e, "hand_id")) { continue }
+        if !replayable(kind) || s.stale(kind, str_of(e, "hand_id"), false) { continue }
         if seq > 0 && seq <= known { continue }
         s.seat.played(now)
         s.table_event(kind, e)
@@ -858,8 +954,7 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
         // It ended while we were away, at a restart most often: it counts like any other. One we did
         // not follow from its start, or whose actions miss chips of the pot, is left out.
         if kind == "hand_result" {
-            let hid = str_of(e, "hand_id")
-            if !hid.is_empty() && !s.finished.contains(hid) { s.finished.push(hid) }
+            s.note_end(str_of(e, "hand_id"))
             s.recollect()
             if s.hole.is_empty() { if s.table.hand is .Some(h) { s.hole = h.hole.clone() } }
             s.table.mend()
@@ -871,12 +966,7 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     let id = if hand_id.is_empty() { str_of(m, "hand_id") } else { hand_id }
     let old_id = if s.table.hand is .Some(h) { h.id.clone() } else { "" }
     s.table.state(snapshot, id)
-    if s.table.hand is .Some(h) {
-        if h.hole.len() == 2 { s.hole = h.hole.clone() }
-        else if h.id != old_id { s.hole = [] }
-    }
-    s.recollect()
-    if s.hole.is_empty() { if s.table.hand is .Some(h) { s.hole = h.hole.clone() } }
+    s.sync_hole_after_state(old_id)
     let truncated = events.len() >= 1024
     let newest = if truncated { last_seq } else { int_of(m, "to_table_seq") ?? 0 }
     if truncated {
@@ -896,18 +986,35 @@ priv fn Session.resynced(mut s: Session, m: std.json.Value, known: i64, now: u64
     let turn = s.resumed_turn(snapshot, id)
     // The snapshot has the turn that still waits: if it offers a token, our earlier answer was
     // lost with the line and is given again. Older pre-disconnect turns go before newer ones.
-    let merged_ans = std.mem.take(mut s.before)
-    merged_ans.append_move(std.mem.take(mut s.answered))
-    if merged_ans.len() > TURNS {
-        let keep: Vec<str> = []
-        for i in (merged_ans.len() - TURNS)..merged_ans.len() { keep.push(merged_ans[i].clone()) }
-        merged_ans = keep
-    }
-    s.answered = merged_ans
+    s.merge_resync_answers()
     let answered = !turn.is_empty()
     ended.append_move(move turn)
     if s.catching_up { ended.append_move(s.release(newest, answered, now)) }
     ended
+}
+
+/// Keeps `s.hole` aligned with `s.table.hand` after applying a resync snapshot.
+priv fn Session.sync_hole_after_state(mut s: Session, old_id: str) {
+    if s.table.hand is .Some(h) {
+        if h.hole.len() == 2 { s.hole = h.hole.clone() }
+        else if h.id != old_id { s.hole = [] }
+    }
+    s.recollect()
+    if s.hole.is_empty() { if s.table.hand is .Some(h) { s.hole = h.hole.clone() } }
+}
+
+/// Merges pre-disconnect answered turns ahead of newer ones, capped at `TURNS`.
+priv fn Session.merge_resync_answers(mut s: Session) {
+    let merged_ans = std.mem.take(mut s.before)
+    merged_ans.append_move(std.mem.take(mut s.answered))
+    let merged_ans = dedup_keep_last(merged_ans)
+    if merged_ans.len() > TURNS {
+        let keep: Vec<str> = []
+        for i in (merged_ans.len() - TURNS)..merged_ans.len() { keep.push(merged_ans[i].clone()) }
+        s.answered = keep
+    } else {
+        s.answered = merged_ans
+    }
 }
 
 /// The venue does not repeat `your_turn`: a waiting turn is answered from the snapshot.
@@ -948,6 +1055,40 @@ priv fn Session.ask_for_cards(mut s: Session, m: std.json.Value, now: u64) -> Ve
     out
 }
 
+/// Answers a foreign-table `your_turn` safely (check/fold) without mutating `s.table`, `s.turn`,
+/// or the live table's quiet timer, and records `last_turn_table` so any subsequent table-less
+/// rejection cannot tear down our current table.
+priv fn Session.foreign_turn(mut s: Session, m: std.json.Value, table_id: str) -> Vec<Out> {
+    let hand_id = str_of(m, "hand_id")
+    let token = str_of(m, "turn_token")
+    if token.is_empty() || hand_id.is_empty() { return [] }
+    if s.long_over(hand_id) { return [] }
+    let key = "$hand_id|$token"
+    if s.answered.contains(key) || s.before.contains(key) { return [] }
+    if s.answered.len() >= TURNS {
+        let keep: Vec<str> = []
+        for i in (s.answered.len() - (TURNS - 1))..s.answered.len() { keep.push(s.answered[i].clone()) }
+        s.answered = keep
+    }
+    s.answered.push(key)
+    s.last_turn_table = table_id.clone()
+    let offer = Offer.read(list_of(m, "valid_actions"))
+    let wire = offer.wire(.Fold)
+    s.sent += 1
+    let body = std.json.object()
+    body.push("type", std.json.Value.Str { value: "action" })
+    body.push("hand_id", std.json.Value.Str { value: hand_id.clone() })
+    body.push("action", std.json.Value.Str { value: wire.action.clone() })
+    body.push("client_action_id", std.json.Value.Str { value: "${s.id_prefix}-${s.sent}" })
+    body.push("turn_token", std.json.Value.Str { value: token.clone() })
+    if wire.amount is .Some(amount) { body.push("amount", std.json.Value.from_i64(amount)) }
+    [
+        Out.Send(body.finish().encode()),
+        Out.Note("foreign table $table_id turn $hand_id: playing safe without touching ${s.seat.table}"),
+        Out.Unthought(hand_id, "foreign table"),
+    ]
+}
+
 priv fn Session.take_turn(mut s: Session, hand_id: str, token: str, offer: Offer, allow_before: bool) -> Vec<Out> {
     let key = "$hand_id|$token"
     if s.answered.contains(key) || (!allow_before && s.before.contains(key)) { return [] }
@@ -957,6 +1098,7 @@ priv fn Session.take_turn(mut s: Session, hand_id: str, token: str, offer: Offer
         s.answered = keep
     }
     s.answered.push(key)
+    s.last_turn_table = s.seat.table.clone()
     s.retried = false
     s.given = false
     // Every turn gets an answer: without the whole picture, check or fold.
@@ -990,9 +1132,13 @@ pub fn Session.answer(mut s: Session, move_: svan.api.Move) -> Vec<Out> {
 
 priv fn Session.rejected(mut s: Session, code: str, m: std.json.Value, now: u64) -> Vec<Out> {
     let note = Out.Note("action rejected: $code")
+    let rej_table = str_of(m, "table_id")
+    let foreign_rej = (!rej_table.is_empty() && !s.seat.table.is_empty() && rej_table != s.seat.table)
+        || (rej_table.is_empty() && !s.last_turn_table.is_empty() && !s.seat.table.is_empty() && s.last_turn_table != s.seat.table)
+    if foreign_rej { return [note] }
     if code == "not_at_table" || code == "table_not_found" {
         s.lost_table()
-        let out = s.requests(s.seat.refused(code, str_of(m, "table_id"), now))
+        let out = s.requests(s.seat.refused(code, rej_table, now))
         out.push(note)
         return out
     }
@@ -1049,12 +1195,17 @@ priv fn Session.error(mut s: Session, code: str, m: std.json.Value, now: u64) ->
         s.seat.unseat(now, 60_000)
         return [note]
     }
-    if code == "not_at_table" || code == "table_not_found" { s.lost_table() }
+    if code == "not_at_table" || code == "table_not_found" {
+        if !err_table.is_empty() && !s.seat.table.is_empty() && err_table != s.seat.table { return [note] }
+        s.lost_table()
+    }
     let table_id = str_of(m, "table_id")
+    let prev_table = s.seat.table.clone()
     let out = s.requests(s.seat.refused(code, table_id, now))
     // A cold start in a seat we still hold: the resync just sent brings the running hand.
     if code == "already_seated" {
         s.left = ""
+        if !s.seat.table.is_empty() && s.seat.table != prev_table { s.record_epoch(s.seat.table.clone()) }
         s.catching_up = !s.seat.table.is_empty()
     }
     // Our resync was one request too many: no answer comes, and a turn may be waiting for it.

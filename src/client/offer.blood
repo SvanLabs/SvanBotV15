@@ -41,7 +41,10 @@ pub fn Offer.read(valid_actions: Vec<std.json.Value>) -> Offer {
         }
     }
     // Seen 15 times on 27 December: an amount to call beside a free check. A check costs nothing.
-    if o.can_check { o.call = 0 }
+    if o.can_check {
+        o.call = 0
+        o.can_call = false
+    }
     o
 }
 

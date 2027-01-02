@@ -400,19 +400,40 @@ def multiplicity_policy(alpha, pvalues, method):
 def result_metrics(result):
     """Pull the chip delta and 95% interval out of a gate result line, when present."""
     text = str(result or '')
-    scope = text.split('all:', 1)[1] if 'all:' in text else text
-    m = re.search(r'([+-]?\d+(?:\.\d+)?)', scope)
-    if not m:
-        return {}
-    delta = float(m.group(1))
-    out = {'delta': delta}
     ci = re.search(r'95%\s*CI\s*([+-]?\d+(?:\.\d+)?)\s*(?:\.\.|to)\s*([+-]?\d+(?:\.\d+)?)', text)
     if ci is None:
         ci = re.search(r',\s*([+-]?\d+(?:\.\d+)?)\s+to\s+([+-]?\d+(?:\.\d+)?)', text)
-    if ci is not None:
-        out['ci'] = [float(ci.group(1)), float(ci.group(2))]
+    ci_pair = [float(ci.group(1)), float(ci.group(2))] if ci is not None else None
+
+    if text.lstrip().startswith('|'):
+        cells = [c.strip() for c in text.strip().strip('|').split('|')]
+        # Championship Markdown row: | Strategy | All hands | first ahead by | ... |
+        scope = cells[2] if len(cells) >= 3 and re.search(r'[+-]?\d', cells[2]) else (cells[1] if len(cells) >= 2 else text)
+    elif 'all:' in text:
+        scope = text.split('all:', 1)[1]
+    elif re.search(r'\b(?:overall\s*[=:]?|diff\s*[=:]?|tables\s*:)\s*[+-]?\d', text):
+        scope = re.split(r'\b(?:overall\s*[=:]?|diff\s*[=:]?|tables\s*:)\s*', text, maxsplit=1)[1]
     else:
-        pm = re.search(r'±\s*(\d+(?:\.\d+)?)', text)
+        scope = text
+
+    m = re.search(r'([+-]?\d+(?:\.\d+)?)\s*(?:chips|bb/100|nats)', scope)
+    if m is None:
+        m = re.search(r'([+-]?\d+(?:\.\d+)?)', scope)
+    if not m:
+        return {}
+    delta = float(m.group(1))
+    if ci_pair is not None and not (min(ci_pair) <= delta <= max(ci_pair)):
+        m2 = re.search(r'([+-]?\d+(?:\.\d+)?)\s*(?:chips|bb/100|nats)', text)
+        if m2 and min(ci_pair) <= float(m2.group(1)) <= max(ci_pair):
+            delta = float(m2.group(1))
+
+    out = {'delta': delta}
+    if ci_pair is not None:
+        out['ci'] = ci_pair
+    else:
+        pm = re.search(r'±\s*(\d+(?:\.\d+)?)', scope)
+        if pm is None:
+            pm = re.search(r'±\s*(\d+(?:\.\d+)?)', text)
         if pm is not None:
             half = float(pm.group(1))
             out['ci_halfwidth'] = half

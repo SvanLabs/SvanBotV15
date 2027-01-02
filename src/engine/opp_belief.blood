@@ -69,8 +69,9 @@ pub fn shift_score(s: Stats) -> f32 {
 priv fn centered_gap(s: Stats, hb: u64) -> f32 {
     let n = s.had[hb]
     if !std.f32.is_finite(n) || n <= 0.0 { return 0.0 }
-    let w = n / (n + 10.0)
-    std.f32.clamp((s.rate(hb) - Stats.usual(hb)) * w, -1.0, 1.0)
+    let usual = Stats.usual(hb)
+    let post = beta_shrink(usual, 10.0, s.hit[hb], n)
+    std.f32.clamp(post - usual, -1.0, 1.0)
 }
 
 priv fn trust_of(sample_conf: f32, entropy: f32, shift: f32, ood: f32) -> f32 {

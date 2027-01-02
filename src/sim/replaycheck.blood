@@ -3,6 +3,10 @@ namespace svan.sim.replaycheck
 
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out("usage: replaycheck HANDS.jsonl\n")?
+        return
+    }
     let data = std.sys.Fs.read(args[0])?
     let hands: u64 = 0
     let unread: u64 = 0

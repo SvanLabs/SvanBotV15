@@ -15,7 +15,7 @@ class ChangelogCheckTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
         self._git('init', '-b', 'main')
-        self._git('config', 'user.email', 'test@example.invalid')
+        self._git('config', 'user.email', 'svanlabs-test')
         self._git('config', 'user.name', 'Test')
         os.makedirs(os.path.join(self.root, 'src'))
         with open(os.path.join(self.root, 'CHANGELOG.md'), 'w', encoding='utf-8') as f:

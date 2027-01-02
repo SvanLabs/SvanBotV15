@@ -55,3 +55,51 @@ pub fn note_door(data: str, what: str, by: str, now: i64) needs { std.sys.Fs } {
 pub fn signed_out_at(data: str) -> i64 needs { std.sys.Fs } {
     std.num.parse_i64((std.sys.Fs.read_text("$data/web/signed-out") ?? "0").trim()) ?? 0
 }
+
+const LOGIN_FREE_TRIES: u64 = 5
+const LOGIN_BASE_WAIT_MS: i64 = 2_000
+const LOGIN_MAX_WAIT_MS: i64 = 300_000
+const LOGIN_RESET_MS: i64 = 15 * 60_000
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct LoginLimit {
+    pub fails: u64 = 0,
+    pub last_ms: i64 = 0,
+}
+
+fn load_login_limit(data: str) -> LoginLimit needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$data/web/login-limit") ?? ""
+    if raw.is_empty() { return LoginLimit {} }
+    std.json.decode<LoginLimit>(raw.trim()) ?? LoginLimit {}
+}
+
+/// Remaining backoff in milliseconds before another `POST /login` attempt is allowed (`0` = allowed).
+/// Allows `LOGIN_FREE_TRIES` attempts freely, then doubles wait from 2s up to 5m, resetting after 15m idle.
+pub fn login_wait_ms(data: str, now: i64) -> i64 needs { std.sys.Fs } {
+    let lim = load_login_limit(data)
+    if lim.fails < LOGIN_FREE_TRIES || lim.last_ms <= 0 || now < lim.last_ms { return 0 }
+    if now - lim.last_ms >= LOGIN_RESET_MS { return 0 }
+    let shift: u64 = lim.fails - LOGIN_FREE_TRIES
+    let wait: i64 = LOGIN_BASE_WAIT_MS
+    let k: u64 = 0
+    while k < shift && wait < LOGIN_MAX_WAIT_MS {
+        wait = std.num.min(wait * 2, LOGIN_MAX_WAIT_MS)
+        k += 1
+    }
+    let elapsed = now - lim.last_ms
+    if elapsed >= wait { 0 } else { wait - elapsed }
+}
+
+pub fn note_login_fail(data: str, now: i64) needs { std.sys.Fs } {
+    let prev = load_login_limit(data)
+    let stale = prev.last_ms <= 0 || now < prev.last_ms || now - prev.last_ms >= LOGIN_RESET_MS
+    let next = LoginLimit { fails: if stale { 1 } else { prev.fails + 1 }, last_ms: now }
+    std.sys.Fs.write_atomic("$data/web/login-limit", "${std.json.encode(next)}\n") ?? ()
+}
+
+pub fn clear_login_fail(data: str) needs { std.sys.Fs } {
+    let path = "$data/web/login-limit"
+    if std.sys.Fs.exists(path) ?? false {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}

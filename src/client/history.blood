@@ -95,18 +95,58 @@ pub fn append_line(path: str, text: str) needs { std.sys.Fs } fails { std.sys.Io
 
 /// As `append_line`; with `lasting` the line is on the disk before this returns, so a power cut
 /// after a finished hand cannot take that hand back.
+/// Single-writer invariant: one bot process owns each log file, and we take an exclusive `flock`
+/// around append+rollback so cooperating writers serialize. On write failure, rollback only
+/// truncates back to `before` if the file grew by at most our payload and the tail bytes match
+/// our payload prefix, so a non-cooperating concurrent writer's committed bytes are never wiped.
 priv fn append_with(path: str, text: str, lasting: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 384)?
     defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
     let before = std.sys.Fs.size(fd)?
     let gap: str = if cut_off(path, before) ?? false { "\n" } else { "" }
-    try { std.sys.Fs.write_all(fd, "$gap$text\n")? } catch {
+    let payload = "$gap$text\n"
+    try { std.sys.Fs.write_all(fd, payload)? } catch {
         e => {
-            std.sys.Fs.truncate(fd, before) ?? ()
+            rollback_partial(path, fd, before, payload)
             fail e
         },
     }
     if lasting { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+}
+
+/// Truncates back to `before` only when the tail bytes at `[before..after]` are a prefix of
+/// `payload`, leaving any concurrently appended foreign bytes intact.
+priv fn rollback_partial(path: str, fd: std.os.Fd, before: u64, payload: str) needs { std.sys.Fs } {
+    let after = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { .. } => return }
+    if after <= before { return }
+    let grew = after - before
+    let want = std.bytes.of_str(payload)
+    if grew > want.view_of().len { return }
+    if !tail_matches(path, before, grew, want.view_of()) { return }
+    std.sys.Fs.truncate(fd, before) ?? ()
+}
+
+/// Whether `len` bytes starting at `at` in `path` match `want[0..len]`.
+priv fn tail_matches(path: str, at: u64, len: u64, want: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let rfd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move rfd)
+        let got = std.bytes.Bytes.new()
+        let pos = at
+        while got.view_of().len < len {
+            let need = len - got.view_of().len
+            let n = std.sys.Fs.read_at(rfd, pos, need, mut got)?
+            if n == 0 { return false }
+            pos += n
+        }
+        let b = got.view_of()
+        if b.len != len { return false }
+        for i in 0u64..len {
+            if b[i] != want[i] { return false }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Whether a file of `len` bytes stops in the middle of a line.
