@@ -34,13 +34,23 @@ test "Lean decay clamps evidence and keeps finite polar" {
     assert l.polar_sure[0] == 5.0
 }
 
+fn decay_hands(mut l: Lean, hands: u64, factor: f32) {
+    let i: u64 = 0
+    while i < hands {
+        l.decay(factor)
+        i = i + 1
+    }
+}
+
 test "Lean forgets an old regime within ~40 hands of decay" {
     // Each decayed hand multiplies the sure counts by LEAN_DECAY.
+    // Run via a helper loop to avoid an Apple clang 17.0.0 (macos-15) segfault
+    // when unrolling 40 inlined Lean.decay calls in one test body.
     let l = Lean.new()
     l.base_sure[0] = 100.0
     l.grow_sure[0] = 100.0
     l.polar_sure[0] = 100.0
-    for _ in 0..40 { l.decay(LEAN_DECAY) }
+    decay_hands(mut l, 40, LEAN_DECAY)
     assert l.base_sure[0] < 2.0
     assert l.grow_sure[0] < 2.0
     assert l.polar_sure[0] < 2.0
